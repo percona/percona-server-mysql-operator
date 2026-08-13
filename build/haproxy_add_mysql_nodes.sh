@@ -9,153 +9,74 @@ log() {
 	echo "{\"time\":\"${date}\", \"message\": \"${message}\"}"
 }
 
-MYSQL_PORT=3306
-MYSQLX_PORT=33060
-MYSQL_ADMIN_PORT=33062
-primary_mysql_node=''
-primary_mysqlx_node=''
-primary_admin_node=''
-primary_mysql_host=''
+SOCK="${HA_STATS_SOCKET:-/etc/haproxy/mysql/haproxy.sock}"
+MAX_SLOTS="${HA_MAX_SLOTS:-9}"
+path_to_haproxy_cfg='/etc/haproxy/mysql'
+BACKENDS='mysql-primary mysql-replicas mysql-x mysql-admin'
 
-function main() {
+haproxy_socket_cmd() {
+	local cmd=$1
+	local out
+
+	out=$(echo "$cmd" | socat -t 5 stdio "$SOCK" | tr -d '\n')
+	if [ -n "$out" ]; then
+		log "'${cmd}' -> ${out}"
+	fi
+	return 0
+}
+
+main() {
 	log "Running $0"
 
-	NODE_LIST=()
-	NODE_LIST_REPL=()
-	NODE_LIST_MYSQLX=()
-	NODE_LIST_ADMIN=()
-
-	SERVER_OPTIONS=${HA_SERVER_OPTIONS:-'resolvers kubernetes inter 10000 rise 1 fall 2 check weight 1'}
-	send_proxy=''
-	path_to_haproxy_cfg='/etc/haproxy/mysql'
-	if [[ ${IS_PROXY_PROTOCOL} == "yes" ]]; then
-		send_proxy='send-proxy-v2'
-	fi
-
+	local peers=()
+	local mysql_host
 	while read -r mysql_host; do
-		if [ -z "$mysql_host" ]; then
-			log 'Could not find PEERS ...'
-			exit 0
+		if [ -n "$mysql_host" ]; then
+			peers+=("$mysql_host")
 		fi
+	done
 
-		node_name=$(echo "$mysql_host" | cut -d . -f -1)
+	if [ "${#peers[@]}" -eq 0 ]; then
+		log 'Could not find PEERS ...'
+		exit 0
+	fi
+
+	# stable slot assignment: version-sort == pod ordinal order for statefulsets
+	mapfile -t peers < <(printf '%s\n' "${peers[@]}" | sort --version-sort | uniq)
+
+	if [ "${#peers[@]}" -gt "$MAX_SLOTS" ]; then
+		log "ERROR: ${#peers[@]} peers but only ${MAX_SLOTS} slots; raise HA_MAX_SLOTS"
+		exit 1
+	fi
+
+	# replica count for the check scripts: peers minus primary (if one exists)
+	local n_replicas=${#peers[@]}
+	for mysql_host in "${peers[@]}"; do
 		if /opt/percona/haproxy_check_primary.sh '' '' "$mysql_host"; then
-			primary_mysql_host="$mysql_host"
-			primary_mysql_node="server ${node_name} ${mysql_host}:${MYSQL_PORT} ${send_proxy} ${SERVER_OPTIONS} on-marked-up shutdown-backup-sessions"
-			primary_mysqlx_node="server ${node_name} ${mysql_host}:${MYSQLX_PORT} ${send_proxy} ${SERVER_OPTIONS} on-marked-up shutdown-backup-sessions"
-			primary_admin_node="server ${node_name} ${mysql_host}:${MYSQL_ADMIN_PORT} ${SERVER_OPTIONS} on-marked-up shutdown-backup-sessions"
-			continue
+			n_replicas=$((n_replicas - 1))
+			break
 		fi
-
-		NODE_LIST_REPL+=("server ${node_name} ${mysql_host}:${MYSQL_PORT} ${send_proxy} ${SERVER_OPTIONS}")
-		NODE_LIST+=("server ${node_name} ${mysql_host}:${MYSQL_PORT} ${send_proxy} ${SERVER_OPTIONS} backup")
-		NODE_LIST_ADMIN+=("server ${node_name} ${mysql_host}:${MYSQL_ADMIN_PORT} ${SERVER_OPTIONS} backup")
-		NODE_LIST_MYSQLX+=("server ${node_name} ${mysql_host}:${MYSQLX_PORT} ${send_proxy} ${SERVER_OPTIONS} backup")
 	done
 
-	for i in "${!NODE_LIST_ADMIN[@]}"; do
-		node_name=$(echo "${NODE_LIST_ADMIN[$i]}" | cut -d ' ' -f 2)
-		# mysql-admin replicas mirror the corresponding server in mysql-primary
-		# instead of running duplicate checks.
-		NODE_LIST_ADMIN[i]="${NODE_LIST_ADMIN[i]// check / } track mysql-primary/${node_name}"
+	echo "$n_replicas" >"$path_to_haproxy_cfg/AVAILABLE_NODES"
+	log "number of available nodes are ${n_replicas}"
+
+	local be i
+	for be in $BACKENDS; do
+		i=0
+		for mysql_host in "${peers[@]}"; do
+			haproxy_socket_cmd "set server ${be}/${CLUSTER_NAME}-mysql-${i} fqdn ${mysql_host}"
+			haproxy_socket_cmd "set server ${be}/${CLUSTER_NAME}-mysql-${i} state ready"
+			i=$((i + 1))
+		done
+
+		# park unused slots and kill any sessions still pinned to them
+		while [ "$i" -lt "$MAX_SLOTS" ]; do
+			haproxy_socket_cmd "set server ${be}/${CLUSTER_NAME}-mysql-${i} state maint"
+			haproxy_socket_cmd "shutdown sessions server ${be}/${CLUSTER_NAME}-mysql-${i}"
+			i=$((i + 1))
+		done
 	done
-	for i in "${!NODE_LIST_MYSQLX[@]}"; do
-		node_name=$(echo "${NODE_LIST_MYSQLX[$i]}" | cut -d ' ' -f 2)
-		NODE_LIST_MYSQLX[i]="${NODE_LIST_MYSQLX[i]// check / } track mysql-primary/${node_name}"
-	done
-
-	if [ -n "$primary_mysql_host" ]; then
-		if [[ ${#NODE_LIST[@]} -ne 0 ]]; then
-			NODE_LIST=("$primary_mysql_node" "$(printf '%s\n' "${NODE_LIST[@]}" | sort --version-sort -r | uniq)")
-			NODE_LIST_ADMIN=("$primary_admin_node" "$(printf '%s\n' "${NODE_LIST_ADMIN[@]}" | sort --version-sort -r | uniq)")
-			NODE_LIST_MYSQLX=("$primary_mysqlx_node" "$(printf '%s\n' "${NODE_LIST_MYSQLX[@]}" | sort --version-sort -r | uniq)")
-		else
-			NODE_LIST=("$primary_mysql_node")
-			NODE_LIST_ADMIN=("$primary_admin_node")
-			NODE_LIST_MYSQLX=("$primary_mysqlx_node")
-		fi
-	else
-		if [[ ${#NODE_LIST[@]} -ne 0 ]]; then
-			NODE_LIST=("$(printf '%s\n' "${NODE_LIST[@]}" | sort --version-sort -r | uniq)")
-			NODE_LIST_ADMIN=("$(printf '%s\n' "${NODE_LIST_ADMIN[@]}" | sort --version-sort -r | uniq)")
-			NODE_LIST_MYSQLX=("$(printf '%s\n' "${NODE_LIST_MYSQLX[@]}" | sort --version-sort -r | uniq)")
-		fi
-	fi
-
-	echo "${#NODE_LIST_REPL[@]}" >$path_to_haproxy_cfg/AVAILABLE_NODES
-	log "number of available nodes are ${#NODE_LIST_REPL[@]}"
-
-	{
-		cat <<-EOF
-			    backend mysql-primary
-			      mode tcp
-			      option srvtcpka
-			      balance roundrobin
-			      option external-check
-			      external-check command /opt/percona/haproxy_check_primary.sh
-		EOF
-
-		(
-			IFS=$'\n'
-			echo "${NODE_LIST[*]}"
-		)
-
-		cat <<-EOF
-			    backend mysql-replicas
-			      mode tcp
-			      option srvtcpka
-			      balance roundrobin
-			      option external-check
-			      external-check command /opt/percona/haproxy_check_replicas.sh
-		EOF
-
-		(
-			IFS=$'\n'
-			echo "${NODE_LIST_REPL[*]}"
-		)
-
-		# The primary is the only node mysql-x and mysql-admin check. Their replicas
-		# track the corresponding servers in mysql-primary and stay idle as backups.
-		cat <<-EOF
-			    backend mysql-x
-			      mode tcp
-			      option srvtcpka
-			      balance roundrobin
-			      option external-check
-			      external-check command /opt/percona/haproxy_check_primary.sh
-		EOF
-
-		(
-			IFS=$'\n'
-			echo "${NODE_LIST_MYSQLX[*]}"
-		)
-
-		cat <<-EOF
-			    backend mysql-admin
-			      mode tcp
-			      option srvtcpka
-			      balance roundrobin
-			      option external-check
-			      external-check command /opt/percona/haproxy_check_primary.sh
-		EOF
-		(
-			IFS=$'\n'
-			echo "${NODE_LIST_ADMIN[*]}"
-		)
-	} >"$path_to_haproxy_cfg/haproxy.cfg"
-
-	path_to_custom_global_cnf='/etc/haproxy-custom'
-	if [ -f "$path_to_custom_global_cnf/haproxy-global.cfg" ]; then
-		haproxy -c -f "$path_to_custom_global_cnf/haproxy-global.cfg" -f $path_to_haproxy_cfg/haproxy.cfg
-	fi
-
-	haproxy -c -f /opt/percona/haproxy-global.cfg -f $path_to_haproxy_cfg/haproxy.cfg
-
-	# TODO: Can we do something for maintenance mode?
-	if [ -S "$path_to_haproxy_cfg/haproxy-main.sock" ]; then
-		log "reload | socat stdio $path_to_haproxy_cfg/haproxy-main.sock"
-		echo 'reload' | socat stdio "$path_to_haproxy_cfg/haproxy-main.sock"
-	fi
 }
 
 main
