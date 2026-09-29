@@ -49,6 +49,87 @@ func TestHasWritablePrimary(t *testing.T) {
 	}
 }
 
+// Orchestrator only clears a read-only primary for clusters its recovery filters
+// match, so a single pod or a cluster with autoRecovery off needs the operator.
+func TestPrimaryNeedsWriteable(t *testing.T) {
+	replicas := []orchestrator.InstanceKey{{Hostname: "cluster1-mysql-1", Port: 3306}}
+	readOnly := orchestrator.Instance{
+		Alias: "cluster1-mysql-0", IsLastCheckValid: true, ReadOnly: true, Replicas: replicas,
+	}
+
+	tests := map[string]struct {
+		crVersion    string
+		size         int32
+		autoRecovery bool
+		primary      orchestrator.Instance
+		expected     bool
+	}{
+		"read only with autoRecovery off": {
+			crVersion: "1.3.0",
+			size:      3,
+			primary:   readOnly,
+			expected:  true,
+		},
+		"read only with autoRecovery on": {
+			crVersion:    "1.3.0",
+			size:         3,
+			autoRecovery: true,
+			primary:      readOnly,
+		},
+		"read only with autoRecovery off before 1.3.0": {
+			crVersion: "1.2.0",
+			size:      3,
+			primary:   readOnly,
+		},
+		"read only single pod with autoRecovery on": {
+			crVersion:    "1.3.0",
+			size:         1,
+			autoRecovery: true,
+			primary:      readOnly,
+			expected:     true,
+		},
+		"read only without replicas with autoRecovery off": {
+			crVersion: "1.3.0",
+			size:      3,
+			primary:   orchestrator.Instance{Alias: "cluster1-mysql-0", IsLastCheckValid: true, ReadOnly: true},
+		},
+		"read only single pod without replicas": {
+			crVersion: "1.3.0",
+			size:      1,
+			primary:   orchestrator.Instance{Alias: "cluster1-mysql-0", IsLastCheckValid: true, ReadOnly: true},
+			expected:  true,
+		},
+		"writable": {
+			crVersion: "1.3.0",
+			size:      3,
+			primary:   orchestrator.Instance{Alias: "cluster1-mysql-0", IsLastCheckValid: true},
+		},
+		"dead and remembered as read only": {
+			crVersion: "1.3.0",
+			size:      3,
+			primary:   orchestrator.Instance{Alias: "cluster1-mysql-0", ReadOnly: true, Replicas: replicas},
+		},
+		"downtimed for a switchover": {
+			crVersion: "1.3.0",
+			size:      3,
+			primary: orchestrator.Instance{
+				Alias: "cluster1-mysql-0", IsLastCheckValid: true, ReadOnly: true, IsDowntimed: true, Replicas: replicas,
+			},
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			cr := &apiv1.PerconaServerMySQL{}
+			cr.Spec.CRVersion = tt.crVersion
+			cr.Spec.MySQL.Size = tt.size
+			cr.Spec.MySQL.AutoRecovery = tt.autoRecovery
+
+			assert.Equal(t, tt.expected, primaryNeedsWriteable(cr, &tt.primary))
+		})
+	}
+}
+
 func TestSetFailoverConditions(t *testing.T) {
 	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
 	writable := &orchestrator.Instance{Alias: "cluster1-mysql-0", IsLastCheckValid: true}
@@ -148,6 +229,23 @@ func TestSetFailoverConditions(t *testing.T) {
 			existing: []metav1.Condition{aborted},
 			obs:      failoverObservation{primary: writable},
 			want:     want{writable: metav1.ConditionTrue, reason: reasonPrimaryWritable},
+		},
+		"autoRecovery off": {
+			obs:  failoverObservation{primary: dead, autoRecoveryOff: true},
+			want: want{writable: metav1.ConditionFalse, reason: reasonAutoRecoveryDisabled},
+		},
+		"autoRecovery off replaces an abort": {
+			existing: []metav1.Condition{aborted},
+			obs:      failoverObservation{primary: dead, autoRecoveryOff: true},
+			want:     want{writable: metav1.ConditionFalse, reason: reasonAutoRecoveryDisabled},
+		},
+		"autoRecovery off with a writable primary": {
+			obs:  failoverObservation{primary: writable, autoRecoveryOff: true},
+			want: want{writable: metav1.ConditionTrue, reason: reasonPrimaryWritable},
+		},
+		"autoRecovery off during a switchover": {
+			obs:  failoverObservation{primary: switchover, autoRecoveryOff: true},
+			want: want{writable: metav1.ConditionFalse, reason: reasonSwitchover},
 		},
 		"readable timing replaces unknown": {
 			existing: []metav1.Condition{unknown},

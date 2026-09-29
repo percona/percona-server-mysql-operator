@@ -187,6 +187,7 @@ A failover that aborts leaves every pod read-only, and so does one that is still
 | `False` | `Recovering` | A failover is within its timeout, see `FailoverInProgress`. |
 | `False` | `FailoverAborted` | The hook timed the failover and its timeout, plus the time its last attempt may still take, has passed under the `Abort` policy. It stays until a primary is writable again or a new failover is timed. A reconcile that can't read the hook's timing or the primary keeps it, since the mark it was judged by may be gone, for example after a leader change. The message points at the cluster's events and at the `percona.com/force-promote-with-possible-data-loss` annotation. |
 | `False` | `NoWritablePrimary` | No writable primary and nothing timing a failover: orchestrator has yet to run the hook, or runs one that doesn't wait (no backups, a failure that promotes nothing). |
+| `False` | `AutoRecoveryDisabled` | No writable primary and `spec.mysql.autoRecovery` is off, so orchestrator doesn't try a failover at all. The operator doesn't read the hook's timing then: nothing starts the hook for a dead primary, and it skips planned takeovers. It replaces an earlier `FailoverAborted`. The message points at the `percona.com/force-promote-with-possible-data-loss` annotation. |
 | `False` | `FailoverUnknown` | No writable primary, and the operator can't read the hook's timing, see `FailoverInProgress`. An earlier `FailoverAborted` is kept instead. |
 | `Unknown` | `OrchestratorUnavailable` | No orchestrator pod is ready, or orchestrator can't resolve the cluster or its primary. |
 
@@ -292,6 +293,14 @@ The pre hook is the only thing that decides whether the candidate is safe to pro
 | `PreFailoverProcesses`, `PostFailoverProcesses`, `PostUnsuccessfulFailoverProcesses` | the `orc-handler` hooks | The mechanism itself. |
 
 With the default `1h` timeout, the shipped `build/orchestrator.conf.json` already carries the derived values (`RecoveryPeriodBlockSeconds: 7200`, `UnseenInstanceForgetHours: 2`).
+
+### Disabling automated failover (`spec.mysql.autoRecovery`)
+
+From `crVersion` 1.3.0 on, `spec.mysql.autoRecovery: false` (or leaving it out) stops orchestrator from failing over on its own. The operator renders `RecoverMasterClusterFilters` and `RecoverIntermediateMasterClusterFilters` as `[]` and ignores any user override of them while `autoRecovery` is off. With `autoRecovery: true` they aren't rendered, so the baked `[".*"]` applies and they stay user-tunable.
+
+Orchestrator checks the filters only for recoveries it starts itself. Graceful switchovers and forced takeovers bypass them, so the `percona.com/force-promote-with-possible-data-loss` annotation still promotes a replica. `RecoverNonWriteableMaster` isn't gated by the filters either, so a primary that restarts still gets its read-only cleared. When the primary is dead, `PrimaryWritable` is `False` with reason `AutoRecoveryDisabled`.
+
+Failing the pre-failover hook would also stop a failover, but orchestrator then abandons the recovery and blocks retries for `RecoveryPeriodBlockSeconds`, leaving every pod read-only. The filters stop the recovery before it's registered.
 
 ### Hook deadline (`hookTimeout`)
 

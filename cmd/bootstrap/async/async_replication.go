@@ -403,7 +403,7 @@ func readTopology(ctx context.Context, fqdn string, peers sets.Set[string], conn
 			log.Printf("Peer %s is configured to replicate from %s", replicaHost, source)
 		}
 
-		if status == mysqldb.ReplicationStatusActive {
+		if status == mysqldb.ReplicationStatusActive || status == mysqldb.ReplicationStatusStopped {
 			primary = source
 		}
 

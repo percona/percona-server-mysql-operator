@@ -36,6 +36,7 @@ const (
 	reasonRecovering              = "Recovering"
 	reasonFailoverAborted         = "FailoverAborted"
 	reasonFailoverUnknown         = "FailoverUnknown"
+	reasonAutoRecoveryDisabled    = "AutoRecoveryDisabled"
 )
 
 // reconcileAsyncFailover clears stale recoveries and serves the break-glass
@@ -113,7 +114,9 @@ func (r *PerconaServerMySQLReconciler) observeFailover(ctx context.Context, cr *
 	}
 
 	obs.primary = primary
-	if cr.CompareVersion("1.4.0") >= 0 && primary.Alias != "" && !hasWritablePrimary(primary) && !isSwitchover(primary) {
+	obs.autoRecoveryOff = orchestrator.AutoRecoveryOff(cr)
+	if cr.CompareVersion("1.4.0") >= 0 && !obs.autoRecoveryOff && primary.Alias != "" &&
+		!hasWritablePrimary(primary) && !isSwitchover(primary) {
 		obs.failover, obs.seenKnown = r.failoverOf(ctx, cr, primary.Key.Hostname)
 	}
 
@@ -123,6 +126,24 @@ func (r *PerconaServerMySQLReconciler) observeFailover(ctx context.Context, cr *
 // hasWritablePrimary reports whether the cluster can take writes right now.
 func hasWritablePrimary(primary *orchestrator.Instance) bool {
 	return !primary.ReadOnly && primary.IsLastCheckValid
+}
+
+// primaryNeedsWriteable reports whether the operator has to clear a live
+// primary's read-only itself. Orchestrator doesn't for a single pod, and its
+// recovery filters gate RecoverNonWriteableMaster, so it doesn't with
+// autoRecovery off either. A downtimed primary is mid-switchover and must stay
+// read-only. Like orchestrator, it leaves alone a primary nothing replicates
+// from: that is an old primary orphaned by a forced takeover.
+func primaryNeedsWriteable(cr *apiv1.PerconaServerMySQL, primary *orchestrator.Instance) bool {
+	if !primary.ReadOnly || !primary.IsLastCheckValid || primary.IsDowntimed {
+		return false
+	}
+
+	if cr.MySQLSpec().Size == 1 {
+		return true
+	}
+
+	return orchestrator.AutoRecoveryOff(cr) && len(primary.Replicas) > 0
 }
 
 func isSwitchover(primary *orchestrator.Instance) bool {
@@ -139,6 +160,9 @@ type failoverObservation struct {
 	failover orchestrator.Failover
 	// seenKnown is false when the hook's timing could not be read.
 	seenKnown bool
+	// autoRecoveryOff means orchestrator starts no failover, so the hook
+	// times none and is not asked
+	autoRecoveryOff bool
 }
 
 // failoverOf returns what the hook reports about the failover of source. Only
@@ -331,6 +355,16 @@ func setFailoverConditions(conds *[]metav1.Condition, generation int64, obs fail
 	}
 
 	writable.Status = metav1.ConditionFalse
+
+	if obs.autoRecoveryOff {
+		writable.Reason = reasonAutoRecoveryDisabled
+		writable.Message = "The cluster has no writable primary and spec.mysql.autoRecovery is off, so" +
+			" orchestrator does not fail over. Annotating the cluster with " +
+			naming.AnnotationForcePromote.String() + " promotes a replica."
+		meta.SetStatusCondition(conds, writable)
+		meta.RemoveStatusCondition(conds, apiv1.ConditionFailoverInProgress)
+		return
+	}
 
 	if !obs.seenKnown {
 		if aborted {
