@@ -135,7 +135,7 @@ func isTxBodyEvent(t byte) bool {
 	case queryEventType, intvarEventType, appendBlockEventType, deleteFileEventType, randEventType,
 		userVarEventType, xidEventType, beginLoadQueryEventType, executeLoadQueryEventType, tableMapEventType,
 		writeRowsV1EventType, updateRowsV1EventType, deleteRowsV1EventType, rowsQueryEventType,
-		writeRowsEventType, updateRowsEventType, deleteRowsEventType, partialUpdateRowsEventType,
+		writeRowsEventType, updateRowsEventType, deleteRowsEventType, xaPrepareEventType, partialUpdateRowsEventType,
 		transactionPayloadEventType:
 		return true
 	}

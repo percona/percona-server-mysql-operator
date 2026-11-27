@@ -330,13 +330,20 @@ func run(ctx context.Context, cfg failoverConfig) (err error) {
 	// unchanged position means that splice is still in the relay logs
 	at := sourceCoord{File: positions.SourceLog, Pos: positions.SourcePos}
 	fetchFrom := at
-	resumed := state.resumes(positions.SourceHost, at)
-	if resumed {
-		log.Printf("Resuming after the splice of an earlier attempt: %s -> %s", state.Start, state.End)
-		fetchFrom = state.End
-	} else if state != nil {
+	resumed := false
+	switch {
+	case state == nil:
+	case !state.resumes(positions.SourceHost, at):
 		log.Printf("Dropping the record of a splice from %s at %s: the receiver has moved since", state.SourceHost, state.Start)
 		removeSpliceState(statePath)
+	case !state.delivered(relayLogs, positions.GTIDExecuted):
+		log.Printf("Dropping the record of a splice from %s at %s: %s is gone and %q is not all applied",
+			state.SourceHost, state.Start, state.RelayLog, state.GTIDs)
+		removeSpliceState(statePath)
+	default:
+		resumed = true
+		log.Printf("Resuming after the splice of an earlier attempt: %s -> %s", state.Start, state.End)
+		fetchFrom = state.End
 	}
 
 	// the recorded end is a transaction boundary, so an orphan there means the
@@ -373,6 +380,10 @@ func run(ctx context.Context, cfg failoverConfig) (err error) {
 	} else {
 		fetchedGTIDs, dropped, err = trimSourceLogs(sourceLogs, carried, dropOrphan)
 		if err != nil {
+			if resumed {
+				// a wrong record would fail every retry the same way
+				removeSpliceState(statePath)
+			}
 			return fmt.Errorf("check fetched logs: %w", err)
 		}
 		log.Printf("Fetched logs carry GTIDs %q", fetchedGTIDs)
@@ -400,7 +411,7 @@ func run(ctx context.Context, cfg failoverConfig) (err error) {
 	}
 
 	if n, err := pendingBytes(sourceLogs); err == nil && n > 0 {
-		recordSplice(statePath, positions.SourceHost, at, startAt, sourceLogs, waitGTIDs)
+		recordSplice(statePath, spliceState{SourceHost: positions.SourceHost, Start: at, GTIDs: waitGTIDs, RelayLog: filepath.Base(relayLog)}, startAt, sourceLogs)
 	}
 
 	applierStartAttempted = true
@@ -435,17 +446,18 @@ func run(ctx context.Context, cfg failoverConfig) (err error) {
 
 // recordSplice saves where the splice ended; failing to only costs a retry the
 // refetch, so it is no reason to give up the failover
-func recordSplice(path, host string, at, startAt sourceCoord, sourceLogs []string, gtids string) {
-	end, err := spliceEnd(sourceLogs, startAt)
+func recordSplice(path string, s spliceState, startAt sourceCoord, sourceLogs []string) {
+	var err error
+	s.End, err = spliceEnd(sourceLogs, startAt)
 	if err == nil {
-		err = saveSpliceState(path, spliceState{SourceHost: host, Start: at, End: end, GTIDs: gtids})
+		err = saveSpliceState(path, s)
 	}
 	if err != nil {
 		log.Printf("WARNING: not recording the splice in %s: %v", path, err)
 		return
 	}
 
-	log.Printf("Recorded the splice %s -> %s", at, end)
+	log.Printf("Recorded the splice %s -> %s into %s", s.Start, s.End, s.RelayLog)
 }
 
 // restartApplier starts the applier a failed attempt stopped

@@ -168,6 +168,28 @@ func TestEventHeader(t *testing.T) {
 		assert.Equal(t, sourceHeader{}, h)
 	})
 
+	t.Run("the format description event of a log still in use", func(t *testing.T) {
+		// mysqld checksums it with LOG_EVENT_BINLOG_IN_USE_F clear, and sets the
+		// flag on disk until the log is closed
+		e := fde(42, true)
+		e[17] |= 0x01
+		path := writeFile(t, t.TempDir(), "binlog.000004", e)
+
+		h, err := eventHeader(path, 0)
+
+		require.NoError(t, err)
+		assert.Equal(t, sourceHeader{serverID: 42, checksummed: true}, h)
+	})
+
+	t.Run("a format description event with no checksum", func(t *testing.T) {
+		path := writeFile(t, t.TempDir(), "binlog.000004", fde(42, false))
+
+		h, err := eventHeader(path, 0)
+
+		require.NoError(t, err)
+		assert.Equal(t, sourceHeader{serverID: 42}, h)
+	})
+
 	t.Run("no event at the offset", func(t *testing.T) {
 		path := writeFile(t, t.TempDir(), "binlog.000004", []byte(binlogEvent("four-tail")))
 

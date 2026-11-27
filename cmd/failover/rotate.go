@@ -141,6 +141,26 @@ func eventHeader(path string, at int64) (sourceHeader, error) {
 		return sourceHeader{}, fmt.Errorf("%s has %w at %d: it declares %d bytes", name, errNoEvent, at, size)
 	}
 
+	h := sourceHeader{serverID: binary.LittleEndian.Uint32(header[5:9])}
+
+	// a format description event names its checksum algorithm, and the CRC on
+	// disk does not cover the in-use flag mysqld sets on an open log
+	if header[4] == fdeEventType {
+		if size < eventHeaderLen+1+checksumLen || size > maxFDESize {
+			return sourceHeader{}, fmt.Errorf("%s has %w at %d: a format description event of %d bytes", name, errNoEvent, at, size)
+		}
+		event := make([]byte, size)
+		if _, err := f.ReadAt(event, at); err != nil {
+			if errors.Is(err, io.EOF) {
+				err = io.ErrUnexpectedEOF
+			}
+			return sourceHeader{}, fmt.Errorf("%s has %w at %d: %w", name, errNoEvent, at, err)
+		}
+		h.checksummed = event[size-checksumLen-1] == 1
+
+		return h, nil
+	}
+
 	// an event too short to carry a checksum carries none
 	body := size - checksumLen
 	if body < eventHeaderLen {
@@ -156,7 +176,6 @@ func eventHeader(path string, at int64) (sourceHeader, error) {
 		return sourceHeader{}, fmt.Errorf("%s has %w at %d: %w", name, errNoEvent, at, err)
 	}
 
-	h := sourceHeader{serverID: binary.LittleEndian.Uint32(header[5:9])}
 	if body == size {
 		return h, nil
 	}

@@ -119,3 +119,26 @@ func TestSpliceEnd(t *testing.T) {
 		require.ErrorContains(t, err, "no such file or directory")
 	})
 }
+
+func TestSpliceStateDelivered(t *testing.T) {
+	relayLogs := relayIndex{"/var/lib/mysql/relay-bin.000002", "/var/lib/mysql/relay-bin.000003"}
+	const recorded = "ee61b2b7-c64f-11f1-b6f6-a8a159366a35:5-8"
+
+	tests := map[string]struct {
+		relayLog string
+		executed string
+		want     bool
+	}{
+		"its relay log is still there":          {"relay-bin.000002", "", true},
+		"its relay log was purged once applied": {"relay-bin.000001", "ee61b2b7-c64f-11f1-b6f6-a8a159366a35:1-9", true},
+		"its relay log is gone, not applied":    {"relay-bin.000001", "ee61b2b7-c64f-11f1-b6f6-a8a159366a35:1-6", false},
+		"unparsable executed set":               {"relay-bin.000001", "garbage", false},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			s := &spliceState{RelayLog: tt.relayLog, GTIDs: recorded}
+
+			assert.Equal(t, tt.want, s.delivered(relayLogs, tt.executed))
+		})
+	}
+}

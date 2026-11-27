@@ -725,6 +725,14 @@ func TestTrimSourceLogsOrphanTail(t *testing.T) {
 		assert.Equal(t, []string{""}, readAll(t, logs))
 	})
 
+	t.Run("an XA PREPARE with no GTID event before it", func(t *testing.T) {
+		logs := stagedLogs(t, typedEvent(38, "xa-prepare"))
+
+		_, _, err := trimSourceLogs(logs, nil, false)
+
+		require.ErrorIs(t, err, errOrphanTail)
+	})
+
 	for _, dropOrphan := range []bool{true, false} {
 		t.Run(fmt.Sprintf("boundary start untouched, dropOrphan=%v", dropOrphan), func(t *testing.T) {
 			logs := stagedLogs(t, content[b.largeTxAt:b.stopAt])

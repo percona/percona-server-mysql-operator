@@ -33,6 +33,7 @@ const (
 	writeRowsEventType          = 30
 	updateRowsEventType         = 31
 	deleteRowsEventType         = 32
+	xaPrepareEventType          = 38
 	partialUpdateRowsEventType  = 39
 	transactionPayloadEventType = 40
 

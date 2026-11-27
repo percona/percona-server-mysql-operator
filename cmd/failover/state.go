@@ -8,6 +8,8 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+
+	"github.com/percona/percona-server-mysql-operator/pkg/mysql/gtid"
 )
 
 const spliceStateFile = "failover-splice.json"
@@ -21,6 +23,8 @@ type spliceState struct {
 	// End is where the spliced range ended, a transaction boundary
 	End   sourceCoord `json:"end"`
 	GTIDs string      `json:"gtids"`
+	// RelayLog is the relay log the range was spliced into
+	RelayLog string `json:"relay_log"`
 }
 
 func loadSpliceState(path string) (*spliceState, error) {
@@ -102,4 +106,24 @@ func spliceEnd(sourceLogs []string, first sourceCoord) (sourceCoord, error) {
 	}
 
 	return sourceCoord{File: filepath.Base(last), Pos: uint64(fi.Size())}, nil
+}
+
+// delivered reports whether the recorded range is still in the relay logs or
+// already applied: relay log recovery throws spliced relay logs away and puts
+// the receiver back where the splice started
+func (s *spliceState) delivered(relayLogs relayIndex, executed string) bool {
+	if relayLogs.place(s.RelayLog) >= 0 {
+		return true
+	}
+
+	recorded, err := gtid.Parse(s.GTIDs)
+	if err != nil {
+		return false
+	}
+	done, err := gtid.Parse(executed)
+	if err != nil {
+		return false
+	}
+
+	return recorded.Subtract(done).IsEmpty()
 }

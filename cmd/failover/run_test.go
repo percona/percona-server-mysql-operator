@@ -447,6 +447,7 @@ func TestRun(t *testing.T) {
 			SourceHost: "mysql-0.mysql",
 			Start:      sourceCoord{File: "binlog.000004", Pos: j.src.position},
 			End:        sourceCoord{File: "binlog.000006", Pos: uint64(len(magic + binlogEvent("whole-six")))},
+			RelayLog:   "relay-bin.000002",
 		}, j.state(t))
 	})
 
@@ -508,6 +509,7 @@ func TestRun(t *testing.T) {
 			SourceHost: "mysql-0.mysql",
 			Start:      sourceCoord{File: "binlog.000004", Pos: j.src.position},
 			End:        sourceCoord{File: "binlog.000006", Pos: uint64(len(magic + binlogEvent("whole-six")))},
+			RelayLog:   "relay-bin.000002",
 		}, j.state(t))
 	})
 
@@ -522,12 +524,62 @@ func TestRun(t *testing.T) {
 		assert.NoFileExists(t, j.statePath())
 	})
 
+	t.Run("a record whose splice is gone is dropped", func(t *testing.T) {
+		j := newJobFixture(t)
+		// relay log recovery threw the spliced relay log away and reset the
+		// receiver to where the splice started
+		require.NoError(t, saveSpliceState(j.statePath(), spliceState{
+			SourceHost: "mysql-0.mysql",
+			Start:      sourceCoord{File: "binlog.000004", Pos: j.src.position},
+			End:        sourceCoord{File: "binlog.000006", Pos: uint64(len(magic + binlogEvent("whole-six")))},
+			GTIDs:      "ee61b2b7-c64f-11f1-b6f6-a8a159366a35:5-8",
+			RelayLog:   "relay-bin.000001",
+		}))
+		before, err := os.ReadFile(j.relay.target)
+		require.NoError(t, err)
+		require.NoError(t, os.Remove(filepath.Join(j.relay.dir, "relay-bin.000001")))
+		writeIndex(t, j.relay.index, "./relay-bin.000002", "./relay-bin.000003")
+
+		require.NoError(t, run(t.Context(), j.cfg))
+
+		after, err := os.ReadFile(j.relay.target)
+		require.NoError(t, err)
+		assert.Equal(t, string(before)+string(rotateEvent("binlog.000004", j.src.position, sourceHeader{}))+binlogEvent("four-tail")+binlogEvent("whole-five")+binlogEvent("whole-six"), string(after))
+		assert.NotContains(t, jobLog(t, j.cfg.logDir), "Resuming after the splice")
+	})
+
+	t.Run("a record that ends inside a transaction is dropped after failing once", func(t *testing.T) {
+		j := newJobFixture(t)
+		b := realBinlogs[1]
+		content := b.read(t)
+		gtidEnd := eventEnd(content, b.largeTxAt)
+		j.useRealBinlog(t, content, b.largeTxAt)
+		require.NoError(t, saveSpliceState(j.statePath(), spliceState{
+			SourceHost: "mysql-0.mysql",
+			Start:      sourceCoord{File: "binlog.000004", Pos: uint64(b.largeTxAt)},
+			End:        sourceCoord{File: "binlog.000004", Pos: uint64(gtidEnd)},
+			RelayLog:   "relay-bin.000002",
+		}))
+		before, err := os.ReadFile(j.relay.target)
+		require.NoError(t, err)
+
+		require.ErrorIs(t, run(t.Context(), j.cfg), errOrphanTail)
+		assert.NoFileExists(t, j.statePath(), "the next attempt must not resume from it again")
+
+		require.NoError(t, run(t.Context(), j.cfg))
+		after, err := os.ReadFile(j.relay.target)
+		require.NoError(t, err)
+		assert.True(t, strings.HasPrefix(string(after), string(before)))
+		assert.True(t, strings.HasSuffix(string(after), content[b.largeTxAt:b.stopAt]), "the retry splices from the receiver position")
+	})
+
 	t.Run("a recorded end the source no longer has fails the attempt", func(t *testing.T) {
 		j := newJobFixture(t)
 		require.NoError(t, saveSpliceState(j.statePath(), spliceState{
 			SourceHost: "mysql-0.mysql",
 			Start:      sourceCoord{File: "binlog.000004", Pos: j.src.position},
 			End:        sourceCoord{File: "binlog.000003", Pos: 4},
+			RelayLog:   "relay-bin.000002",
 		}))
 
 		require.ErrorContains(t, run(t.Context(), j.cfg), "fetch logs from source")
@@ -568,6 +620,7 @@ func TestRun(t *testing.T) {
 			Start:      sourceCoord{File: "binlog.000004", Pos: uint64(gtidEnd)},
 			End:        sourceCoord{File: "binlog.000004", Pos: uint64(b.stopAt)},
 			GTIDs:      fromLargeTx(t, b),
+			RelayLog:   "relay-bin.000002",
 		}, j.state(t))
 
 		// the receiver never reconnected, so attempt 2 reads the same stale position
