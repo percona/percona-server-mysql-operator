@@ -28,7 +28,10 @@ const (
 	maxFDESize = 1 << 16
 )
 
-var errNoFDE = errors.New("no format description event")
+var (
+	errNoFDE   = errors.New("no format description event")
+	errNoEvent = errors.New("no whole event")
+)
 
 type sourceHeader struct {
 	serverID    uint32
@@ -73,7 +76,7 @@ func readSourceHeader(path string) (sourceHeader, error) {
 	}, nil
 }
 
-func rotateEvent(logName string, h sourceHeader) []byte {
+func rotateEvent(logName string, pos uint64, h sourceHeader) []byte {
 	size := eventHeaderLen + 8 + len(logName)
 	if h.checksummed {
 		size += checksumLen
@@ -84,7 +87,7 @@ func rotateEvent(logName string, h sourceHeader) []byte {
 	binary.LittleEndian.PutUint32(e[5:9], h.serverID)
 	binary.LittleEndian.PutUint32(e[9:13], uint32(size))
 	binary.LittleEndian.PutUint16(e[17:19], logEventArtificialF)
-	binary.LittleEndian.PutUint64(e[eventHeaderLen:], binlogStartPos)
+	binary.LittleEndian.PutUint64(e[eventHeaderLen:], pos)
 	copy(e[eventHeaderLen+8:], logName)
 
 	if h.checksummed {
@@ -107,12 +110,90 @@ func appendRotate(w io.Writer, sourceLog string) error {
 		return err
 	}
 
-	n, err := w.Write(rotateEvent(name, h))
+	n, err := w.Write(rotateEvent(name, binlogStartPos, h))
 	if err != nil {
 		return err
 	}
 
 	log.Printf("written %d bytes of Rotate event for %s", n, name)
+
+	return nil
+}
+
+// eventHeader reads the source's server id and checksum setting off the event at
+// at, for a log cut mid-file that has no format description event to read them from
+func eventHeader(path string, at int64) (sourceHeader, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return sourceHeader{}, err
+	}
+	defer f.Close() //nolint:errcheck
+
+	name := filepath.Base(path)
+
+	header := make([]byte, eventHeaderLen)
+	if _, err := f.ReadAt(header, at); err != nil {
+		return sourceHeader{}, fmt.Errorf("%s has %w at %d: %w", name, errNoEvent, at, err)
+	}
+
+	size := int64(binary.LittleEndian.Uint32(header[9:13]))
+	if size < eventHeaderLen {
+		return sourceHeader{}, fmt.Errorf("%s has %w at %d: it declares %d bytes", name, errNoEvent, at, size)
+	}
+
+	// an event too short to carry a checksum carries none
+	body := size - checksumLen
+	if body < eventHeaderLen {
+		body = size
+	}
+
+	crc := crc32.NewIEEE()
+	n, err := io.Copy(crc, io.NewSectionReader(f, at, body))
+	if err == nil && n < body {
+		err = io.ErrUnexpectedEOF
+	}
+	if err != nil {
+		return sourceHeader{}, fmt.Errorf("%s has %w at %d: %w", name, errNoEvent, at, err)
+	}
+
+	h := sourceHeader{serverID: binary.LittleEndian.Uint32(header[5:9])}
+	if body == size {
+		return h, nil
+	}
+
+	trailer := make([]byte, checksumLen)
+	if _, err := f.ReadAt(trailer, at+body); err != nil {
+		if errors.Is(err, io.EOF) {
+			err = io.ErrUnexpectedEOF
+		}
+		return sourceHeader{}, fmt.Errorf("%s has %w at %d: %w", name, errNoEvent, at, err)
+	}
+	h.checksummed = binary.LittleEndian.Uint32(trailer) == crc.Sum32()
+
+	return h, nil
+}
+
+// appendFirstRotate names where the first source log, cut mid-file, starts in
+// the source's binary log
+func appendFirstRotate(w io.Writer, sourceLog string, at sourceCoord) error {
+	name := filepath.Base(sourceLog)
+
+	h, err := eventHeader(sourceLog, 0)
+	if err != nil {
+		if errors.Is(err, errNoEvent) {
+			log.Printf("WARNING: appending %s without a Rotate event: %v", name, err)
+			return nil
+		}
+
+		return err
+	}
+
+	n, err := w.Write(rotateEvent(at.File, at.Pos, h))
+	if err != nil {
+		return err
+	}
+
+	log.Printf("written %d bytes of Rotate event for %s", n, at)
 
 	return nil
 }

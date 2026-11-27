@@ -418,7 +418,7 @@ func eventEnd(content string, at int) int {
 
 // relayRotate is the Rotate event FLUSH RELAY LOGS closes a relay log with
 func relayRotate(next string) string {
-	e := rotateEvent(next, sourceHeader{serverID: 2})
+	e := rotateEvent(next, binlogStartPos, sourceHeader{serverID: 2})
 	binary.LittleEndian.PutUint16(e[17:19], logEventRelayLogF)
 
 	return string(e)
@@ -524,7 +524,7 @@ func TestReceivedPart(t *testing.T) {
 		b := realBinlogs[1]
 		content := b.read(t)
 		txEnd := b.largeTxAt + b.largeTxLen
-		next := string(rotateEvent("binlog.000005", sourceHeader{serverID: 1}))
+		next := string(rotateEvent("binlog.000005", binlogStartPos, sourceHeader{serverID: 1}))
 		relayLogs := relayLogsOf(t, content[:txEnd]+next, magic)
 
 		carried, err := receivedPart(relayLogs, relayLogs[0], uint64(eventEnd(content, b.largeTxAt)))
@@ -773,7 +773,7 @@ func TestK8SPS972StaleReceiverPosition(t *testing.T) {
 
 			before, err := os.Stat(relayLogs[2])
 			require.NoError(t, err)
-			target, err := updateRelayLogs(logs, relayLogs[applierAt], relayLogs)
+			target, err := updateRelayLogs(logs, nil, relayLogs[applierAt], relayLogs)
 			require.NoError(t, err)
 
 			got, err := os.ReadFile(target)

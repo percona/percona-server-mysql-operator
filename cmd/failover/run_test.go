@@ -201,7 +201,7 @@ func TestRun(t *testing.T) {
 
 		after, err := os.ReadFile(j.relay.target)
 		require.NoError(t, err)
-		assert.Equal(t, string(before)+binlogEvent("four-tail")+binlogEvent("whole-five")+binlogEvent("whole-six"), string(after))
+		assert.Equal(t, string(before)+string(rotateEvent("binlog.000004", j.src.position, sourceHeader{}))+binlogEvent("four-tail")+binlogEvent("whole-five")+binlogEvent("whole-six"), string(after))
 		j.relay.assertUntouched(t)
 		assert.NoDirExists(t, j.cfg.stagingDir, "the staged logs must be removed once applied")
 	})
@@ -250,7 +250,7 @@ func TestRun(t *testing.T) {
 
 		after, err := os.ReadFile(j.relay.target)
 		require.NoError(t, err)
-		assert.Equal(t, string(before)+binlogEvent("four-tail")+binlogEvent("whole-five")+binlogEvent("whole-six"), string(after),
+		assert.Equal(t, string(before)+string(rotateEvent("binlog.000004", j.src.position, sourceHeader{}))+binlogEvent("four-tail")+binlogEvent("whole-five")+binlogEvent("whole-six"), string(after),
 			"the splice must land even when the job does not wait for it")
 		assert.NoDirExists(t, j.cfg.stagingDir, "the staged logs are spliced and no longer needed")
 	})
@@ -422,6 +422,22 @@ func TestRun(t *testing.T) {
 		})
 	}
 
+	t.Run("a splice that carries a transaction gets no Rotate before it", func(t *testing.T) {
+		j := newJobFixture(t)
+		b := realBinlogs[1]
+		content := b.read(t)
+		gtidEnd := eventEnd(content, b.largeTxAt)
+		j.useRealBinlog(t, content, gtidEnd)
+		before, err := os.ReadFile(j.relay.target)
+		require.NoError(t, err)
+
+		require.NoError(t, run(t.Context(), j.cfg))
+
+		after, err := os.ReadFile(j.relay.target)
+		require.NoError(t, err)
+		assert.Equal(t, string(before)+content[gtidEnd:b.stopAt], string(after))
+	})
+
 	t.Run("a retried attempt appends to the same log", func(t *testing.T) {
 		j := newJobFixture(t)
 		j.cfg.sourcePassword = func() (string, error) { return "wrong", nil }
@@ -447,7 +463,7 @@ func TestRun(t *testing.T) {
 
 		after, err := os.ReadFile(j.relay.target)
 		require.NoError(t, err)
-		assert.Equal(t, string(before)+binlogEvent("four-tail")+binlogEvent("whole-five")+binlogEvent("whole-six"),
+		assert.Equal(t, string(before)+string(rotateEvent("binlog.000004", j.src.position, sourceHeader{}))+binlogEvent("four-tail")+binlogEvent("whole-five")+binlogEvent("whole-six"),
 			string(after), "everything up to the last whole event must still be spliced")
 		j.relay.assertUntouched(t)
 	})
@@ -761,6 +777,20 @@ func TestProductionConfig(t *testing.T) {
 }
 
 // jobLog returns the log file the runs in dir wrote.
+// useRealBinlog makes content the source's only binary log and leaves the relay
+// logs holding its first relayed bytes, the receiver having read that far
+func (j *jobFixture) useRealBinlog(t *testing.T, content string, relayed int) {
+	t.Helper()
+
+	for _, name := range []string{"binlog.000005", "binlog.000006"} {
+		require.NoError(t, os.Remove(filepath.Join(j.src.dir, name)))
+	}
+	writeFile(t, j.src.dir, "binlog.000004", []byte(content))
+	writeIndex(t, filepath.Join(j.src.dir, "binlog.index"), "./binlog.000004")
+	writeFile(t, j.relay.dir, "relay-bin.000002", []byte(content[:relayed]+relayRotate("relay-bin.000003")))
+	j.fake.positions.SourcePos = uint64(relayed)
+}
+
 func jobLog(t *testing.T, dir string) string {
 	t.Helper()
 

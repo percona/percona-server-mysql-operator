@@ -456,7 +456,7 @@ func TestUpdateRelayLogs(t *testing.T) {
 		before, err := os.ReadFile(l.target)
 		require.NoError(t, err)
 
-		target, err := updateRelayLogs(newSourceLogs(t), "relay-bin.000002", l.logs(t))
+		target, err := updateRelayLogs(newSourceLogs(t), nil, "relay-bin.000002", l.logs(t))
 
 		require.NoError(t, err)
 		assert.Equal(t, l.target, target)
@@ -474,7 +474,7 @@ func TestUpdateRelayLogs(t *testing.T) {
 	t.Run("an applier behind the target is fine", func(t *testing.T) {
 		l := newRelayLayout(t)
 
-		target, err := updateRelayLogs(newSourceLogs(t), "relay-bin.000001", l.logs(t))
+		target, err := updateRelayLogs(newSourceLogs(t), nil, "relay-bin.000001", l.logs(t))
 
 		require.NoError(t, err)
 		assert.Equal(t, l.target, target)
@@ -486,7 +486,7 @@ func TestUpdateRelayLogs(t *testing.T) {
 		before, err := os.ReadFile(l.target)
 		require.NoError(t, err)
 
-		_, err = updateRelayLogs(newSourceLogs(t), "relay-bin.000003", l.logs(t))
+		_, err = updateRelayLogs(newSourceLogs(t), nil, "relay-bin.000003", l.logs(t))
 
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "applier is on relay-bin.000003, ahead of the newest closed relay log relay-bin.000002")
@@ -504,7 +504,7 @@ func TestUpdateRelayLogs(t *testing.T) {
 		binlogFile(t, l.dir, "new-relay.000001", "")
 		writeIndex(t, l.index, "./relay-bin.000001", "./relay-bin.000002", "./relay-bin.000003", "./new-relay.000001")
 
-		_, err := updateRelayLogs(newSourceLogs(t), "new-relay.000001", l.logs(t))
+		_, err := updateRelayLogs(newSourceLogs(t), nil, "new-relay.000001", l.logs(t))
 
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "applier is on new-relay.000001, ahead of the newest closed relay log relay-bin.000003")
@@ -520,7 +520,7 @@ func TestUpdateRelayLogs(t *testing.T) {
 		binlogFile(t, l.dir, "new-relay.000002", "")
 		writeIndex(t, l.index, "./relay-bin.000009", "./new-relay.000001", "./new-relay.000002")
 
-		got, err := updateRelayLogs(newSourceLogs(t), "relay-bin.000009", l.logs(t))
+		got, err := updateRelayLogs(newSourceLogs(t), nil, "relay-bin.000009", l.logs(t))
 
 		require.NoError(t, err)
 		assert.Equal(t, target, got)
@@ -534,7 +534,7 @@ func TestUpdateRelayLogs(t *testing.T) {
 		l := newRelayLayout(t)
 		writeIndex(t, l.index, "./relay-bin.000001")
 
-		_, err := updateRelayLogs(newSourceLogs(t), "relay-bin.000001", l.logs(t))
+		_, err := updateRelayLogs(newSourceLogs(t), nil, "relay-bin.000001", l.logs(t))
 
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "get relay log to append to")
@@ -545,7 +545,7 @@ func TestUpdateRelayLogs(t *testing.T) {
 		l := newRelayLayout(t)
 		require.NoError(t, os.Remove(l.target))
 
-		_, err := updateRelayLogs(newSourceLogs(t), "relay-bin.000002", l.logs(t))
+		_, err := updateRelayLogs(newSourceLogs(t), nil, "relay-bin.000002", l.logs(t))
 
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "stat ")
@@ -557,7 +557,7 @@ func TestUpdateRelayLogs(t *testing.T) {
 		require.NoError(t, os.Remove(l.target))
 		require.NoError(t, os.Mkdir(l.target, 0o755))
 
-		_, err := updateRelayLogs(newSourceLogs(t), "relay-bin.000002", l.logs(t))
+		_, err := updateRelayLogs(newSourceLogs(t), nil, "relay-bin.000002", l.logs(t))
 
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "open ")
@@ -566,7 +566,7 @@ func TestUpdateRelayLogs(t *testing.T) {
 	t.Run("an applier relay log the index does not list", func(t *testing.T) {
 		l := newRelayLayout(t)
 
-		_, err := updateRelayLogs(newSourceLogs(t), "relay-bin", l.logs(t))
+		_, err := updateRelayLogs(newSourceLogs(t), nil, "relay-bin", l.logs(t))
 
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), `the index does not list the applier's relay log "relay-bin"`)
@@ -576,7 +576,7 @@ func TestUpdateRelayLogs(t *testing.T) {
 	t.Run("uninitialized applier", func(t *testing.T) {
 		l := newRelayLayout(t)
 
-		_, err := updateRelayLogs(newSourceLogs(t), "", l.logs(t))
+		_, err := updateRelayLogs(newSourceLogs(t), nil, "", l.logs(t))
 
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), `the index does not list the applier's relay log ""`)
@@ -593,7 +593,7 @@ func TestUpdateRelayLogs(t *testing.T) {
 			writeFile(t, srcDir, "binlog.000005", []byte("NOPEwhole-five")),
 		}
 
-		_, err = updateRelayLogs(sourceLogs, "relay-bin.000002", l.logs(t))
+		_, err = updateRelayLogs(sourceLogs, nil, "relay-bin.000002", l.logs(t))
 
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "unexpected magic number")
@@ -618,7 +618,7 @@ func TestUpdateRelayLogs(t *testing.T) {
 			writeFile(t, srcDir, "binlog.000005", []byte("NOPEwhole-five")),
 		}
 
-		_, err := updateRelayLogs(sourceLogs, "relay-bin.000002", l.logs(t))
+		_, err := updateRelayLogs(sourceLogs, nil, "relay-bin.000002", l.logs(t))
 
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "unexpected magic number")
@@ -630,7 +630,7 @@ func TestUpdateRelayLogs(t *testing.T) {
 		before, err := os.ReadFile(l.target)
 		require.NoError(t, err)
 
-		_, err = updateRelayLogs([]string{filepath.Join(t.TempDir(), "binlog.000004")},
+		_, err = updateRelayLogs([]string{filepath.Join(t.TempDir(), "binlog.000004")}, nil,
 			"relay-bin.000002", l.logs(t))
 
 		require.Error(t, err)
@@ -647,7 +647,7 @@ func TestUpdateRelayLogs(t *testing.T) {
 		require.NoError(t, err)
 		empty := writeFile(t, t.TempDir(), "binlog.000004", nil)
 
-		target, err := updateRelayLogs([]string{empty}, "relay-bin.000002", l.logs(t))
+		target, err := updateRelayLogs([]string{empty}, nil, "relay-bin.000002", l.logs(t))
 
 		require.NoError(t, err)
 		assert.Equal(t, "relay-bin.000002", target)
@@ -663,7 +663,7 @@ func TestUpdateRelayLogs(t *testing.T) {
 		writeIndex(t, l.index, "./relay-bin.000003")
 		empty := writeFile(t, t.TempDir(), "binlog.000004", nil)
 
-		target, err := updateRelayLogs([]string{empty}, "relay-bin.000003", l.logs(t))
+		target, err := updateRelayLogs([]string{empty}, nil, "relay-bin.000003", l.logs(t))
 
 		require.NoError(t, err)
 		assert.Equal(t, "relay-bin.000003", target)
@@ -673,7 +673,7 @@ func TestUpdateRelayLogs(t *testing.T) {
 		l := newRelayLayout(t)
 		writeIndex(t, l.index, "./relay-bin.000003")
 
-		target, err := updateRelayLogs(nil, "relay-bin.000003", l.logs(t))
+		target, err := updateRelayLogs(nil, nil, "relay-bin.000003", l.logs(t))
 
 		require.NoError(t, err)
 		assert.Equal(t, "relay-bin.000003", target)
@@ -682,7 +682,7 @@ func TestUpdateRelayLogs(t *testing.T) {
 	t.Run("nothing to splice tolerates an uninitialized applier", func(t *testing.T) {
 		l := newRelayLayout(t)
 
-		target, err := updateRelayLogs(nil, "", l.logs(t))
+		target, err := updateRelayLogs(nil, nil, "", l.logs(t))
 
 		require.NoError(t, err)
 		assert.Empty(t, target)
@@ -700,13 +700,13 @@ func TestUpdateRelayLogs(t *testing.T) {
 		first := writeFile(t, dir, "binlog.000004", []byte("tail-of-four"))
 		second := writeFile(t, dir, "binlog.000005", append([]byte(magic), append(fde(42, true), []byte("whole-five")...)...))
 
-		_, err = updateRelayLogs([]string{first, second}, "relay-bin.000002", l.logs(t))
+		_, err = updateRelayLogs([]string{first, second}, nil, "relay-bin.000002", l.logs(t))
 		require.NoError(t, err)
 
 		after, err := os.ReadFile(l.target)
 		require.NoError(t, err)
 		want := string(before) + "tail-of-four" +
-			string(rotateEvent("binlog.000005", h)) + string(fde(42, true)) + "whole-five"
+			string(rotateEvent("binlog.000005", binlogStartPos, h)) + string(fde(42, true)) + "whole-five"
 		assert.Equal(t, want, string(after))
 
 		assert.Equal(t, 1, bytes.Count(after, binlogMagic), "only the relay log's own magic number may remain")
@@ -718,7 +718,7 @@ func TestUpdateRelayLogs(t *testing.T) {
 		before, err := os.ReadFile(l.target)
 		require.NoError(t, err)
 
-		_, err = updateRelayLogs(newSourceLogs(t), "relay-bin.000002", l.logs(t))
+		_, err = updateRelayLogs(newSourceLogs(t), nil, "relay-bin.000002", l.logs(t))
 		require.NoError(t, err)
 
 		after, err := os.ReadFile(l.target)
@@ -781,7 +781,7 @@ func TestSpliceInto(t *testing.T) {
 		before, err := os.ReadFile(l.target)
 		require.NoError(t, err)
 
-		require.NoError(t, spliceInto(l.target, uint64(len(before)), newSourceLogs(t)))
+		require.NoError(t, spliceInto(l.target, uint64(len(before)), nil, newSourceLogs(t)))
 
 		after, err := os.ReadFile(l.target)
 		require.NoError(t, err)
@@ -802,7 +802,7 @@ func TestSpliceInto(t *testing.T) {
 			binlogFile(t, srcDir, "binlog.000006", "whole-six"),
 		}
 
-		err = spliceInto(l.target, uint64(len(before)), sourceLogs)
+		err = spliceInto(l.target, uint64(len(before)), nil, sourceLogs)
 
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "no such file")
@@ -819,10 +819,61 @@ func TestSpliceInto(t *testing.T) {
 		require.NoError(t, err)
 		require.NotEmpty(t, before)
 
-		err = spliceInto(l.target, uint64(len(before)), []string{filepath.Join(t.TempDir(), "binlog.000004")})
+		err = spliceInto(l.target, uint64(len(before)), nil, []string{filepath.Join(t.TempDir(), "binlog.000004")})
 
 		require.Error(t, err)
 
+		after, err := os.ReadFile(l.target)
+		require.NoError(t, err)
+		assert.Equal(t, before, after)
+	})
+}
+
+func TestSpliceIntoFirstSegment(t *testing.T) {
+	first := &sourceCoord{File: "binlog.000004", Pos: 1234}
+
+	t.Run("precedes the first source log with a Rotate naming its position", func(t *testing.T) {
+		l := newRelayLayout(t)
+		before, err := os.ReadFile(l.target)
+		require.NoError(t, err)
+		dir := t.TempDir()
+		sourceLogs := []string{
+			writeFile(t, dir, "binlog.000004", []byte(binlogEvent("four-tail"))),
+			binlogFile(t, dir, "binlog.000005", "whole-five"),
+		}
+
+		require.NoError(t, spliceInto(l.target, uint64(len(before)), first, sourceLogs))
+
+		after, err := os.ReadFile(l.target)
+		require.NoError(t, err)
+		assert.Equal(t, string(before)+string(rotateEvent("binlog.000004", 1234, sourceHeader{}))+binlogEvent("four-tail")+"whole-five", string(after))
+	})
+
+	t.Run("a first log with no whole event gets no Rotate", func(t *testing.T) {
+		l := newRelayLayout(t)
+		before, err := os.ReadFile(l.target)
+		require.NoError(t, err)
+
+		require.NoError(t, spliceInto(l.target, uint64(len(before)), first, newSourceLogs(t)))
+
+		after, err := os.ReadFile(l.target)
+		require.NoError(t, err)
+		assert.Equal(t, string(before)+"tail-of-four"+"whole-five"+"whole-six", string(after))
+	})
+
+	t.Run("rolls the Rotate back when a later source log fails", func(t *testing.T) {
+		l := newRelayLayout(t)
+		before, err := os.ReadFile(l.target)
+		require.NoError(t, err)
+		dir := t.TempDir()
+		sourceLogs := []string{
+			writeFile(t, dir, "binlog.000004", []byte(binlogEvent("four-tail"))),
+			filepath.Join(dir, "binlog.000005"),
+		}
+
+		err = spliceInto(l.target, uint64(len(before)), first, sourceLogs)
+
+		require.ErrorContains(t, err, "no such file")
 		after, err := os.ReadFile(l.target)
 		require.NoError(t, err)
 		assert.Equal(t, before, after)

@@ -342,17 +342,27 @@ func run(ctx context.Context, cfg failoverConfig) (err error) {
 	// with no closed relay log, updateRelayLogs refuses whatever the source sent,
 	// so leave the fetched logs as they came
 	var fetchedGTIDs string
+	var dropped int64
 	if _, err := relayLogs.lastClosed(); err != nil {
 		log.Printf("WARNING: not checking the fetched logs: %v", err)
 	} else {
-		fetchedGTIDs, _, err = trimSourceLogs(sourceLogs, carried, dropOrphan)
+		fetchedGTIDs, dropped, err = trimSourceLogs(sourceLogs, carried, dropOrphan)
 		if err != nil {
 			return fmt.Errorf("check fetched logs: %w", err)
 		}
 		log.Printf("Fetched logs carry GTIDs %q", fetchedGTIDs)
 	}
 
-	relayLog, err := updateRelayLogs(sourceLogs, positions.RelayLog, relayLogs)
+	// the applier takes source coordinates from Rotate events, so without one the
+	// first segment would count on from whatever log it was on before
+	var first *sourceCoord
+	if carried == nil && len(sourceLogs) > 0 {
+		if fi, err := os.Stat(sourceLogs[0]); err == nil && fi.Size() > 0 {
+			first = &sourceCoord{File: positions.SourceLog, Pos: positions.SourcePos + uint64(dropped)}
+		}
+	}
+
+	relayLog, err := updateRelayLogs(sourceLogs, first, positions.RelayLog, relayLogs)
 	if err != nil {
 		return fmt.Errorf("update relay logs: %w", err)
 	}
@@ -805,9 +815,20 @@ func pendingBytes(sourceLogs []string) (uint64, error) {
 	return total, nil
 }
 
+// sourceCoord is a position in one of the source's binary logs
+type sourceCoord struct {
+	File string `json:"file"`
+	Pos  uint64 `json:"pos"`
+}
+
+func (c sourceCoord) String() string {
+	return fmt.Sprintf("%s:%d", c.File, c.Pos)
+}
+
 // updateRelayLogs appends the binary logs fetched from the source to the newest
-// relay log mysqld has already closed.
-func updateRelayLogs(sourceLogs []string, relayLog string, relayLogs relayIndex) (string, error) {
+// relay log mysqld has already closed; first, if any, is where the first of them
+// starts in the source's binary log
+func updateRelayLogs(sourceLogs []string, first *sourceCoord, relayLog string, relayLogs relayIndex) (string, error) {
 	pending, err := pendingBytes(sourceLogs)
 	if err != nil {
 		return "", err
@@ -843,7 +864,7 @@ func updateRelayLogs(sourceLogs []string, relayLog string, relayLogs relayIndex)
 
 	log.Printf("updateRelayLogs sourceLogs=%d pending=%d relayLog=%s target=%s startPos=%d", len(sourceLogs), pending, relayLog, target, startPos)
 
-	if err := spliceInto(target, startPos, sourceLogs); err != nil {
+	if err := spliceInto(target, startPos, first, sourceLogs); err != nil {
 		return "", err
 	}
 
@@ -854,13 +875,22 @@ func updateRelayLogs(sourceLogs []string, relayLog string, relayLogs relayIndex)
 // it had before if any of them fails. mysqld reads a half-written append as a
 // corrupt event and the SQL thread never gets past it, so a failed splice must
 // leave nothing behind for the next attempt to trip over.
-func spliceInto(target string, startPos uint64, sourceLogs []string) error {
+func spliceInto(target string, startPos uint64, first *sourceCoord, sourceLogs []string) error {
 	relay, err := os.OpenFile(target, os.O_APPEND|os.O_WRONLY, 0)
 	if err != nil {
 		return fmt.Errorf("open %s: %w", target, err)
 	}
 
 	for i, sourceLog := range sourceLogs {
+		if i == 0 && first != nil {
+			if err := appendFirstRotate(relay, sourceLog, *first); err != nil {
+				return errors.Join(
+					fmt.Errorf("append Rotate event for %s: %w", first, err),
+					rollbackSplice(relay, target, startPos),
+				)
+			}
+		}
+
 		// A receiver precedes every source rotation with an artificial Rotate event
 		// naming the new file. Without it the applier keeps reporting the previous
 		// file's name while taking the new file's positions, so its source

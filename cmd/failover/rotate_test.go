@@ -114,7 +114,7 @@ func TestReadSourceHeader(t *testing.T) {
 
 func TestRotateEvent(t *testing.T) {
 	t.Run("carries the source's server id, an artificial flag and position 4", func(t *testing.T) {
-		e := rotateEvent("binlog.000005", sourceHeader{serverID: 42, checksummed: true})
+		e := rotateEvent("binlog.000005", binlogStartPos, sourceHeader{serverID: 42, checksummed: true})
 
 		require.Len(t, e, eventHeaderLen+8+len("binlog.000005")+checksumLen)
 		assert.Zero(t, binary.LittleEndian.Uint32(e[0:4]), "an artificial event carries no timestamp")
@@ -131,10 +131,56 @@ func TestRotateEvent(t *testing.T) {
 			binary.LittleEndian.Uint32(e[len(e)-checksumLen:]))
 	})
 
+	t.Run("names the position it is given", func(t *testing.T) {
+		e := rotateEvent("binlog.000003", 12191703, sourceHeader{serverID: 42})
+
+		assert.Equal(t, uint64(12191703), binary.LittleEndian.Uint64(e[19:27]))
+		assert.Equal(t, "binlog.000003", string(e[27:]))
+	})
+
 	t.Run("omits the checksum when the source does not use one", func(t *testing.T) {
-		e := rotateEvent("binlog.000005", sourceHeader{serverID: 42})
+		e := rotateEvent("binlog.000005", binlogStartPos, sourceHeader{serverID: 42})
 
 		require.Len(t, e, eventHeaderLen+8+len("binlog.000005"))
 		assert.Equal(t, "binlog.000005", string(e[27:]))
+	})
+}
+
+func TestEventHeader(t *testing.T) {
+	t.Run("a checksummed event of a real binary log", func(t *testing.T) {
+		b := realBinlogs[1]
+		content := b.read(t)
+		path := writeFile(t, t.TempDir(), "binlog.000004", []byte(content[b.largeTxAt:]))
+
+		h, err := eventHeader(path, 0)
+
+		require.NoError(t, err)
+		assert.Equal(t, sourceHeader{serverID: binary.LittleEndian.Uint32([]byte(content[b.largeTxAt+5 : b.largeTxAt+9])), checksummed: true}, h)
+		assert.NotZero(t, h.serverID)
+	})
+
+	t.Run("an event with no checksum", func(t *testing.T) {
+		path := writeFile(t, t.TempDir(), "binlog.000004", []byte(binlogEvent("four-head")+binlogEvent("four-tail")))
+
+		h, err := eventHeader(path, int64(len(binlogEvent("four-head"))))
+
+		require.NoError(t, err)
+		assert.Equal(t, sourceHeader{}, h)
+	})
+
+	t.Run("no event at the offset", func(t *testing.T) {
+		path := writeFile(t, t.TempDir(), "binlog.000004", []byte(binlogEvent("four-tail")))
+
+		_, err := eventHeader(path, 100)
+
+		require.EqualError(t, err, "binlog.000004 has no whole event at 100: EOF")
+	})
+
+	t.Run("an event that runs past the end", func(t *testing.T) {
+		path := writeFile(t, t.TempDir(), "binlog.000004", []byte(tornEvent("four-tail")))
+
+		_, err := eventHeader(path, 0)
+
+		require.EqualError(t, err, "binlog.000004 has no whole event at 0: unexpected EOF")
 	})
 }
