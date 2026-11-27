@@ -326,6 +326,9 @@ func run(ctx context.Context, cfg failoverConfig) (err error) {
 	if err != nil {
 		log.Printf("WARNING: not waiting for a transaction the relay log may end inside: %v", err)
 	}
+	// without knowing what the relay logs end inside, a fetched head with no GTID
+	// event might be the only copy of that transaction's rest
+	dropOrphan := err == nil
 	if carried != nil {
 		log.Printf("Relay log ends inside transaction %s after %d of its %d bytes", carried, carried.received, carried.txLen)
 	}
@@ -342,7 +345,7 @@ func run(ctx context.Context, cfg failoverConfig) (err error) {
 	if _, err := relayLogs.lastClosed(); err != nil {
 		log.Printf("WARNING: not checking the fetched logs: %v", err)
 	} else {
-		fetchedGTIDs, err = trimSourceLogs(sourceLogs, carried)
+		fetchedGTIDs, _, err = trimSourceLogs(sourceLogs, carried, dropOrphan)
 		if err != nil {
 			return fmt.Errorf("check fetched logs: %w", err)
 		}

@@ -15,6 +15,27 @@ const (
 	anonymousGTIDEventType = 34
 	taggedGTIDEventType    = 42
 
+	// events that only appear inside a transaction
+	queryEventType              = 2
+	intvarEventType             = 5
+	appendBlockEventType        = 9
+	deleteFileEventType         = 11
+	randEventType               = 13
+	userVarEventType            = 14
+	xidEventType                = 16
+	beginLoadQueryEventType     = 17
+	executeLoadQueryEventType   = 18
+	tableMapEventType           = 19
+	writeRowsV1EventType        = 23
+	updateRowsV1EventType       = 24
+	deleteRowsV1EventType       = 25
+	rowsQueryEventType          = 29
+	writeRowsEventType          = 30
+	updateRowsEventType         = 31
+	deleteRowsEventType         = 32
+	partialUpdateRowsEventType  = 39
+	transactionPayloadEventType = 40
+
 	// flags, sid, gno, lt_type, last_committed and sequence_number
 	gtidFixedLen = 1 + 16 + 8 + 1 + 8 + 8
 

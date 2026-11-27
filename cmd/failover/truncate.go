@@ -13,13 +13,16 @@ import (
 	"github.com/percona/percona-server-mysql-operator/pkg/mysql/gtid"
 )
 
-var errTornBinlog = errors.New("binary log ends inside an event")
+var (
+	errTornBinlog = errors.New("binary log ends inside an event")
+	errOrphanTail = errors.New("the fetched logs start inside a transaction whose start the relay logs do not hold")
+)
 
 // trimSourceLogs cuts every staged log back to the end of its last complete
 // transaction and returns the GTIDs of the transactions left in them
-func trimSourceLogs(sourceLogs []string, carried *carriedTx) (string, error) {
+func trimSourceLogs(sourceLogs []string, carried *carriedTx, dropOrphan bool) (gtids string, dropped int64, err error) {
 	scans := make([]logScan, 0, len(sourceLogs))
-	gtids := make(gtid.Set)
+	set := make(gtid.Set)
 
 	for i, path := range sourceLogs {
 		// The first log is cut at the position the replica had already read, which
@@ -32,33 +35,47 @@ func trimSourceLogs(sourceLogs []string, carried *carriedTx) (string, error) {
 
 		scan, err := scanLog(path, start, first)
 		if err != nil {
-			return "", err
+			return "", 0, err
 		}
 
 		// only the source's last write can be torn; anything else is a log we cannot trust.
 		if i < len(sourceLogs)-1 {
 			name := filepath.Base(path)
 			if torn := scan.size - scan.eventsEnd; torn > 0 {
-				return "", fmt.Errorf("%w: %s has %d byte(s) after its last complete event", errTornBinlog, name, torn)
+				return "", 0, fmt.Errorf("%w: %s has %d byte(s) after its last complete event", errTornBinlog, name, torn)
 			}
 			if scan.openTx != nil {
-				return "", fmt.Errorf("%w: %s ends inside transaction %s", errTornBinlog, name, scan.openTx)
+				return "", 0, fmt.Errorf("%w: %s ends inside transaction %s", errTornBinlog, name, scan.openTx)
 			}
 		}
 
-		gtids.AddSet(scan.gtids)
+		if i == 0 && scan.orphan > 0 && !dropOrphan {
+			return "", 0, fmt.Errorf("%w: %s holds %d byte(s) of it", errOrphanTail, filepath.Base(path), scan.orphan)
+		}
+
+		set.AddSet(scan.gtids)
 		scans = append(scans, scan)
 	}
 
 	for i, scan := range scans {
 		name := filepath.Base(sourceLogs[i])
-		if scan.keep == scan.size {
+		var head int64
+		if i == 0 {
+			head = scan.orphan
+		}
+
+		if scan.keep == scan.size && head == 0 {
 			if scan.openTx != nil {
 				log.Printf("WARNING: %s holds none of the rest of transaction %s, so the relay log keeps only its start", name, scan.openTx)
 			}
 			continue
 		}
 
+		if head > 0 {
+			// only a splice of an earlier attempt leaves the receiver inside a
+			// transaction with no part of it carried, and that splice relayed it whole
+			log.Printf("WARNING: dropping %d byte(s) of a transaction an earlier attempt already relayed from the head of %s", head, name)
+		}
 		if torn := scan.size - scan.eventsEnd; torn > 0 {
 			// The source died writing these, so they are a transaction it never
 			// committed and never sent anywhere.
@@ -71,12 +88,59 @@ func trimSourceLogs(sourceLogs []string, carried *carriedTx) (string, error) {
 			log.Printf("Dropping the Stop event from the end of %s: the source shut down cleanly", name)
 		}
 
+		if head > 0 {
+			if err := cutLog(sourceLogs[i], head, max(scan.keep, head)); err != nil {
+				return "", 0, fmt.Errorf("drop the head of %s: %w", name, err)
+			}
+			dropped = head
+			continue
+		}
+
 		if err := os.Truncate(sourceLogs[i], scan.keep); err != nil {
-			return "", fmt.Errorf("truncate %s: %w", name, err)
+			return "", 0, fmt.Errorf("truncate %s: %w", name, err)
 		}
 	}
 
-	return gtids.String(), nil
+	return set.String(), dropped, nil
+}
+
+// cutLog rewrites path to hold only its bytes in [from, to)
+func cutLog(path string, from, to int64) error {
+	src, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer src.Close() //nolint:errcheck
+
+	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name()) //nolint:errcheck
+
+	if _, err := io.Copy(tmp, io.NewSectionReader(src, from, to-from)); err != nil {
+		tmp.Close() //nolint:errcheck
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+
+	return os.Rename(tmp.Name(), path)
+}
+
+// isTxBodyEvent reports whether an event of type t only appears inside a transaction
+func isTxBodyEvent(t byte) bool {
+	switch t {
+	case queryEventType, intvarEventType, appendBlockEventType, deleteFileEventType, randEventType,
+		userVarEventType, xidEventType, beginLoadQueryEventType, executeLoadQueryEventType, tableMapEventType,
+		writeRowsV1EventType, updateRowsV1EventType, deleteRowsV1EventType, rowsQueryEventType,
+		writeRowsEventType, updateRowsEventType, deleteRowsEventType, partialUpdateRowsEventType,
+		transactionPayloadEventType:
+		return true
+	}
+
+	return false
 }
 
 // carriedTx is the transaction the receiver was in the middle of when the source
@@ -243,6 +307,9 @@ type logScan struct {
 	openTx  *gtidEvent
 	// gtids are those of the complete transactions
 	gtids gtid.Set
+	// orphan is how many bytes at start belong to a transaction whose GTID event
+	// came before it; only counted with no carried transaction
+	orphan int64
 }
 
 // scanLog walks the events in path, which begin at start: a whole binary log
@@ -281,6 +348,9 @@ func scanLog(path string, start int64, carried *carriedTx) (logScan, error) {
 	var lastAt int64
 	var lastTx gtidEvent
 	var lastTxAt int64
+
+	firstGTIDAt := int64(-1)
+	var bodyBeforeGTID bool
 
 	hasTx, inCarried := carried != nil, carried != nil
 	if inCarried {
@@ -332,10 +402,16 @@ func scanLog(path string, start int64, carried *carriedTx) (logScan, error) {
 			if hasTx {
 				scan.gtids.Add(lastTx.sid, lastTx.tag, int64(lastTx.gno))
 			}
+			if firstGTIDAt < 0 {
+				firstGTIDAt = end
+			}
 			lastTx, lastTxAt, hasTx = ev, end, true
 		case anonymousGTIDEventType:
 			return logScan{}, fmt.Errorf("%w: %s holds an anonymous GTID at %d, so the source does not use GTIDs", errUnsupportedGTID, name, end)
 		default:
+			if firstGTIDAt < 0 && isTxBodyEvent(header[4]) {
+				bodyBeforeGTID = true
+			}
 			if _, err := io.CopyN(io.Discard, r, eventSize-eventHeaderLen); err != nil {
 				return logScan{}, fmt.Errorf("read %s: %w", name, err)
 			}
@@ -346,6 +422,14 @@ func scanLog(path string, start int64, carried *carriedTx) (logScan, error) {
 	}
 
 	scan.eventsEnd, scan.keep = end, end
+
+	if carried == nil && bodyBeforeGTID {
+		// with no GTID event the whole log, torn end included, is the orphan
+		scan.orphan = scan.size - start
+		if firstGTIDAt >= 0 {
+			scan.orphan = firstGTIDAt - start
+		}
+	}
 
 	if hasTx {
 		if lastTxAt+int64(lastTx.txLen) > end {

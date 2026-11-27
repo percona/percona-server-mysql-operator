@@ -58,7 +58,7 @@ func typedEvent(eventType byte, payload string) string {
 func requireTrimmed(t *testing.T, logs []string, wantGTIDs string) {
 	t.Helper()
 
-	gtids, err := trimSourceLogs(logs, nil)
+	gtids, _, err := trimSourceLogs(logs, nil, false)
 
 	require.NoError(t, err)
 	assert.Equal(t, wantGTIDs, gtids)
@@ -271,7 +271,7 @@ func TestTrimSourceLogs(t *testing.T) {
 		)
 		before := readAll(t, logs)
 
-		_, err := trimSourceLogs(logs, nil)
+		_, _, err := trimSourceLogs(logs, nil, false)
 
 		require.ErrorIs(t, err, errTornBinlog)
 		assert.Contains(t, err.Error(), "binlog.000005")
@@ -282,7 +282,7 @@ func TestTrimSourceLogs(t *testing.T) {
 		logs := stagedLogs(t, tornEvent("half-four"), binlogEvent("whole-five"))
 		before := readAll(t, logs)
 
-		_, err := trimSourceLogs(logs, nil)
+		_, _, err := trimSourceLogs(logs, nil, false)
 
 		require.ErrorIs(t, err, errTornBinlog)
 		assert.Equal(t, before, readAll(t, logs))
@@ -365,7 +365,7 @@ func TestTrimSourceLogs(t *testing.T) {
 		logs := stagedLogs(t, content[binlogStartPos:b.largeTxAt+b.largeTxLen/2], binlogEvent("whole-five"))
 		before := readAll(t, logs)
 
-		_, err := trimSourceLogs(logs, nil)
+		_, _, err := trimSourceLogs(logs, nil, false)
 
 		require.ErrorIs(t, err, errTornBinlog)
 		assert.Contains(t, err.Error(), "binlog.000004")
@@ -384,7 +384,7 @@ func TestTrimSourceLogs(t *testing.T) {
 	t.Run("refuses an anonymous GTID", func(t *testing.T) {
 		logs := stagedLogs(t, binlogEvent("four-tail")+typedEvent(anonymousGTIDEventType, "gtid"))
 
-		_, err := trimSourceLogs(logs, nil)
+		_, _, err := trimSourceLogs(logs, nil, false)
 
 		require.ErrorIs(t, err, errUnsupportedGTID)
 		assert.Contains(t, err.Error(), "binlog.000004")
@@ -393,7 +393,7 @@ func TestTrimSourceLogs(t *testing.T) {
 	t.Run("refuses a malformed tagged GTID", func(t *testing.T) {
 		logs := stagedLogs(t, binlogEvent("four-tail")+typedEvent(taggedGTIDEventType, "gtid"))
 
-		_, err := trimSourceLogs(logs, nil)
+		_, _, err := trimSourceLogs(logs, nil, false)
 
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "binlog.000004 at 28")
@@ -404,7 +404,7 @@ func TestTrimSourceLogs(t *testing.T) {
 	})
 
 	t.Run("a missing log", func(t *testing.T) {
-		_, err := trimSourceLogs([]string{filepath.Join(t.TempDir(), "binlog.000004")}, nil)
+		_, _, err := trimSourceLogs([]string{filepath.Join(t.TempDir(), "binlog.000004")}, nil, false)
 
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "no such file")
@@ -615,7 +615,7 @@ func TestTrimSourceLogsCarried(t *testing.T) {
 			require.NoError(t, err)
 
 			logs := stagedLogs(t, content[gtidEnd:])
-			gtids, err := trimSourceLogs(logs, carried)
+			gtids, _, err := trimSourceLogs(logs, carried, false)
 
 			require.NoError(t, err)
 			assert.Equal(t, fromLargeTx(t, b), gtids)
@@ -632,7 +632,7 @@ func TestTrimSourceLogsCarried(t *testing.T) {
 		require.NoError(t, err)
 
 		logs := stagedLogs(t, content[gtidEnd:b.largeTxAt+b.largeTxLen/2])
-		gtids, err := trimSourceLogs(logs, carried)
+		gtids, _, err := trimSourceLogs(logs, carried, false)
 
 		require.NoError(t, err)
 		assert.Empty(t, gtids)
@@ -648,7 +648,7 @@ func TestTrimSourceLogsCarried(t *testing.T) {
 		require.NoError(t, err)
 
 		logs := stagedLogs(t, content[b.largeTxAt:])
-		_, err = trimSourceLogs(logs, carried)
+		_, _, err = trimSourceLogs(logs, carried, false)
 
 		require.EqualError(t, err, fmt.Sprintf(
 			"binlog.000004: the rest of transaction ee61b2b7-c64f-11f1-b6f6-a8a159366a35:5 should end at %d, but the next transaction starts at 0",
@@ -664,9 +664,121 @@ func TestTrimSourceLogsCarried(t *testing.T) {
 		require.NoError(t, err)
 
 		logs := stagedLogs(t, content[gtidEnd:b.largeTxAt+b.largeTxLen/2], binlogEvent("whole-five"))
-		_, err = trimSourceLogs(logs, carried)
+		_, _, err = trimSourceLogs(logs, carried, false)
 
 		require.ErrorIs(t, err, errTornBinlog)
 		assert.ErrorContains(t, err, "binlog.000004 has")
 	})
+}
+
+// the fetch starts inside the large transaction, past its GTID event, with no
+// carried part: what a retry after a stand-down fetches from a stale receiver position
+func TestTrimSourceLogsOrphanTail(t *testing.T) {
+	b := realBinlogs[1]
+	content := b.read(t)
+	gtidEnd := eventEnd(content, b.largeTxAt)
+	txEnd := b.largeTxAt + b.largeTxLen
+	afterLargeTx := "ee61b2b7-c64f-11f1-b6f6-a8a159366a35:6-8,ee942cf4-c64f-11f1-803e-a8a159366a35:1"
+
+	t.Run("dropped when allowed", func(t *testing.T) {
+		logs := stagedLogs(t, content[gtidEnd:b.stopAt])
+
+		gtids, dropped, err := trimSourceLogs(logs, nil, true)
+
+		require.NoError(t, err)
+		assert.Equal(t, int64(txEnd-gtidEnd), dropped)
+		assert.Equal(t, afterLargeTx, gtids)
+		got := readAll(t, logs)
+		assert.Equal(t, []string{content[txEnd:b.stopAt]}, got)
+		assert.Equal(t, byte(gtidEventType), got[0][4])
+	})
+
+	t.Run("refused when not allowed", func(t *testing.T) {
+		logs := stagedLogs(t, content[gtidEnd:b.stopAt])
+
+		_, _, err := trimSourceLogs(logs, nil, false)
+
+		require.ErrorIs(t, err, errOrphanTail)
+		assert.EqualError(t, err, fmt.Sprintf("%s: binlog.000004 holds %d byte(s) of it", errOrphanTail, txEnd-gtidEnd))
+		assert.Equal(t, []string{content[gtidEnd:b.stopAt]}, readAll(t, logs))
+	})
+
+	t.Run("whole log is orphan", func(t *testing.T) {
+		logs := stagedLogs(t, content[gtidEnd:txEnd], content[txEnd:b.stopAt])
+
+		gtids, dropped, err := trimSourceLogs(logs, nil, true)
+
+		require.NoError(t, err)
+		assert.Equal(t, int64(txEnd-gtidEnd), dropped)
+		assert.Equal(t, afterLargeTx, gtids)
+		assert.Equal(t, []string{"", magic + content[txEnd:b.stopAt]}, readAll(t, logs))
+	})
+
+	t.Run("the source died inside it", func(t *testing.T) {
+		logs := stagedLogs(t, content[gtidEnd:b.largeTxAt+b.largeTxLen/2])
+
+		gtids, dropped, err := trimSourceLogs(logs, nil, true)
+
+		require.NoError(t, err)
+		assert.Equal(t, int64(b.largeTxAt+b.largeTxLen/2-gtidEnd), dropped)
+		assert.Empty(t, gtids)
+		assert.Equal(t, []string{""}, readAll(t, logs))
+	})
+
+	for _, dropOrphan := range []bool{true, false} {
+		t.Run(fmt.Sprintf("boundary start untouched, dropOrphan=%v", dropOrphan), func(t *testing.T) {
+			logs := stagedLogs(t, content[b.largeTxAt:b.stopAt])
+
+			gtids, dropped, err := trimSourceLogs(logs, nil, dropOrphan)
+
+			require.NoError(t, err)
+			assert.Zero(t, dropped)
+			assert.Equal(t, fromLargeTx(t, b), gtids)
+			assert.Equal(t, []string{content[b.largeTxAt:b.stopAt]}, readAll(t, logs))
+		})
+	}
+
+	t.Run("a whole log from its start is no orphan", func(t *testing.T) {
+		logs := stagedLogs(t, content[binlogStartPos:b.stopAt])
+
+		gtids, dropped, err := trimSourceLogs(logs, nil, false)
+
+		require.NoError(t, err)
+		assert.Zero(t, dropped)
+		assert.Equal(t, b.gtids, gtids)
+	})
+}
+
+// attempt 2 after a stand-down: attempt 1 spliced the rest of X behind its head and
+// the applier finished it, but the receiver never reconnected, so Read_Source_Log_Pos
+// still points inside X
+func TestK8SPS972StaleReceiverPosition(t *testing.T) {
+	b := realBinlogs[1]
+	content := b.read(t)
+	gtidEnd := eventEnd(content, b.largeTxAt)
+
+	for _, applierAt := range []int{0, 2} {
+		t.Run(fmt.Sprintf("applier on relay log %d", applierAt), func(t *testing.T) {
+			// relay-bin.000001: X head + attempt-1 splice; .000002: attempt-1 flush;
+			// .000003: START REPLICA at stand-down, closed by attempt-2 flush; .000004 active
+			relayLogs := relayLogsOf(t, content[:b.stopAt], magic, magic)
+
+			carried, err := receivedPart(relayLogs, relayLogs[applierAt], uint64(gtidEnd))
+			require.NoError(t, err)
+			require.Nil(t, carried)
+
+			logs := stagedLogs(t, content[gtidEnd:b.stopAt])
+			_, _, err = trimSourceLogs(logs, carried, true)
+			require.NoError(t, err)
+
+			before, err := os.Stat(relayLogs[2])
+			require.NoError(t, err)
+			target, err := updateRelayLogs(logs, relayLogs[applierAt], relayLogs)
+			require.NoError(t, err)
+
+			got, err := os.ReadFile(target)
+			require.NoError(t, err)
+			assert.Equal(t, byte(gtidEventType), got[before.Size()+4])
+		})
+	}
 }
