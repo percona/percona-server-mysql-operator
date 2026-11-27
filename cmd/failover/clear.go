@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"path/filepath"
 
 	"github.com/percona/percona-server-mysql-operator/cmd/internal/failover"
 )
@@ -55,6 +56,8 @@ func clearSource(ctx context.Context, cfg failoverConfig) error {
 	}
 
 	log.Printf("Cleared the replication channel left behind by %s", status["Source_Host"])
+
+	removeSpliceState(filepath.Join(cfg.logDir, spliceStateFile))
 
 	return nil
 }
