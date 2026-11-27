@@ -438,6 +438,147 @@ func TestRun(t *testing.T) {
 		assert.Equal(t, string(before)+content[gtidEnd:b.stopAt], string(after))
 	})
 
+	t.Run("records the splice", func(t *testing.T) {
+		j := newJobFixture(t)
+
+		require.NoError(t, run(t.Context(), j.cfg))
+
+		assert.Equal(t, &spliceState{
+			SourceHost: "mysql-0.mysql",
+			Start:      sourceCoord{File: "binlog.000004", Pos: j.src.position},
+			End:        sourceCoord{File: "binlog.000006", Pos: uint64(len(magic + binlogEvent("whole-six")))},
+		}, j.state(t))
+	})
+
+	t.Run("a retry resumes after the recorded splice", func(t *testing.T) {
+		j := newJobFixture(t)
+		require.NoError(t, run(t.Context(), j.cfg))
+		spliced, err := os.ReadFile(j.relay.target)
+		require.NoError(t, err)
+		recorded, err := os.ReadFile(j.statePath())
+		require.NoError(t, err)
+
+		require.NoError(t, run(t.Context(), j.cfg))
+
+		after, err := os.ReadFile(j.relay.target)
+		require.NoError(t, err)
+		assert.Equal(t, spliced, after, "the recorded range must not be spliced again")
+		assert.Contains(t, jobLog(t, j.cfg.logDir), "Resuming after the splice of an earlier attempt: binlog.000004:")
+		got, err := os.ReadFile(j.statePath())
+		require.NoError(t, err)
+		assert.Equal(t, recorded, got)
+	})
+
+	t.Run("a retry fetches only what the source wrote since", func(t *testing.T) {
+		j := newJobFixture(t)
+		require.NoError(t, run(t.Context(), j.cfg))
+		spliced, err := os.ReadFile(j.relay.target)
+		require.NoError(t, err)
+		writeFile(t, j.src.dir, "binlog.000007", []byte(magic+binlogEvent("seven")))
+		writeIndex(t, filepath.Join(j.src.dir, "binlog.index"),
+			"./binlog.000004", "./binlog.000005", "./binlog.000006", "./binlog.000007")
+
+		require.NoError(t, run(t.Context(), j.cfg))
+
+		after, err := os.ReadFile(j.relay.target)
+		require.NoError(t, err)
+		// the fixtures carry no format description event, so no Rotate goes with them
+		assert.Equal(t, string(spliced)+binlogEvent("seven"), string(after))
+		assert.Equal(t, sourceCoord{File: "binlog.000007", Pos: uint64(len(magic + binlogEvent("seven")))}, j.state(t).End)
+		assert.Equal(t, sourceCoord{File: "binlog.000004", Pos: j.src.position}, j.state(t).Start)
+	})
+
+	t.Run("a moved receiver drops the state", func(t *testing.T) {
+		j := newJobFixture(t)
+		require.NoError(t, saveSpliceState(j.statePath(), spliceState{
+			SourceHost: "mysql-0.mysql",
+			Start:      sourceCoord{File: "binlog.000003", Pos: 4},
+			End:        sourceCoord{File: "binlog.000006", Pos: 999},
+			GTIDs:      "stale",
+		}))
+		before, err := os.ReadFile(j.relay.target)
+		require.NoError(t, err)
+
+		require.NoError(t, run(t.Context(), j.cfg))
+
+		after, err := os.ReadFile(j.relay.target)
+		require.NoError(t, err)
+		assert.Equal(t, string(before)+string(rotateEvent("binlog.000004", j.src.position, sourceHeader{}))+binlogEvent("four-tail")+binlogEvent("whole-five")+binlogEvent("whole-six"), string(after))
+		assert.Equal(t, &spliceState{
+			SourceHost: "mysql-0.mysql",
+			Start:      sourceCoord{File: "binlog.000004", Pos: j.src.position},
+			End:        sourceCoord{File: "binlog.000006", Pos: uint64(len(magic + binlogEvent("whole-six")))},
+		}, j.state(t))
+	})
+
+	t.Run("a moved receiver with nothing to splice leaves no state", func(t *testing.T) {
+		j := newJobFixture(t)
+		require.NoError(t, saveSpliceState(j.statePath(), spliceState{SourceHost: "mysql-0.mysql"}))
+		j.fake.positions.SourceLog = "binlog.000006"
+		j.fake.positions.SourcePos = uint64(len(magic + binlogEvent("whole-six")))
+
+		require.NoError(t, run(t.Context(), j.cfg))
+
+		assert.NoFileExists(t, j.statePath())
+	})
+
+	t.Run("a recorded end the source no longer has fails the attempt", func(t *testing.T) {
+		j := newJobFixture(t)
+		require.NoError(t, saveSpliceState(j.statePath(), spliceState{
+			SourceHost: "mysql-0.mysql",
+			Start:      sourceCoord{File: "binlog.000004", Pos: j.src.position},
+			End:        sourceCoord{File: "binlog.000003", Pos: 4},
+		}))
+
+		require.ErrorContains(t, run(t.Context(), j.cfg), "fetch logs from source")
+
+		j.relay.assertUntouched(t)
+	})
+
+	t.Run("an unwritable state file only warns", func(t *testing.T) {
+		j := newJobFixture(t)
+		require.NoError(t, os.Mkdir(j.statePath(), 0o755))
+		before, err := os.ReadFile(j.relay.target)
+		require.NoError(t, err)
+
+		require.NoError(t, run(t.Context(), j.cfg))
+
+		after, err := os.ReadFile(j.relay.target)
+		require.NoError(t, err)
+		assert.NotEqual(t, before, after)
+		assert.Contains(t, jobLog(t, j.cfg.logDir), "WARNING: not recording the splice in "+j.statePath())
+	})
+
+	t.Run("a retry after a stand-down splices no orphan and refetches nothing", func(t *testing.T) {
+		j := newJobFixture(t)
+		b := realBinlogs[1]
+		content := b.read(t)
+		gtidEnd := eventEnd(content, b.largeTxAt)
+		j.useRealBinlog(t, content, gtidEnd)
+		before, err := os.ReadFile(j.relay.target)
+		require.NoError(t, err)
+
+		// attempt 1 carries the rest of the large transaction
+		require.NoError(t, run(t.Context(), j.cfg))
+		spliced, err := os.ReadFile(j.relay.target)
+		require.NoError(t, err)
+		require.Equal(t, string(before)+content[gtidEnd:b.stopAt], string(spliced))
+		assert.Equal(t, &spliceState{
+			SourceHost: "mysql-0.mysql",
+			Start:      sourceCoord{File: "binlog.000004", Pos: uint64(gtidEnd)},
+			End:        sourceCoord{File: "binlog.000004", Pos: uint64(b.stopAt)},
+			GTIDs:      fromLargeTx(t, b),
+		}, j.state(t))
+
+		// the receiver never reconnected, so attempt 2 reads the same stale position
+		require.NoError(t, run(t.Context(), j.cfg))
+
+		after, err := os.ReadFile(j.relay.target)
+		require.NoError(t, err)
+		assert.Equal(t, spliced, after)
+		assert.Contains(t, jobLog(t, j.cfg.logDir), "Resuming after the splice of an earlier attempt")
+	})
+
 	t.Run("a retried attempt appends to the same log", func(t *testing.T) {
 		j := newJobFixture(t)
 		j.cfg.sourcePassword = func() (string, error) { return "wrong", nil }
@@ -776,7 +917,6 @@ func TestProductionConfig(t *testing.T) {
 	assert.Positive(t, cfg.applyPoll)
 }
 
-// jobLog returns the log file the runs in dir wrote.
 // useRealBinlog makes content the source's only binary log and leaves the relay
 // logs holding its first relayed bytes, the receiver having read that far
 func (j *jobFixture) useRealBinlog(t *testing.T, content string, relayed int) {
@@ -789,6 +929,20 @@ func (j *jobFixture) useRealBinlog(t *testing.T, content string, relayed int) {
 	writeIndex(t, filepath.Join(j.src.dir, "binlog.index"), "./binlog.000004")
 	writeFile(t, j.relay.dir, "relay-bin.000002", []byte(content[:relayed]+relayRotate("relay-bin.000003")))
 	j.fake.positions.SourcePos = uint64(relayed)
+}
+
+// jobLog returns the log file the runs in dir wrote.
+func (j *jobFixture) statePath() string {
+	return filepath.Join(j.cfg.logDir, spliceStateFile)
+}
+
+func (j *jobFixture) state(t *testing.T) *spliceState {
+	t.Helper()
+
+	s, err := loadSpliceState(j.statePath())
+	require.NoError(t, err)
+
+	return s
 }
 
 func jobLog(t *testing.T, dir string) string {
