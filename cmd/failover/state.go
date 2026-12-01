@@ -18,6 +18,8 @@ const spliceStateFile = "failover-splice.json"
 // since does not fetch and splice the same range again
 type spliceState struct {
 	SourceHost string `json:"source_host"`
+	// SourceUUID tells a re-provisioned source apart from the one the range came from
+	SourceUUID string `json:"source_uuid"`
 	// Start is the receiver position the fetch was cut at
 	Start sourceCoord `json:"start"`
 	// End is where the spliced range ended, a transaction boundary
@@ -88,8 +90,8 @@ func removeSpliceState(path string) {
 }
 
 // resumes reports whether the receiver is still where it was when s was recorded
-func (s *spliceState) resumes(host string, at sourceCoord) bool {
-	return s != nil && s.SourceHost == host && s.Start == at
+func (s *spliceState) resumes(host, uuid string, at sourceCoord) bool {
+	return s != nil && s.SourceHost == host && s.SourceUUID == uuid && s.Start == at
 }
 
 // spliceEnd is where the spliced logs end in the source's binary logs; first is

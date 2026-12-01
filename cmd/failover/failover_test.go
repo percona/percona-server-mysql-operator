@@ -34,6 +34,7 @@ const magic = "\xfebin"
 const (
 	testFetchTimeout   = time.Minute
 	testSourcePassword = "operator-pass"
+	testSourceUUID     = "3e11fa47-71ca-11e1-9e33-c80aa9429562"
 )
 
 func withMagic(payload string) []byte {

@@ -145,6 +145,7 @@ func newJobFixture(t *testing.T) *jobFixture {
 		},
 		positions: db.ReplicaPosition{
 			SourceHost: "mysql-0.mysql",
+			SourceUUID: testSourceUUID,
 			SourceLog:  "binlog.000004",
 			SourcePos:  src.position,
 			RelayLog:   "relay-bin.000002",
@@ -209,12 +210,14 @@ func TestRun(t *testing.T) {
 	t.Run("an instance with no replication channel is left alone", func(t *testing.T) {
 		j := newJobFixture(t)
 		j.fake.err = sql.ErrNoRows
+		require.NoError(t, saveSpliceState(j.statePath(), spliceState{SourceHost: "mysql-0.mysql"}))
 		before, err := os.ReadFile(j.relay.target)
 		require.NoError(t, err)
 
 		require.NoError(t, run(t.Context(), j.cfg))
 
 		assert.Empty(t, j.fake.ops, "replication must not be touched")
+		assert.NoFileExists(t, j.statePath(), "a record from before the instance lost its channel must not outlive it")
 
 		after, err := os.ReadFile(j.relay.target)
 		require.NoError(t, err)
@@ -445,6 +448,7 @@ func TestRun(t *testing.T) {
 
 		assert.Equal(t, &spliceState{
 			SourceHost: "mysql-0.mysql",
+			SourceUUID: testSourceUUID,
 			Start:      sourceCoord{File: "binlog.000004", Pos: j.src.position},
 			End:        sourceCoord{File: "binlog.000006", Pos: uint64(len(magic + binlogEvent("whole-six")))},
 			RelayLog:   "relay-bin.000002",
@@ -493,6 +497,7 @@ func TestRun(t *testing.T) {
 		j := newJobFixture(t)
 		require.NoError(t, saveSpliceState(j.statePath(), spliceState{
 			SourceHost: "mysql-0.mysql",
+			SourceUUID: testSourceUUID,
 			Start:      sourceCoord{File: "binlog.000003", Pos: 4},
 			End:        sourceCoord{File: "binlog.000006", Pos: 999},
 			GTIDs:      "stale",
@@ -507,10 +512,28 @@ func TestRun(t *testing.T) {
 		assert.Equal(t, string(before)+string(rotateEvent("binlog.000004", j.src.position, sourceHeader{}))+binlogEvent("four-tail")+binlogEvent("whole-five")+binlogEvent("whole-six"), string(after))
 		assert.Equal(t, &spliceState{
 			SourceHost: "mysql-0.mysql",
+			SourceUUID: testSourceUUID,
 			Start:      sourceCoord{File: "binlog.000004", Pos: j.src.position},
 			End:        sourceCoord{File: "binlog.000006", Pos: uint64(len(magic + binlogEvent("whole-six")))},
 			RelayLog:   "relay-bin.000002",
 		}, j.state(t))
+	})
+
+	t.Run("a re-provisioned source at the recorded position drops the state", func(t *testing.T) {
+		j := newJobFixture(t)
+		require.NoError(t, run(t.Context(), j.cfg))
+		spliced, err := os.ReadFile(j.relay.target)
+		require.NoError(t, err)
+		j.fake.positions.SourceUUID = "ee61b2b7-c64f-11f1-b6f6-a8a159366a35"
+
+		require.NoError(t, run(t.Context(), j.cfg))
+
+		after, err := os.ReadFile(j.relay.target)
+		require.NoError(t, err)
+		assert.Equal(t, string(spliced)+string(rotateEvent("binlog.000004", j.src.position, sourceHeader{}))+binlogEvent("four-tail")+binlogEvent("whole-five")+binlogEvent("whole-six"), string(after),
+			"the range must be fetched again from the new source")
+		assert.NotContains(t, jobLog(t, j.cfg.logDir), "Resuming after the splice")
+		assert.Equal(t, "ee61b2b7-c64f-11f1-b6f6-a8a159366a35", j.state(t).SourceUUID)
 	})
 
 	t.Run("a moved receiver with nothing to splice leaves no state", func(t *testing.T) {
@@ -530,6 +553,7 @@ func TestRun(t *testing.T) {
 		// receiver to where the splice started
 		require.NoError(t, saveSpliceState(j.statePath(), spliceState{
 			SourceHost: "mysql-0.mysql",
+			SourceUUID: testSourceUUID,
 			Start:      sourceCoord{File: "binlog.000004", Pos: j.src.position},
 			End:        sourceCoord{File: "binlog.000006", Pos: uint64(len(magic + binlogEvent("whole-six")))},
 			GTIDs:      "ee61b2b7-c64f-11f1-b6f6-a8a159366a35:5-8",
@@ -556,6 +580,7 @@ func TestRun(t *testing.T) {
 		j.useRealBinlog(t, content, b.largeTxAt)
 		require.NoError(t, saveSpliceState(j.statePath(), spliceState{
 			SourceHost: "mysql-0.mysql",
+			SourceUUID: testSourceUUID,
 			Start:      sourceCoord{File: "binlog.000004", Pos: uint64(b.largeTxAt)},
 			End:        sourceCoord{File: "binlog.000004", Pos: uint64(gtidEnd)},
 			RelayLog:   "relay-bin.000002",
@@ -577,6 +602,7 @@ func TestRun(t *testing.T) {
 		j := newJobFixture(t)
 		require.NoError(t, saveSpliceState(j.statePath(), spliceState{
 			SourceHost: "mysql-0.mysql",
+			SourceUUID: testSourceUUID,
 			Start:      sourceCoord{File: "binlog.000004", Pos: j.src.position},
 			End:        sourceCoord{File: "binlog.000003", Pos: 4},
 			RelayLog:   "relay-bin.000002",
@@ -617,6 +643,7 @@ func TestRun(t *testing.T) {
 		require.Equal(t, string(before)+content[gtidEnd:b.stopAt], string(spliced))
 		assert.Equal(t, &spliceState{
 			SourceHost: "mysql-0.mysql",
+			SourceUUID: testSourceUUID,
 			Start:      sourceCoord{File: "binlog.000004", Pos: uint64(gtidEnd)},
 			End:        sourceCoord{File: "binlog.000004", Pos: uint64(b.stopAt)},
 			GTIDs:      fromLargeTx(t, b),

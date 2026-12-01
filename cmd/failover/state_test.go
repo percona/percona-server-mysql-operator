@@ -12,6 +12,7 @@ import (
 func TestSpliceState(t *testing.T) {
 	saved := spliceState{
 		SourceHost: "mysql-0.mysql",
+		SourceUUID: testSourceUUID,
 		Start:      sourceCoord{File: "binlog.000004", Pos: 1234},
 		End:        sourceCoord{File: "binlog.000006", Pos: 5678},
 		GTIDs:      "ee61b2b7-c64f-11f1-b6f6-a8a159366a35:5-8",
@@ -76,18 +77,21 @@ func TestSpliceState(t *testing.T) {
 	tests := map[string]struct {
 		state *spliceState
 		host  string
+		uuid  string
 		at    sourceCoord
 		want  bool
 	}{
-		"same host and start": {&saved, "mysql-0.mysql", at, true},
-		"other host":          {&saved, "mysql-1.mysql", at, false},
-		"other file":          {&saved, "mysql-0.mysql", sourceCoord{File: "binlog.000005", Pos: 1234}, false},
-		"other pos":           {&saved, "mysql-0.mysql", sourceCoord{File: "binlog.000004", Pos: 1235}, false},
-		"no state":            {nil, "mysql-0.mysql", at, false},
+		"same source and start":    {&saved, "mysql-0.mysql", testSourceUUID, at, true},
+		"other host":               {&saved, "mysql-1.mysql", testSourceUUID, at, false},
+		"re-provisioned source":    {&saved, "mysql-0.mysql", "ee61b2b7-c64f-11f1-b6f6-a8a159366a35", at, false},
+		"source uuid not reported": {&saved, "mysql-0.mysql", "", at, false},
+		"other file":               {&saved, "mysql-0.mysql", testSourceUUID, sourceCoord{File: "binlog.000005", Pos: 1234}, false},
+		"other pos":                {&saved, "mysql-0.mysql", testSourceUUID, sourceCoord{File: "binlog.000004", Pos: 1235}, false},
+		"no state":                 {nil, "mysql-0.mysql", testSourceUUID, at, false},
 	}
 	for name, tt := range tests {
 		t.Run("resumes: "+name, func(t *testing.T) {
-			assert.Equal(t, tt.want, tt.state.resumes(tt.host, tt.at))
+			assert.Equal(t, tt.want, tt.state.resumes(tt.host, tt.uuid, tt.at))
 		})
 	}
 }

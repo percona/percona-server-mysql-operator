@@ -34,6 +34,7 @@ func clearSource(ctx context.Context, cfg failoverConfig) error {
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			log.Printf("No replication channel, nothing to clear")
+			removeSpliceState(filepath.Join(cfg.logDir, spliceStateFile))
 			return nil
 		}
 

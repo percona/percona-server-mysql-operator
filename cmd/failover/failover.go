@@ -260,6 +260,7 @@ func run(ctx context.Context, cfg failoverConfig) (err error) {
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			log.Printf("Not a replica, nothing to apply")
+			removeSpliceState(filepath.Join(cfg.logDir, spliceStateFile))
 			return nil
 		}
 
@@ -305,8 +306,8 @@ func run(ctx context.Context, cfg failoverConfig) (err error) {
 	if err != nil {
 		return fmt.Errorf("get replica positions: %w", err)
 	}
-	log.Printf("Replica positions: SourceHost=%s SourceLog=%s SourcePos=%d RelayLog=%s RelayLogPos=%d GTIDExecuted=%s",
-		positions.SourceHost, positions.SourceLog, positions.SourcePos, positions.RelayLog, positions.RelayPos, positions.GTIDExecuted)
+	log.Printf("Replica positions: SourceHost=%s SourceUUID=%s SourceLog=%s SourcePos=%d RelayLog=%s RelayLogPos=%d GTIDExecuted=%s",
+		positions.SourceHost, positions.SourceUUID, positions.SourceLog, positions.SourcePos, positions.RelayLog, positions.RelayPos, positions.GTIDExecuted)
 
 	relayLogBasename, relayLogIndex, err := d.RelayLogPaths(ctx)
 	if err != nil {
@@ -333,8 +334,9 @@ func run(ctx context.Context, cfg failoverConfig) (err error) {
 	resumed := false
 	switch {
 	case state == nil:
-	case !state.resumes(positions.SourceHost, at):
-		log.Printf("Dropping the record of a splice from %s at %s: the receiver has moved since", state.SourceHost, state.Start)
+	case !state.resumes(positions.SourceHost, positions.SourceUUID, at):
+		log.Printf("Dropping the record of a splice from %s (%s) at %s: the receiver has moved or the source changed since",
+			state.SourceHost, state.SourceUUID, state.Start)
 		removeSpliceState(statePath)
 	case !state.delivered(relayLogs, positions.GTIDExecuted):
 		log.Printf("Dropping the record of a splice from %s at %s: %s is gone and %q is not all applied",
@@ -411,7 +413,7 @@ func run(ctx context.Context, cfg failoverConfig) (err error) {
 	}
 
 	if n, err := pendingBytes(sourceLogs); err == nil && n > 0 {
-		recordSplice(statePath, spliceState{SourceHost: positions.SourceHost, Start: at, GTIDs: waitGTIDs, RelayLog: filepath.Base(relayLog)}, startAt, sourceLogs)
+		recordSplice(statePath, spliceState{SourceHost: positions.SourceHost, SourceUUID: positions.SourceUUID, Start: at, GTIDs: waitGTIDs, RelayLog: filepath.Base(relayLog)}, startAt, sourceLogs)
 	}
 
 	applierStartAttempted = true

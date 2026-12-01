@@ -51,10 +51,13 @@ func TestClearSource(t *testing.T) {
 		j := newJobFixture(t)
 		j.cfg.clear = true
 		j.fake.err = sql.ErrNoRows
+		path := filepath.Join(j.cfg.logDir, spliceStateFile)
+		require.NoError(t, saveSpliceState(path, spliceState{SourceHost: "mysql-0.mysql"}))
 
 		require.NoError(t, run(t.Context(), j.cfg))
 
 		assert.Empty(t, j.fake.ops, "replication must not be touched")
+		assert.NoFileExists(t, path, "a record from before the instance lost its channel must not outlive it")
 	})
 
 	t.Run("an instance whose receiver is connected is left alone", func(t *testing.T) {
