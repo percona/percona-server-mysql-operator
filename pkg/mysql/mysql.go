@@ -385,6 +385,10 @@ func volumes(cr *apiv1.PerconaServerMySQL) []corev1.Volume {
 
 	volumes = append(volumes, logcollector.Volumes(cr)...)
 
+	if cr.AdvertisesExternalAddress() {
+		volumes = append(volumes, advertisedAddressesVolume(cr))
+	}
+
 	return volumes
 }
 
@@ -686,6 +690,10 @@ func mysqldVolumeMounts(cr *apiv1.PerconaServerMySQL) []corev1.VolumeMount {
 		})
 	}
 
+	if cr.AdvertisesExternalAddress() {
+		mounts = append(mounts, advertisedAddressesVolumeMount())
+	}
+
 	return mounts
 }
 
@@ -775,6 +783,10 @@ func mysqldContainer(cr *apiv1.PerconaServerMySQL) corev1.Container {
 	}
 
 	env = append(env, logcollector.MySQLEnv(cr, DataMountPath)...)
+
+	if cr.AdvertisesExternalAddress() {
+		env = append(env, advertisedAddressesEnv())
+	}
 
 	container := corev1.Container{
 		Name:                     AppName,
