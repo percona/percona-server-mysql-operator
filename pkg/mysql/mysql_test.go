@@ -756,18 +756,20 @@ func TestPodService(t *testing.T) {
 		Spec: apiv1.PerconaServerMySQLSpec{
 			MySQL: apiv1.MySQLSpec{
 				ClusterType: apiv1.ClusterTypeGR,
-				Expose: apiv1.ServiceExposeTogglable{
-					Enabled: true,
-					ServiceExpose: apiv1.ServiceExpose{
-						Type: corev1.ServiceTypeLoadBalancer,
-						Labels: map[string]string{
-							"custom-label": "custom-value",
+				Expose: apiv1.MySQLExpose{
+					ServiceExposeTogglable: apiv1.ServiceExposeTogglable{
+						Enabled: true,
+						ServiceExpose: apiv1.ServiceExpose{
+							Type: corev1.ServiceTypeLoadBalancer,
+							Labels: map[string]string{
+								"custom-label": "custom-value",
+							},
+							Annotations: map[string]string{
+								"custom-annotation": "custom-annotation-value",
+							},
+							LoadBalancerSourceRanges:      []string{"10.0.0.0/8"},
+							AllocateLoadBalancerNodePorts: new(false),
 						},
-						Annotations: map[string]string{
-							"custom-annotation": "custom-annotation-value",
-						},
-						LoadBalancerSourceRanges:      []string{"10.0.0.0/8"},
-						AllocateLoadBalancerNodePorts: new(false),
 					},
 				},
 			},

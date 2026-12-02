@@ -1152,3 +1152,64 @@ func TestCheckNSetDefaultsFailover(t *testing.T) {
 		assert.EqualError(t, err, "orchestrator.failover only applies to async clusters")
 	})
 }
+
+func newAdvertiseCR(clusterType ClusterType, enabled bool, svcType corev1.ServiceType, advertise bool) *PerconaServerMySQL {
+	cr := new(PerconaServerMySQL)
+	cr.Spec.MySQL.ClusterType = clusterType
+	cr.Spec.MySQL.Expose.Enabled = enabled
+	cr.Spec.MySQL.Expose.Type = svcType
+	cr.Spec.MySQL.Expose.AdvertiseExternalAddress = advertise
+	return cr
+}
+
+func TestAdvertisesExternalAddress(t *testing.T) {
+	tests := map[string]struct {
+		cr       *PerconaServerMySQL
+		expected bool
+	}{
+		"gr, enabled, loadbalancer, flag on": {
+			cr:       newAdvertiseCR(ClusterTypeGR, true, corev1.ServiceTypeLoadBalancer, true),
+			expected: true,
+		},
+		"gr, enabled, loadbalancer, flag off": {
+			cr:       newAdvertiseCR(ClusterTypeGR, true, corev1.ServiceTypeLoadBalancer, false),
+			expected: false,
+		},
+		"async, enabled, loadbalancer, flag on": {
+			cr:       newAdvertiseCR(ClusterTypeAsync, true, corev1.ServiceTypeLoadBalancer, true),
+			expected: false,
+		},
+		"gr, enabled, clusterip, flag on": {
+			cr:       newAdvertiseCR(ClusterTypeGR, true, corev1.ServiceTypeClusterIP, true),
+			expected: false,
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, tt.expected, tt.cr.AdvertisesExternalAddress())
+		})
+	}
+}
+
+func TestCheckNSetDefaultsAdvertiseExternalAddress(t *testing.T) {
+	invalid := map[string]*PerconaServerMySQL{
+		"expose disabled":  newAdvertiseCR(ClusterTypeGR, false, corev1.ServiceTypeLoadBalancer, true),
+		"expose clusterip": newAdvertiseCR(ClusterTypeGR, true, corev1.ServiceTypeClusterIP, true),
+		"async cluster":    newAdvertiseCR(ClusterTypeAsync, true, corev1.ServiceTypeLoadBalancer, true),
+	}
+	for name, cr := range invalid {
+		t.Run(name, func(t *testing.T) {
+			err := cr.CheckNSetDefaults(t.Context(), nil)
+			assert.ErrorContains(t, err, "advertiseExternalAddress")
+		})
+	}
+
+	t.Run("valid configuration", func(t *testing.T) {
+		cr := newAdvertiseCR(ClusterTypeGR, true, corev1.ServiceTypeLoadBalancer, true)
+		err := cr.CheckNSetDefaults(t.Context(), nil)
+		if err != nil {
+			assert.NotContains(t, err.Error(), "advertiseExternalAddress")
+		}
+	})
+}

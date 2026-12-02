@@ -4954,6 +4954,8 @@ spec:
                     type: array
                   expose:
                     properties:
+                      advertiseExternalAddress:
+                        type: boolean
                       allocateLoadBalancerNodePorts:
                         type: boolean
                       annotations:
