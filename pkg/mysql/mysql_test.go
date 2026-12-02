@@ -1047,3 +1047,86 @@ func TestHeadlessServicePublishesNotReadyAddresses(t *testing.T) {
 		})
 	}
 }
+
+func TestStatefulSetAdvertisedAddresses(t *testing.T) {
+	const ns = "mysql-ns"
+
+	newCR := func(t *testing.T, advertise bool) *apiv1.PerconaServerMySQL {
+		t.Helper()
+		cr := readDefaultCluster(t, "cluster", ns)
+		cr.Spec.CRVersion = version.Version()
+		cr.Spec.MySQL.ClusterType = apiv1.ClusterTypeGR
+		cr.Spec.MySQL.Expose.Enabled = true
+		cr.Spec.MySQL.Expose.Type = corev1.ServiceTypeLoadBalancer
+		cr.Spec.MySQL.Expose.AdvertiseExternalAddress = advertise
+		require.NoError(t, cr.CheckNSetDefaults(t.Context(), &platform.ServerVersion{Platform: platform.Kubernetes}))
+		return cr
+	}
+
+	findVolume := func(sts *appsv1.StatefulSet) *corev1.Volume {
+		for i, v := range sts.Spec.Template.Spec.Volumes {
+			if v.Name == "advertised-addresses" {
+				return &sts.Spec.Template.Spec.Volumes[i]
+			}
+		}
+		return nil
+	}
+
+	mysqlContainer := func(t *testing.T, sts *appsv1.StatefulSet) corev1.Container {
+		t.Helper()
+		for _, c := range sts.Spec.Template.Spec.Containers {
+			if c.Name == AppName {
+				return c
+			}
+		}
+		t.Fatal("mysql container not found")
+		return corev1.Container{}
+	}
+
+	findMount := func(c corev1.Container) *corev1.VolumeMount {
+		for i, m := range c.VolumeMounts {
+			if m.Name == "advertised-addresses" {
+				return &c.VolumeMounts[i]
+			}
+		}
+		return nil
+	}
+
+	findEnv := func(c corev1.Container) *corev1.EnvVar {
+		for i, e := range c.Env {
+			if e.Name == "ADVERTISED_ADDRESS_DIR" {
+				return &c.Env[i]
+			}
+		}
+		return nil
+	}
+
+	t.Run("flag on", func(t *testing.T) {
+		sts := StatefulSet(newCR(t, true), "init-image", "", "", "", &corev1.Secret{})
+
+		vol := findVolume(sts)
+		require.NotNil(t, vol)
+		require.NotNil(t, vol.ConfigMap)
+		assert.Equal(t, "cluster-mysql-advertised-addresses", vol.ConfigMap.Name)
+		assert.Equal(t, ptr.To(true), vol.ConfigMap.Optional)
+
+		c := mysqlContainer(t, sts)
+		mount := findMount(c)
+		require.NotNil(t, mount)
+		assert.Equal(t, "/etc/mysql/advertised-addresses", mount.MountPath)
+		assert.True(t, mount.ReadOnly)
+
+		env := findEnv(c)
+		require.NotNil(t, env)
+		assert.Equal(t, "/etc/mysql/advertised-addresses", env.Value)
+	})
+
+	t.Run("flag off", func(t *testing.T) {
+		sts := StatefulSet(newCR(t, false), "init-image", "", "", "", &corev1.Secret{})
+
+		assert.Nil(t, findVolume(sts))
+		c := mysqlContainer(t, sts)
+		assert.Nil(t, findMount(c))
+		assert.Nil(t, findEnv(c))
+	})
+}
