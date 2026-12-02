@@ -182,36 +182,36 @@ func TestScanLog(t *testing.T) {
 		})
 	}
 
-	t.Run("counts the carried transaction once it is finished", func(t *testing.T) {
+	t.Run("counts the incomplete transaction once it is finished", func(t *testing.T) {
 		b := realBinlogs[1]
 		content := b.read(t)
 		gtidEnd := eventEnd(content, b.largeTxAt)
 		relayLogs := relayLogsOf(t, content[:gtidEnd])
-		carried, err := receivedPart(relayLogs, relayLogs[0], uint64(gtidEnd))
+		incomplete, err := trailingIncompleteTx(relayLogs, relayLogs[0], uint64(gtidEnd))
 		require.NoError(t, err)
 		path := writeFile(t, t.TempDir(), "binlog.000004", []byte(content[gtidEnd:]))
 
-		scan, err := scanLog(path, 0, carried)
+		scan, err := scanLog(path, 0, incomplete)
 
 		require.NoError(t, err)
 		assert.Equal(t, fromLargeTx(t, b), scan.gtids.String())
 		assert.Nil(t, scan.openTx)
 	})
 
-	t.Run("leaves out the carried transaction while it is open", func(t *testing.T) {
+	t.Run("leaves out the incomplete transaction while it is open", func(t *testing.T) {
 		b := realBinlogs[1]
 		content := b.read(t)
 		gtidEnd := eventEnd(content, b.largeTxAt)
 		relayLogs := relayLogsOf(t, content[:gtidEnd])
-		carried, err := receivedPart(relayLogs, relayLogs[0], uint64(gtidEnd))
+		incomplete, err := trailingIncompleteTx(relayLogs, relayLogs[0], uint64(gtidEnd))
 		require.NoError(t, err)
 		path := writeFile(t, t.TempDir(), "binlog.000004", []byte(content[gtidEnd:b.largeTxAt+b.largeTxLen/2]))
 
-		scan, err := scanLog(path, 0, carried)
+		scan, err := scanLog(path, 0, incomplete)
 
 		require.NoError(t, err)
 		assert.True(t, scan.gtids.IsEmpty())
-		assert.Equal(t, &carried.gtidEvent, scan.openTx)
+		assert.Equal(t, &incomplete.gtidEvent, scan.openTx)
 	})
 
 	t.Run("a missing log", func(t *testing.T) {
@@ -454,19 +454,19 @@ func lastEventAt(content string, b realBinlog) int {
 	return at
 }
 
-func TestReceivedPart(t *testing.T) {
+func TestTrailingIncompleteTx(t *testing.T) {
 	for _, b := range realBinlogs {
 		t.Run(b.name+": the relay log ends after a GTID event", func(t *testing.T) {
 			content := b.read(t)
 			gtidEnd := eventEnd(content, b.largeTxAt)
 			relayLogs := relayLogsOf(t, content[:gtidEnd])
 
-			carried, err := receivedPart(relayLogs, relayLogs[0], uint64(gtidEnd))
+			incomplete, err := trailingIncompleteTx(relayLogs, relayLogs[0], uint64(gtidEnd))
 
 			require.NoError(t, err)
-			require.NotNil(t, carried)
-			assert.Equal(t, int64(gtidEnd-b.largeTxAt), carried.received)
-			assert.Equal(t, uint64(b.largeTxLen), carried.txLen)
+			require.NotNil(t, incomplete)
+			assert.Equal(t, int64(gtidEnd-b.largeTxAt), incomplete.received)
+			assert.Equal(t, uint64(b.largeTxLen), incomplete.txLen)
 		})
 
 		t.Run(b.name+": the relay log ends before the last event of a transaction", func(t *testing.T) {
@@ -474,11 +474,11 @@ func TestReceivedPart(t *testing.T) {
 			lastAt := lastEventAt(content, b)
 			relayLogs := relayLogsOf(t, content[:lastAt])
 
-			carried, err := receivedPart(relayLogs, relayLogs[0], uint64(lastAt))
+			incomplete, err := trailingIncompleteTx(relayLogs, relayLogs[0], uint64(lastAt))
 
 			require.NoError(t, err)
-			require.NotNil(t, carried)
-			assert.Equal(t, int64(lastAt-b.largeTxAt), carried.received)
+			require.NotNil(t, incomplete)
+			assert.Equal(t, int64(lastAt-b.largeTxAt), incomplete.received)
 		})
 	}
 
@@ -489,11 +489,11 @@ func TestReceivedPart(t *testing.T) {
 		nextEnd := eventEnd(content, gtidEnd)
 		relayLogs := relayLogsOf(t, content[:gtidEnd], magic+content[gtidEnd:nextEnd])
 
-		carried, err := receivedPart(relayLogs, relayLogs[0], uint64(nextEnd))
+		incomplete, err := trailingIncompleteTx(relayLogs, relayLogs[0], uint64(nextEnd))
 
 		require.NoError(t, err)
-		require.NotNil(t, carried)
-		assert.Equal(t, int64(nextEnd-b.largeTxAt), carried.received)
+		require.NotNil(t, incomplete)
+		assert.Equal(t, int64(nextEnd-b.largeTxAt), incomplete.received)
 	})
 
 	t.Run("a whole transaction a rotation split across relay logs", func(t *testing.T) {
@@ -503,10 +503,10 @@ func TestReceivedPart(t *testing.T) {
 		txEnd := b.largeTxAt + b.largeTxLen
 		relayLogs := relayLogsOf(t, content[:gtidEnd], magic+content[gtidEnd:txEnd])
 
-		carried, err := receivedPart(relayLogs, relayLogs[0], uint64(txEnd))
+		incomplete, err := trailingIncompleteTx(relayLogs, relayLogs[0], uint64(txEnd))
 
 		require.NoError(t, err)
-		assert.Nil(t, carried)
+		assert.Nil(t, incomplete)
 	})
 
 	t.Run("a relay log that ends between transactions", func(t *testing.T) {
@@ -514,10 +514,10 @@ func TestReceivedPart(t *testing.T) {
 		content := b.read(t)
 		relayLogs := relayLogsOf(t, content[:b.largeTxAt])
 
-		carried, err := receivedPart(relayLogs, relayLogs[0], uint64(b.largeTxAt))
+		incomplete, err := trailingIncompleteTx(relayLogs, relayLogs[0], uint64(b.largeTxAt))
 
 		require.NoError(t, err)
-		assert.Nil(t, carried)
+		assert.Nil(t, incomplete)
 	})
 
 	t.Run("a source that moved to its next log after the transaction", func(t *testing.T) {
@@ -527,10 +527,10 @@ func TestReceivedPart(t *testing.T) {
 		next := string(rotateEvent("binlog.000005", binlogStartPos, sourceHeader{serverID: 1}))
 		relayLogs := relayLogsOf(t, content[:txEnd]+next, magic)
 
-		carried, err := receivedPart(relayLogs, relayLogs[0], uint64(eventEnd(content, b.largeTxAt)))
+		incomplete, err := trailingIncompleteTx(relayLogs, relayLogs[0], uint64(eventEnd(content, b.largeTxAt)))
 
 		require.NoError(t, err)
-		assert.Nil(t, carried)
+		assert.Nil(t, incomplete)
 	})
 
 	t.Run("a source log past 4GiB", func(t *testing.T) {
@@ -539,35 +539,35 @@ func TestReceivedPart(t *testing.T) {
 		gtidEnd := eventEnd(content, b.largeTxAt)
 		relayLogs := relayLogsOf(t, content[:gtidEnd])
 
-		carried, err := receivedPart(relayLogs, relayLogs[0], 1<<32+uint64(gtidEnd))
+		incomplete, err := trailingIncompleteTx(relayLogs, relayLogs[0], 1<<32+uint64(gtidEnd))
 
 		require.NoError(t, err)
-		require.NotNil(t, carried)
-		assert.Equal(t, int64(gtidEnd-b.largeTxAt), carried.received)
+		require.NotNil(t, incomplete)
+		assert.Equal(t, int64(gtidEnd-b.largeTxAt), incomplete.received)
 	})
 
 	t.Run("an anonymous transaction", func(t *testing.T) {
 		relayLogs := relayLogsOf(t, magic+typedEvent(anonymousGTIDEventType, "anonymous"))
 
-		carried, err := receivedPart(relayLogs, relayLogs[0], 1000)
+		incomplete, err := trailingIncompleteTx(relayLogs, relayLogs[0], 1000)
 
 		require.NoError(t, err)
-		assert.Nil(t, carried)
+		assert.Nil(t, incomplete)
 	})
 
 	t.Run("relay logs that hold no transaction", func(t *testing.T) {
 		relayLogs := relayLogsOf(t, magic+binlogEvent("relay-one"), magic+binlogEvent("relay-two"))
 
-		carried, err := receivedPart(relayLogs, relayLogs[0], 1000)
+		incomplete, err := trailingIncompleteTx(relayLogs, relayLogs[0], 1000)
 
 		require.NoError(t, err)
-		assert.Nil(t, carried)
+		assert.Nil(t, incomplete)
 	})
 
 	t.Run("refuses an index with no closed relay log", func(t *testing.T) {
 		relayLogs := relayIndex{writeFile(t, t.TempDir(), "relay-bin.000001", []byte(magic))}
 
-		_, err := receivedPart(relayLogs, relayLogs[0], 1000)
+		_, err := trailingIncompleteTx(relayLogs, relayLogs[0], 1000)
 
 		require.EqualError(t, err, "the index lists 1 relay log(s), so no relay log is closed and none can be appended to")
 	})
@@ -575,7 +575,7 @@ func TestReceivedPart(t *testing.T) {
 	t.Run("refuses an applier log the index does not list", func(t *testing.T) {
 		relayLogs := relayLogsOf(t, magic)
 
-		_, err := receivedPart(relayLogs, "relay-bin.000009", 1000)
+		_, err := trailingIncompleteTx(relayLogs, "relay-bin.000009", 1000)
 
 		require.EqualError(t, err, `the index does not list the applier's relay log "relay-bin.000009"`)
 	})
@@ -585,7 +585,7 @@ func TestReceivedPart(t *testing.T) {
 		content := b.read(t)
 		relayLogs := relayLogsOf(t, content[:eventEnd(content, b.largeTxAt)])
 
-		_, err := receivedPart(relayLogs, relayLogs[0], uint64(b.largeTxAt+1))
+		_, err := trailingIncompleteTx(relayLogs, relayLogs[0], uint64(b.largeTxAt+1))
 
 		require.EqualError(t, err, fmt.Sprintf(
 			"relay-bin.000001 ends inside transaction ee61b2b7-c64f-11f1-b6f6-a8a159366a35:5, which starts at source position %d, but the receiver read up to %d, short of its GTID event",
@@ -605,17 +605,17 @@ func fromLargeTx(t *testing.T, b realBinlog) string {
 	return all.Subtract(before).String()
 }
 
-func TestTrimSourceLogsCarried(t *testing.T) {
+func TestTrimSourceLogsIncomplete(t *testing.T) {
 	for _, b := range realBinlogs {
 		t.Run(b.name+": a fetch that starts after a GTID event keeps its GTID", func(t *testing.T) {
 			content := b.read(t)
 			gtidEnd := eventEnd(content, b.largeTxAt)
 			relayLogs := relayLogsOf(t, content[:gtidEnd])
-			carried, err := receivedPart(relayLogs, relayLogs[0], uint64(gtidEnd))
+			incomplete, err := trailingIncompleteTx(relayLogs, relayLogs[0], uint64(gtidEnd))
 			require.NoError(t, err)
 
 			logs := stagedLogs(t, content[gtidEnd:])
-			gtids, _, err := trimSourceLogs(logs, carried, false)
+			gtids, _, err := trimSourceLogs(logs, incomplete, false)
 
 			require.NoError(t, err)
 			assert.Equal(t, fromLargeTx(t, b), gtids)
@@ -628,11 +628,11 @@ func TestTrimSourceLogsCarried(t *testing.T) {
 		content := b.read(t)
 		gtidEnd := eventEnd(content, b.largeTxAt)
 		relayLogs := relayLogsOf(t, content[:gtidEnd])
-		carried, err := receivedPart(relayLogs, relayLogs[0], uint64(gtidEnd))
+		incomplete, err := trailingIncompleteTx(relayLogs, relayLogs[0], uint64(gtidEnd))
 		require.NoError(t, err)
 
 		logs := stagedLogs(t, content[gtidEnd:b.largeTxAt+b.largeTxLen/2])
-		gtids, _, err := trimSourceLogs(logs, carried, false)
+		gtids, _, err := trimSourceLogs(logs, incomplete, false)
 
 		require.NoError(t, err)
 		assert.Empty(t, gtids)
@@ -644,11 +644,11 @@ func TestTrimSourceLogsCarried(t *testing.T) {
 		content := b.read(t)
 		gtidEnd := eventEnd(content, b.largeTxAt)
 		relayLogs := relayLogsOf(t, content[:gtidEnd])
-		carried, err := receivedPart(relayLogs, relayLogs[0], uint64(gtidEnd))
+		incomplete, err := trailingIncompleteTx(relayLogs, relayLogs[0], uint64(gtidEnd))
 		require.NoError(t, err)
 
 		logs := stagedLogs(t, content[b.largeTxAt:])
-		_, _, err = trimSourceLogs(logs, carried, false)
+		_, _, err = trimSourceLogs(logs, incomplete, false)
 
 		require.EqualError(t, err, fmt.Sprintf(
 			"binlog.000004: the rest of transaction ee61b2b7-c64f-11f1-b6f6-a8a159366a35:5 should end at %d, but the next transaction starts at 0",
@@ -660,11 +660,11 @@ func TestTrimSourceLogsCarried(t *testing.T) {
 		content := b.read(t)
 		gtidEnd := eventEnd(content, b.largeTxAt)
 		relayLogs := relayLogsOf(t, content[:gtidEnd])
-		carried, err := receivedPart(relayLogs, relayLogs[0], uint64(gtidEnd))
+		incomplete, err := trailingIncompleteTx(relayLogs, relayLogs[0], uint64(gtidEnd))
 		require.NoError(t, err)
 
 		logs := stagedLogs(t, content[gtidEnd:b.largeTxAt+b.largeTxLen/2], binlogEvent("whole-five"))
-		_, _, err = trimSourceLogs(logs, carried, false)
+		_, _, err = trimSourceLogs(logs, incomplete, false)
 
 		require.ErrorIs(t, err, errTornBinlog)
 		assert.ErrorContains(t, err, "binlog.000004 has")
@@ -672,7 +672,7 @@ func TestTrimSourceLogsCarried(t *testing.T) {
 }
 
 // the fetch starts inside the large transaction, past its GTID event, with no
-// carried part: what a retry after a stand-down fetches from a stale receiver position
+// incomplete transaction found: what a retry after a stand-down fetches from a stale receiver position
 func TestTrimSourceLogsOrphanTail(t *testing.T) {
 	b := realBinlogs[1]
 	content := b.read(t)
@@ -771,12 +771,12 @@ func TestK8SPS972StaleReceiverPosition(t *testing.T) {
 			// .000003: START REPLICA at stand-down, closed by attempt-2 flush; .000004 active
 			relayLogs := relayLogsOf(t, content[:b.stopAt], magic, magic)
 
-			carried, err := receivedPart(relayLogs, relayLogs[applierAt], uint64(gtidEnd))
+			incomplete, err := trailingIncompleteTx(relayLogs, relayLogs[applierAt], uint64(gtidEnd))
 			require.NoError(t, err)
-			require.Nil(t, carried)
+			require.Nil(t, incomplete)
 
 			logs := stagedLogs(t, content[gtidEnd:b.stopAt])
-			_, _, err = trimSourceLogs(logs, carried, true)
+			_, _, err = trimSourceLogs(logs, incomplete, true)
 			require.NoError(t, err)
 
 			before, err := os.Stat(relayLogs[2])

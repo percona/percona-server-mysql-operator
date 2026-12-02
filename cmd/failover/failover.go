@@ -350,20 +350,20 @@ func run(ctx context.Context, cfg failoverConfig) (err error) {
 
 	// the recorded end is a transaction boundary, so an orphan there means the
 	// record is wrong and nothing may be dropped
-	var carried *carriedTx
+	var incomplete *incompleteTx
 	var dropOrphan bool
 	if !resumed {
 		// it only lets the wait cover the transaction the relay log ends inside, so
 		// failing to find it is no reason to give up the failover
-		carried, err = receivedPart(relayLogs, positions.RelayLog, positions.SourcePos)
+		incomplete, err = trailingIncompleteTx(relayLogs, positions.RelayLog, positions.SourcePos)
 		if err != nil {
 			log.Printf("WARNING: not waiting for a transaction the relay log may end inside: %v", err)
 		}
 		// without knowing what the relay logs end inside, a fetched head with no GTID
 		// event might be the only copy of that transaction's rest
 		dropOrphan = err == nil
-		if carried != nil {
-			log.Printf("Relay log ends inside transaction %s after %d of its %d bytes", carried, carried.received, carried.txLen)
+		if incomplete != nil {
+			log.Printf("Relay log ends inside transaction %s after %d of its %d bytes", incomplete, incomplete.received, incomplete.txLen)
 		}
 	}
 
@@ -380,7 +380,7 @@ func run(ctx context.Context, cfg failoverConfig) (err error) {
 	if _, err := relayLogs.lastClosed(); err != nil {
 		log.Printf("WARNING: not checking the fetched logs: %v", err)
 	} else {
-		fetchedGTIDs, dropped, err = trimSourceLogs(sourceLogs, carried, dropOrphan)
+		fetchedGTIDs, dropped, err = trimSourceLogs(sourceLogs, incomplete, dropOrphan)
 		if err != nil {
 			if resumed {
 				// a wrong record would fail every retry the same way
@@ -395,7 +395,7 @@ func run(ctx context.Context, cfg failoverConfig) (err error) {
 	// first segment would count on from whatever log it was on before
 	startAt := sourceCoord{File: fetchFrom.File, Pos: fetchFrom.Pos + uint64(dropped)}
 	var first *sourceCoord
-	if carried == nil && len(sourceLogs) > 0 {
+	if incomplete == nil && len(sourceLogs) > 0 {
 		if fi, err := os.Stat(sourceLogs[0]); err == nil && fi.Size() > 0 {
 			first = &startAt
 		}

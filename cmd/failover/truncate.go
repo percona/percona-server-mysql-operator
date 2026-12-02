@@ -20,7 +20,7 @@ var (
 
 // trimSourceLogs cuts every staged log back to the end of its last complete
 // transaction and returns the GTIDs of the transactions left in them
-func trimSourceLogs(sourceLogs []string, carried *carriedTx, dropOrphan bool) (gtids string, dropped int64, err error) {
+func trimSourceLogs(sourceLogs []string, incomplete *incompleteTx, dropOrphan bool) (gtids string, dropped int64, err error) {
 	scans := make([]logScan, 0, len(sourceLogs))
 	set := make(gtid.Set)
 
@@ -28,7 +28,7 @@ func trimSourceLogs(sourceLogs []string, carried *carriedTx, dropOrphan bool) (g
 		// The first log is cut at the position the replica had already read, which
 		// is an event boundary. Every later one is a whole file behind a magic number.
 		var start int64
-		first := carried
+		first := incomplete
 		if i > 0 {
 			start, first = binlogStartPos, nil
 		}
@@ -73,7 +73,7 @@ func trimSourceLogs(sourceLogs []string, carried *carriedTx, dropOrphan bool) (g
 
 		if head > 0 {
 			// only a splice of an earlier attempt leaves the receiver inside a
-			// transaction with no part of it carried, and that splice relayed it whole
+			// transaction trailingIncompleteTx does not find, and that splice relayed it whole
 			log.Printf("WARNING: dropping %d byte(s) of a transaction an earlier attempt already relayed from the head of %s", head, name)
 		}
 		if torn := scan.size - scan.eventsEnd; torn > 0 {
@@ -143,17 +143,19 @@ func isTxBodyEvent(t byte) bool {
 	return false
 }
 
-// carriedTx is the transaction the receiver was in the middle of when the source
+// incompleteTx is the transaction the receiver was in the middle of when the source
 // went away: the relay log holds its GTID event and some of its events, and the
 // fetch starts at the rest
-type carriedTx struct {
+type incompleteTx struct {
 	gtidEvent
 	// received is how many of its bytes the relay log already holds
 	received int64
 }
 
-// receivedPart finds the transaction the relay logs end inside of
-func receivedPart(relayLogs relayIndex, applierLog string, sourcePos uint64) (*carriedTx, error) {
+// trailingIncompleteTx finds the transaction the closed relay logs end inside of:
+// it takes the start of the last transaction in them and decides from the
+// receiver's position whether all of it was received
+func trailingIncompleteTx(relayLogs relayIndex, applierLog string, sourcePos uint64) (*incompleteTx, error) {
 	target, err := relayLogs.lastClosed()
 	if err != nil {
 		return nil, err
@@ -178,15 +180,18 @@ func receivedPart(relayLogs relayIndex, applierLog string, sourcePos uint64) (*c
 
 		// log_pos is 32 bits, so this wraps along with it past 4GiB
 		received := int64(uint32(sourcePos) - tx.sourceAt)
+
+		// transaction is complete
 		if received >= int64(tx.txLen) {
 			return nil, nil
 		}
+
 		if received < int64(tx.gtidLen) {
 			return nil, fmt.Errorf("%s ends inside transaction %s, which starts at source position %d, but the receiver read up to %d, short of its GTID event",
 				filepath.Base(relayLogs[i]), tx, tx.sourceAt, sourcePos)
 		}
 
-		return &carriedTx{gtidEvent: tx.gtidEvent, received: received}, nil
+		return &incompleteTx{gtidEvent: tx.gtidEvent, received: received}, nil
 	}
 
 	return nil, nil
@@ -308,14 +313,14 @@ type logScan struct {
 	// gtids are those of the complete transactions
 	gtids gtid.Set
 	// orphan is how many bytes at start belong to a transaction whose GTID event
-	// came before it; only counted with no carried transaction
+	// came before it; only counted with no incomplete transaction
 	orphan int64
 }
 
 // scanLog walks the events in path, which begin at start: a whole binary log
-// carries a magic number first. carried, if any, is the transaction the events
+// carries a magic number first. incomplete, if any, is the transaction the events
 // at start belong to.
-func scanLog(path string, start int64, carried *carriedTx) (logScan, error) {
+func scanLog(path string, start int64, incomplete *incompleteTx) (logScan, error) {
 	name := filepath.Base(path)
 
 	f, err := os.Open(path)
@@ -352,9 +357,9 @@ func scanLog(path string, start int64, carried *carriedTx) (logScan, error) {
 	firstGTIDAt := int64(-1)
 	var bodyBeforeGTID bool
 
-	hasTx, inCarried := carried != nil, carried != nil
-	if inCarried {
-		lastTx, lastTxAt = carried.gtidEvent, start-carried.received
+	hasTx, inIncomplete := incomplete != nil, incomplete != nil
+	if inIncomplete {
+		lastTx, lastTxAt = incomplete.gtidEvent, start-incomplete.received
 	}
 
 	for {
@@ -392,12 +397,12 @@ func scanLog(path string, start int64, carried *carriedTx) (logScan, error) {
 				return logScan{}, fmt.Errorf("%s at %d: %w", name, end, err)
 			}
 
-			// the rest of the carried transaction must be exactly what precedes this
-			if inCarried && lastTxAt+int64(lastTx.txLen) != end {
+			// the rest of the incomplete transaction must be exactly what precedes this
+			if inIncomplete && lastTxAt+int64(lastTx.txLen) != end {
 				return logScan{}, fmt.Errorf("%s: the rest of transaction %s should end at %d, but the next transaction starts at %d",
 					name, lastTx, lastTxAt+int64(lastTx.txLen), end)
 			}
-			inCarried = false
+			inIncomplete = false
 
 			if hasTx {
 				scan.gtids.Add(lastTx.sid, lastTx.tag, int64(lastTx.gno))
@@ -423,7 +428,7 @@ func scanLog(path string, start int64, carried *carriedTx) (logScan, error) {
 
 	scan.eventsEnd, scan.keep = end, end
 
-	if carried == nil && bodyBeforeGTID {
+	if incomplete == nil && bodyBeforeGTID {
 		// with no GTID event the whole log, torn end included, is the orphan
 		scan.orphan = scan.size - start
 		if firstGTIDAt >= 0 {
