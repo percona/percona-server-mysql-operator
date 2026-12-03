@@ -509,6 +509,33 @@ func TestTrailingIncompleteTx(t *testing.T) {
 		assert.Nil(t, incomplete)
 	})
 
+	t.Run("a transaction an earlier splice completed behind the relay Rotate", func(t *testing.T) {
+		b := realBinlogs[1]
+		content := b.read(t)
+		gtidEnd := eventEnd(content, b.largeTxAt)
+		txEnd := b.largeTxAt + b.largeTxLen
+		relayLogs := relayLogsOf(t, content[:gtidEnd]+relayRotate("relay-bin.000002")+content[gtidEnd:txEnd], magic)
+
+		// the receiver never got the rest, so it still reads short of the transaction's end
+		incomplete, err := trailingIncompleteTx(relayLogs, relayLogs[0], uint64(gtidEnd))
+
+		require.NoError(t, err)
+		assert.Nil(t, incomplete)
+	})
+
+	t.Run("a transaction an earlier splice completed in a later relay log", func(t *testing.T) {
+		b := realBinlogs[1]
+		content := b.read(t)
+		gtidEnd := eventEnd(content, b.largeTxAt)
+		txEnd := b.largeTxAt + b.largeTxLen
+		relayLogs := relayLogsOf(t, content[:gtidEnd], magic+content[gtidEnd:txEnd])
+
+		incomplete, err := trailingIncompleteTx(relayLogs, relayLogs[0], uint64(gtidEnd))
+
+		require.NoError(t, err)
+		assert.Nil(t, incomplete)
+	})
+
 	t.Run("a relay log that ends between transactions", func(t *testing.T) {
 		b := realBinlogs[1]
 		content := b.read(t)

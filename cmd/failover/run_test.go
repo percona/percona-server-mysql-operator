@@ -659,6 +659,35 @@ func TestRun(t *testing.T) {
 		assert.Contains(t, jobLog(t, j.cfg.logDir), "Resuming after the splice of an earlier attempt")
 	})
 
+	t.Run("a retry with no record splices no orphan", func(t *testing.T) {
+		j := newJobFixture(t)
+		b := realBinlogs[1]
+		// the large transaction is the last one the splice relays
+		content := b.read(t)[:b.largeTxAt+b.largeTxLen]
+		gtidEnd := eventEnd(content, b.largeTxAt)
+		j.useRealBinlog(t, content, gtidEnd)
+
+		require.NoError(t, run(t.Context(), j.cfg))
+		spliced, err := os.ReadFile(j.relay.target)
+		require.NoError(t, err)
+		require.NoError(t, os.Remove(j.statePath()))
+
+		// attempt 2's FLUSH RELAY LOGS closes relay-bin.000003, which becomes the splice target
+		flushed := magic + relayRotate("relay-bin.000004")
+		writeFile(t, j.relay.dir, "relay-bin.000003", []byte(flushed))
+		writeFile(t, j.relay.dir, "relay-bin.000004", []byte(magic))
+		writeIndex(t, j.relay.index, "./relay-bin.000001", "./relay-bin.000002", "./relay-bin.000003", "./relay-bin.000004")
+
+		require.NoError(t, run(t.Context(), j.cfg))
+
+		after, err := os.ReadFile(j.relay.target)
+		require.NoError(t, err)
+		assert.Equal(t, string(spliced), string(after))
+		three, err := os.ReadFile(filepath.Join(j.relay.dir, "relay-bin.000003"))
+		require.NoError(t, err)
+		assert.Equal(t, flushed, string(three))
+	})
+
 	t.Run("a retried attempt appends to the same log", func(t *testing.T) {
 		j := newJobFixture(t)
 		j.cfg.sourcePassword = func() (string, error) { return "wrong", nil }

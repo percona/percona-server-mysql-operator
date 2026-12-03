@@ -166,15 +166,24 @@ func trailingIncompleteTx(relayLogs relayIndex, applierLog string, sourcePos uin
 	if oldest < 0 {
 		return nil, fmt.Errorf("the index does not list the applier's relay log %q", applierLog)
 	}
+	// body events in the later logs continue the transaction: a rotation split it,
+	// or the splice of an earlier attempt relayed its rest
+	var later int64
 	for i := relayLogs.place(target); i >= oldest; i-- {
-		tx, settled, err := lastRelayedTx(relayLogs[i])
+		tx, settled, body, err := lastRelayedTx(relayLogs[i])
 		if err != nil {
 			return nil, err
 		}
 		if !settled {
+			later += body
 			continue
 		}
 		if tx == nil {
+			return nil, nil
+		}
+
+		// the receiver's position does not move for what a splice relayed
+		if int64(tx.gtidLen)+body+later >= int64(tx.txLen) {
 			return nil, nil
 		}
 
@@ -209,21 +218,23 @@ type relayedTx struct {
 // lastRelayedTx finds the last transaction path holds the start of; settled is
 // false when path says nothing about it, holding no transaction start and no
 // sign that the source moved on, and tx is nil when the one there cannot be
-// open: it has no GTID, or the source sent a Rotate after it
+// open: it has no GTID, or the source sent a Rotate after it. body is how many
+// bytes of transaction body events follow that start, or the whole log holds
+// when it is not settled
 //
 // it reads only the headers of the other events and seeks past large bodies,
 // as a relay log may be as large as max_relay_log_size
-func lastRelayedTx(path string) (tx *relayedTx, settled bool, err error) {
+func lastRelayedTx(path string) (tx *relayedTx, settled bool, body int64, err error) {
 	name := filepath.Base(path)
 
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, false, err
+		return nil, false, 0, err
 	}
 	defer f.Close() //nolint:errcheck
 
 	if _, err := f.Seek(binlogStartPos, io.SeekStart); err != nil {
-		return nil, false, err
+		return nil, false, 0, err
 	}
 
 	r := bufio.NewReader(f)
@@ -237,7 +248,7 @@ func lastRelayedTx(path string) (tx *relayedTx, settled bool, err error) {
 				break
 			}
 
-			return nil, false, fmt.Errorf("read %s: %w", name, err)
+			return nil, false, 0, fmt.Errorf("read %s: %w", name, err)
 		}
 
 		eventSize := int64(binary.LittleEndian.Uint32(header[9:13]))
@@ -245,43 +256,45 @@ func lastRelayedTx(path string) (tx *relayedTx, settled bool, err error) {
 			break
 		}
 
-		switch header[4] {
-		case gtidEventType, taggedGTIDEventType:
-			gtidAt, gtidLen, settled = at, eventSize, true
-		case anonymousGTIDEventType:
-			gtidAt, settled = -1, true
-		case rotateEventType:
+		switch t := header[4]; {
+		case t == gtidEventType || t == taggedGTIDEventType:
+			gtidAt, gtidLen, settled, body = at, eventSize, true, 0
+		case t == anonymousGTIDEventType:
+			gtidAt, settled, body = -1, true, 0
+		case t == rotateEventType:
 			// the source sends one only between transactions: it moved to its next
 			// log, or the receiver reconnected and asks for the transaction again
 			if binary.LittleEndian.Uint16(header[17:19])&logEventRelayLogF == 0 {
-				gtidAt, settled = -1, true
+				gtidAt, settled, body = -1, true, 0
 			}
+		case isTxBodyEvent(t):
+			body += eventSize
 		}
 
 		at += eventSize
 		if body := int(eventSize - eventHeaderLen); body <= r.Buffered() {
 			if _, err := r.Discard(body); err != nil {
-				return nil, false, fmt.Errorf("read %s: %w", name, err)
+				return nil, false, 0, fmt.Errorf("read %s: %w", name, err)
 			}
 		} else {
 			if _, err := f.Seek(at, io.SeekStart); err != nil {
-				return nil, false, fmt.Errorf("seek %s: %w", name, err)
+				return nil, false, 0, fmt.Errorf("seek %s: %w", name, err)
 			}
 			r.Reset(f)
 		}
 	}
 
 	if gtidAt < 0 {
-		return nil, settled, nil
+		return nil, settled, body, nil
 	}
 
 	if gtidLen > maxGTIDEventSize {
-		return nil, false, fmt.Errorf("%s: GTID event at %d declares %d bytes", name, gtidAt, gtidLen)
+		return nil, false, 0, fmt.Errorf("%s: GTID event at %d declares %d bytes", name, gtidAt, gtidLen)
 	}
 
 	event := make([]byte, gtidLen)
 	if _, err := f.ReadAt(event, gtidAt); err != nil {
-		return nil, false, fmt.Errorf("read %s: %w", name, err)
+		return nil, false, 0, fmt.Errorf("read %s: %w", name, err)
 	}
 
 	parse := parseGTIDEvent
@@ -290,15 +303,15 @@ func lastRelayedTx(path string) (tx *relayedTx, settled bool, err error) {
 	}
 	ev, err := parse(event, new(sidCache))
 	if err != nil {
-		return nil, false, fmt.Errorf("%s at %d: %w", name, gtidAt, err)
+		return nil, false, 0, fmt.Errorf("%s at %d: %w", name, gtidAt, err)
 	}
 
 	logPos := binary.LittleEndian.Uint32(event[13:17])
 	if logPos == 0 {
-		return nil, false, fmt.Errorf("%s: GTID event at %d has no source position", name, gtidAt)
+		return nil, false, 0, fmt.Errorf("%s: GTID event at %d has no source position", name, gtidAt)
 	}
 
-	return &relayedTx{gtidEvent: ev, gtidLen: uint32(gtidLen), sourceAt: logPos - uint32(gtidLen)}, true, nil
+	return &relayedTx{gtidEvent: ev, gtidLen: uint32(gtidLen), sourceAt: logPos - uint32(gtidLen)}, true, body, nil
 }
 
 type logScan struct {
