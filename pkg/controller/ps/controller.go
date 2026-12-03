@@ -667,6 +667,9 @@ func (r *PerconaServerMySQLReconciler) doReconcile(
 		log.Error(err, "failed to reconcile cluster type change")
 		return nil
 	}
+	if err := r.reconcileStaleAdvertisedAddresses(ctx, cr); err != nil {
+		return errors.Wrap(err, "restart pods with stale advertised address")
+	}
 	userSecret, err := r.ensureUserSecrets(ctx, cr)
 	if err != nil {
 		return errors.Wrap(err, "users secret")
@@ -703,9 +706,6 @@ func (r *PerconaServerMySQLReconciler) doReconcile(
 	}
 	if err := r.reconcileGRMySQLPrimaryLabel(ctx, cr); err != nil {
 		return errors.Wrap(err, "failed to reconcile MySQL primary")
-	}
-	if err := r.reconcileStaleAdvertisedAddresses(ctx, cr); err != nil {
-		return errors.Wrap(err, "restart pods with stale advertised address")
 	}
 	if err := r.reconcileOrchestrator(ctx, cr); err != nil {
 		return errors.Wrap(err, "orchestrator")

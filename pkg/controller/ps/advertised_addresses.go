@@ -7,7 +7,6 @@ import (
 	"strings"
 
 	"github.com/pkg/errors"
-	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
@@ -151,9 +150,9 @@ func podToRestartForStaleAddress(pods []corev1.Pod) *corev1.Pod {
 }
 
 // reconcileStaleAdvertisedAddresses restarts one pod marked with
-// AnnotationStaleAdvertisedAddress per reconcile, and only while the cluster is
-// settled: all pods ready and no StatefulSet rollout in progress. The recreated
-// pod reads its new address and carries no annotation.
+// AnnotationStaleAdvertisedAddress per reconcile, only while all pods are ready
+// and no backup is running. The recreated pod reads its new address and carries
+// no annotation.
 func (r *PerconaServerMySQLReconciler) reconcileStaleAdvertisedAddresses(ctx context.Context, cr *apiv1.PerconaServerMySQL) error {
 	if !cr.AdvertisesExternalAddress() {
 		return nil
@@ -170,16 +169,6 @@ func (r *PerconaServerMySQLReconciler) reconcileStaleAdvertisedAddresses(ctx con
 		if !k8s.IsPodReady(pod) {
 			return nil
 		}
-	}
-
-	sts := new(appsv1.StatefulSet)
-	if err := r.Get(ctx, mysql.NamespacedName(cr), sts); err != nil {
-		return errors.Wrap(err, "get statefulset")
-	}
-	if sts.Spec.Replicas == nil ||
-		stsChanged(sts, pods) ||
-		sts.Status.UpdatedReplicas != *sts.Spec.Replicas {
-		return nil
 	}
 
 	pod := podToRestartForStaleAddress(pods)

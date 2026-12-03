@@ -355,29 +355,44 @@ func TestReconcileStaleAdvertisedAddresses(t *testing.T) {
 		return p
 	}
 
+	backup := func(cr *apiv1.PerconaServerMySQL) *apiv1.PerconaServerMySQLBackup {
+		b := &apiv1.PerconaServerMySQLBackup{Name: "backup1", Namespace: ns}
+		b.Spec.ClusterName = cr.Name
+		b.Status.State = apiv1.BackupRunning
+		return b
+	}
+
 	tests := map[string]struct {
-		advertise   bool
-		rolling     bool
-		pod2Ready   bool
-		wantDeleted bool
+		advertise     bool
+		rolling       bool
+		pod2Ready     bool
+		backupRunning bool
+		wantDeleted   bool
 	}{
-		"settled":             {advertise: true, rolling: false, pod2Ready: true, wantDeleted: true},
-		"rollout in progress": {advertise: true, rolling: true, pod2Ready: true, wantDeleted: false},
-		"pod not ready":       {advertise: true, rolling: false, pod2Ready: false, wantDeleted: false},
-		"flag off":            {advertise: false, rolling: false, pod2Ready: true, wantDeleted: false},
+		"settled": {advertise: true, pod2Ready: true, wantDeleted: true},
+		// A stale primary can block SmartUpdate (it cannot be resolved by its
+		// old address), so the restart must not wait for the rollout.
+		"rollout in progress": {advertise: true, rolling: true, pod2Ready: true, wantDeleted: true},
+		"pod not ready":       {advertise: true, pod2Ready: false, wantDeleted: false},
+		"backup running":      {advertise: true, pod2Ready: true, backupRunning: true, wantDeleted: false},
+		"flag off":            {advertise: false, pod2Ready: true, wantDeleted: false},
 	}
 
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
 			cr := newCR(tt.advertise)
 			scheme := newScheme(t)
-			cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(
+			objs := []client.Object{
 				cr,
 				sts(cr, tt.rolling),
 				pod(cr, "cluster1-mysql-0", true, false, true),
 				pod(cr, "cluster1-mysql-1", false, true, true),
 				pod(cr, "cluster1-mysql-2", false, false, tt.pod2Ready),
-			).Build()
+			}
+			if tt.backupRunning {
+				objs = append(objs, backup(cr))
+			}
+			cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).Build()
 			r := &PerconaServerMySQLReconciler{Client: cl, Scheme: scheme, Recorder: record.NewFakeRecorder(10)}
 
 			require.NoError(t, r.reconcileStaleAdvertisedAddresses(t.Context(), cr))
