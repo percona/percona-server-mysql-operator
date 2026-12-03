@@ -266,25 +266,38 @@ func (m *mysqlsh) createCluster(ctx context.Context, opts *createClusterOpts) er
 	return nil
 }
 
-func (m *mysqlsh) addInstance(ctx context.Context, instanceDef string, method innodbcluster.RecoveryMethod) error {
-	var cmd string
-
-	if m.compareVersionWith("8.4") >= 0 {
-		cmd = fmt.Sprintf(
-			"dba.getCluster('%s').addInstance('%s', {'recoveryMethod': '%s', 'recoveryProgress': 1})",
-			m.clusterName,
-			instanceDef,
-			method,
-		)
-	} else {
-		cmd = fmt.Sprintf(
-			"dba.getCluster('%s').addInstance('%s', {'recoveryMethod': '%s', 'waitRecovery': 2})",
-			m.clusterName,
-			instanceDef,
-			method,
-		)
+// addInstanceCmd builds the addInstance call. localAddress is added only when
+// non-empty.
+func addInstanceCmd(
+	clusterName,
+	instanceDef string,
+	method innodbcluster.RecoveryMethod,
+	shellAtLeast84 bool,
+	localAddress string,
+) string {
+	progress := "'waitRecovery': 2"
+	if shellAtLeast84 {
+		progress = "'recoveryProgress': 1"
 	}
 
+	extra := ""
+	if localAddress != "" {
+		extra = fmt.Sprintf(", 'localAddress': '%s'", localAddress)
+	}
+
+	return fmt.Sprintf(
+		"dba.getCluster('%s').addInstance('%s', {'recoveryMethod': '%s', %s%s})",
+		clusterName, instanceDef, method, progress, extra,
+	)
+}
+
+func (m *mysqlsh) addInstance(
+	ctx context.Context,
+	instanceDef string,
+	method innodbcluster.RecoveryMethod,
+	localAddress string,
+) error {
+	cmd := addInstanceCmd(m.clusterName, instanceDef, method, m.compareVersionWith("8.4") >= 0, localAddress)
 	if _, _, err := m.run(ctx, cmd); err != nil {
 		return errors.Wrap(err, "add instance")
 	}
@@ -466,6 +479,23 @@ func Bootstrap(ctx context.Context) error {
 	}
 	log.Printf("Instance (%s) configured to join to the InnoDB cluster", localShell.host)
 
+	advertised, err := utils.GetAdvertisedAddress(localShell.host)
+	if err != nil {
+		return errors.Wrap(err, "get advertised address")
+	}
+
+	// When report_host is not the internal name, keep Group Replication
+	// traffic on the internal name instead of letting it follow report_host.
+	grLocal := ""
+	if advertised != localShell.host {
+		opts, err := getCreateClusterOpts(myCnf)
+		if err != nil {
+			return errors.Wrap(err, "get createCluster options")
+		}
+		grLocal = grLocalAddress(localShell.host, opts.communicationStack)
+		log.Printf("Instance announces %s, Group Replication local address is %s", advertised, grLocal)
+	}
+
 	peers, err := utils.Lookup(os.Getenv("SERVICE_NAME"))
 	if err != nil {
 		return errors.Wrap(err, "lookup")
@@ -498,6 +528,7 @@ func Bootstrap(ctx context.Context) error {
 			if err != nil {
 				return errors.Wrap(err, "get createCluster options")
 			}
+			createOpts.localAddress = grLocal
 
 			log.Printf("Creating InnoDB cluster: %s", localShell.clusterName)
 			err = localShell.createCluster(ctx, createOpts)
@@ -558,7 +589,13 @@ func Bootstrap(ctx context.Context) error {
 	}
 	log.Printf("Primary is %s", primary)
 
-	member, ok := status.DefaultReplicaSet.Topology[fmt.Sprintf("%s:%d", localShell.host, 3306)]
+	member, memberKey, ok := findLocalMember(status.DefaultReplicaSet.Topology, advertised, localShell.host)
+	if !ok {
+		// The metadata may still hold an address this instance no longer
+		// announces, e.g. the LoadBalancer IP after advertiseExternalAddress was
+		// turned off. Look the instance up by server UUID.
+		member, memberKey, ok = findLocalMemberByUUID(ctx, shell, localShell, status.DefaultReplicaSet.Topology)
+	}
 	if !ok {
 		recoveryMethod, err := getRecoveryMethod(ctx, primary, localShell.host)
 		if err != nil {
@@ -567,7 +604,7 @@ func Bootstrap(ctx context.Context) error {
 
 		log.Printf("Adding instance (%s) to InnoDB cluster using %s recovery", localShell.host, recoveryMethod)
 
-		if err := shell.addInstance(ctx, localShell.getURI(), recoveryMethod); err != nil {
+		if err := shell.addInstance(ctx, localShell.getURI(), recoveryMethod, grLocal); err != nil {
 			return err
 		}
 
@@ -609,6 +646,13 @@ func Bootstrap(ctx context.Context) error {
 		os.Exit(1)
 	}
 
+	// The metadata holds an address other than the one this instance announces
+	// now; rescan() rewrites it.
+	if ok && memberKey != fmt.Sprintf("%s:%d", advertised, 3306) {
+		log.Printf("Instance is registered as %s but announces %s, rescan needed", memberKey, advertised)
+		rescanNeeded = true
+	}
+
 	if err := updateGroupPeers(ctx, peers, mysqlshVer); err != nil {
 		return err
 	}
@@ -627,6 +671,63 @@ func Bootstrap(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+// findLocalMember returns the member registered under "advertised:3306", else
+// under "fqdn:3306", and the key it was found under.
+func findLocalMember(topology map[string]innodbcluster.Member, advertised, fqdn string) (innodbcluster.Member, string, bool) {
+	for _, host := range []string{advertised, fqdn} {
+		key := fmt.Sprintf("%s:%d", host, 3306)
+		if member, ok := topology[key]; ok {
+			return member, key, true
+		}
+	}
+	return innodbcluster.Member{}, "", false
+}
+
+var serverUUIDRegexp = regexp.MustCompile(`^[0-9a-fA-F-]{36}$`)
+
+// instanceLabelQuery returns the query for the metadata label (the topology key
+// in cluster status) of the instance with the given server UUID.
+func instanceLabelQuery(uuid string) (string, error) {
+	if !serverUUIDRegexp.MatchString(uuid) {
+		return "", errors.Errorf("invalid server uuid %q", uuid)
+	}
+	return fmt.Sprintf("SELECT instance_name FROM mysql_innodb_cluster_metadata.instances WHERE mysql_server_uuid = '%s'", uuid), nil
+}
+
+// findLocalMemberByUUID looks the local instance up in the cluster metadata by
+// its server UUID. Any failure is logged and reported as not found, which keeps
+// the previous behaviour of adding the instance.
+func findLocalMemberByUUID(ctx context.Context, shell, localShell *mysqlsh, topology map[string]innodbcluster.Member) (innodbcluster.Member, string, bool) {
+	result, err := localShell.runSQL(ctx, "SELECT @@server_uuid AS uuid")
+	if err != nil || len(result.Rows) == 0 {
+		log.Printf("WARNING: failed to get local server uuid: %v", err)
+		return innodbcluster.Member{}, "", false
+	}
+	uuid, _ := result.Rows[0]["uuid"].(string)
+
+	query, err := instanceLabelQuery(uuid)
+	if err != nil {
+		log.Printf("WARNING: %v", err)
+		return innodbcluster.Member{}, "", false
+	}
+
+	result, err = shell.runSQL(ctx, query)
+	if err != nil {
+		log.Printf("WARNING: failed to look up instance %s in metadata: %v", uuid, err)
+		return innodbcluster.Member{}, "", false
+	}
+	if len(result.Rows) == 0 {
+		return innodbcluster.Member{}, "", false
+	}
+
+	label, _ := result.Rows[0]["instance_name"].(string)
+	member, ok := topology[label]
+	if ok {
+		log.Printf("Instance %s found in metadata as %s", uuid, label)
+	}
+	return member, label, ok
 }
 
 func getSQLRunners(primary, replica string) (primarySQLRunner *sqlRunner, replicaSQLRunner *sqlRunner, err error) {
