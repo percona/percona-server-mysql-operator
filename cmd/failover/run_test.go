@@ -598,7 +598,7 @@ func TestRun(t *testing.T) {
 		assert.True(t, strings.HasSuffix(string(after), content[b.largeTxAt:b.stopAt]), "the retry splices from the receiver position")
 	})
 
-	t.Run("a recorded end the source no longer has fails the attempt", func(t *testing.T) {
+	t.Run("a recorded end the source no longer has is dropped after failing once", func(t *testing.T) {
 		j := newJobFixture(t)
 		require.NoError(t, saveSpliceState(j.statePath(), spliceState{
 			SourceHost: "mysql-0.mysql",
@@ -608,9 +608,33 @@ func TestRun(t *testing.T) {
 			RelayLog:   "relay-bin.000002",
 		}))
 
-		require.ErrorContains(t, run(t.Context(), j.cfg), "fetch logs from source")
-
+		require.ErrorIs(t, run(t.Context(), j.cfg), errFetchRefused)
 		j.relay.assertUntouched(t)
+		assert.NoFileExists(t, j.statePath(), "the next attempt must not resume from it again")
+
+		before, err := os.ReadFile(j.relay.target)
+		require.NoError(t, err)
+		require.NoError(t, run(t.Context(), j.cfg))
+		after, err := os.ReadFile(j.relay.target)
+		require.NoError(t, err)
+		assert.Greater(t, len(after), len(before), "the retry splices from the receiver position")
+	})
+
+	t.Run("a record survives a source that refuses the password", func(t *testing.T) {
+		j := newJobFixture(t)
+		j.cfg.sourcePassword = func() (string, error) { return "wrong", nil }
+		state := spliceState{
+			SourceHost: "mysql-0.mysql",
+			SourceUUID: testSourceUUID,
+			Start:      sourceCoord{File: "binlog.000004", Pos: j.src.position},
+			End:        sourceCoord{File: "binlog.000004", Pos: j.src.position},
+			RelayLog:   "relay-bin.000002",
+		}
+		require.NoError(t, saveSpliceState(j.statePath(), state))
+
+		require.ErrorContains(t, run(t.Context(), j.cfg), "401 Unauthorized")
+
+		assert.Equal(t, &state, j.state(t))
 	})
 
 	t.Run("an unwritable state file only warns", func(t *testing.T) {

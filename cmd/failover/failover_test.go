@@ -1088,8 +1088,7 @@ func TestFetchLogsFromSource(t *testing.T) {
 
 		_, err := fetchLogsFromSource(t.Context(), staging, srv.URL, testSourcePassword, "binlog.000004", 157, testFetchTimeout)
 
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "unexpected status: 404")
+		require.EqualError(t, err, "the source refused the requested position: 404 Not Found")
 		leftover, err := os.ReadFile(filepath.Join(staging, "binlog.999999"))
 		require.NoError(t, err)
 		assert.Equal(t, "STALE", string(leftover))

@@ -369,6 +369,10 @@ func run(ctx context.Context, cfg failoverConfig) (err error) {
 
 	sourceLogs, err := fetchLogsFromSource(ctx, stagingDir, cfg.sourceURL(host), password, fetchFrom.File, fetchFrom.Pos, cfg.stallTimeout)
 	if err != nil {
+		if resumed && errors.Is(err, errFetchRefused) {
+			// a wrong record would fail every retry the same way
+			removeSpliceState(statePath)
+		}
 		return fmt.Errorf("fetch logs from source: %w", err)
 	}
 	log.Printf("Fetched %d binary log(s) from source", len(sourceLogs))
@@ -597,6 +601,9 @@ func connectTo(ctx context.Context, host string) (*db.DB, error) {
 
 var errFetchStalled = errors.New("the source stopped sending")
 
+// errFetchRefused is the source saying it cannot stream from where it was asked to
+var errFetchRefused = errors.New("the source refused the requested position")
+
 // fetchLogsFromSource stages the binary logs the source streams into stagingDir
 // and returns their paths in the order they arrived, which is rotation order.
 // The fetch ends when the source goes silent for stall, whether it is the
@@ -619,7 +626,11 @@ func fetchLogsFromSource(ctx context.Context, stagingDir, sourceURL, password, b
 	}
 	defer resp.Body.Close() //nolint:errcheck
 
-	if resp.StatusCode != http.StatusOK {
+	switch resp.StatusCode {
+	case http.StatusOK:
+	case http.StatusBadRequest, http.StatusNotFound:
+		return nil, fmt.Errorf("%w: %s", errFetchRefused, resp.Status)
+	default:
 		return nil, fmt.Errorf("unexpected status: %s", resp.Status)
 	}
 

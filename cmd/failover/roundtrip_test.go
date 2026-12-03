@@ -218,13 +218,13 @@ func TestFailoverRoundTrip(t *testing.T) {
 			name:     "a position past the end of the source log",
 			binlog:   "binlog.000004",
 			position: 99999,
-			wantErr:  "unexpected status: 400",
+			wantErr:  "the source refused the requested position: 400 Bad Request",
 		},
 		{
 			name:     "the requested log was purged from the source",
 			binlog:   "binlog.000001",
 			position: 4,
-			wantErr:  "unexpected status: 404",
+			wantErr:  "the source refused the requested position: 404 Not Found",
 		},
 	}
 
@@ -236,8 +236,7 @@ func TestFailoverRoundTrip(t *testing.T) {
 
 			_, err := fetchLogsFromSource(t.Context(), staging, src.url, testSourcePassword, tt.binlog, tt.position, testFetchTimeout)
 
-			require.Error(t, err)
-			assert.Contains(t, err.Error(), tt.wantErr)
+			require.EqualError(t, err, tt.wantErr)
 
 			leftover, err := os.ReadFile(filepath.Join(staging, "binlog.999999"))
 			require.NoError(t, err)
