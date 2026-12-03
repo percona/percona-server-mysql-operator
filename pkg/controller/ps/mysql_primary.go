@@ -3,7 +3,6 @@ package ps
 import (
 	"context"
 	"fmt"
-	"strings"
 
 	"github.com/pkg/errors"
 	corev1 "k8s.io/api/core/v1"
@@ -45,11 +44,18 @@ func (r *PerconaServerMySQLReconciler) reconcileGRMySQLPrimaryLabel(ctx context.
 		return errors.Wrap(err, "get topology")
 	}
 
-	primaryPodName, err := podNameFromFQDN(top.Primary)
-	if err != nil {
-		logger.Error(err, "get primary pod name")
+	if top.Primary == "" {
+		return nil
 	}
-	if primaryPodName == "" {
+
+	advertised, err := r.advertisedAddresses(ctx, cr)
+	if err != nil {
+		return errors.Wrap(err, "get advertised addresses")
+	}
+
+	primaryPodName, ok := mysql.PodNameFromMemberAddress(cr, top.Primary, advertised)
+	if !ok {
+		logger.Error(errors.Errorf("no pod matches address %q", top.Primary), "get primary pod name")
 		return nil
 	}
 
@@ -91,13 +97,6 @@ func (r *PerconaServerMySQLReconciler) reconcileGRMySQLPrimaryLabel(ctx context.
 	return nil
 }
 
-func podNameFromFQDN(fqdn string) (string, error) {
-	hh := strings.Split(fqdn, ".")
-	if len(hh) == 0 {
-		return "", errors.New("can't parse FQDN")
-	}
-	return hh[0], nil
-}
 
 // removePrimaryLabel removes the primary label from a pod
 func (r *PerconaServerMySQLReconciler) removePrimaryLabel(ctx context.Context, pod *corev1.Pod) error {

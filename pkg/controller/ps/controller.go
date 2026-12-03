@@ -448,7 +448,12 @@ func (r *PerconaServerMySQLReconciler) deleteMySQLPods(ctx context.Context, cr *
 
 		log.Info("Cluster primary detected", "primary", clusterStatus.DefaultReplicaSet.Primary)
 
-		if !strings.HasPrefix(clusterStatus.DefaultReplicaSet.Primary, mysql.PodFQDN(cr, &firstPod)) {
+		advertised, err := r.advertisedAddresses(ctx, cr)
+		if err != nil {
+			return errors.Wrap(err, "get advertised addresses")
+		}
+
+		if name, _ := mysql.PodNameFromMemberAddress(cr, clusterStatus.DefaultReplicaSet.Primary, advertised); name != firstPod.Name {
 			log.Info("Primary is not pod-0", "primary", clusterStatus.DefaultReplicaSet.Primary)
 
 			log.Info("Ensuring pod-0 is the primary")
@@ -469,9 +474,17 @@ func (r *PerconaServerMySQLReconciler) deleteMySQLPods(ctx context.Context, cr *
 
 			podFQDN := fmt.Sprintf("%s.%s.%s", pod.Name, mysql.ServiceName(cr), cr.Namespace)
 
-			state, err := um.GetMemberState(ctx, podFQDN)
-			if err != nil {
-				return errors.Wrapf(err, "get member state of %s from performance_schema", pod.Name)
+			// The member may be registered under its advertised address or its
+			// internal name; use the first one Group Replication knows.
+			state := database.MemberStateOffline
+			for _, addr := range mysql.MemberAddressCandidates(cr, &pod, advertised) {
+				state, err = um.GetMemberState(ctx, addr)
+				if err != nil {
+					return errors.Wrapf(err, "get member state of %s from performance_schema", pod.Name)
+				}
+				if state != database.MemberStateOffline {
+					break
+				}
 			}
 
 			if state == database.MemberStateOffline {

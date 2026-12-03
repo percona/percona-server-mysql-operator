@@ -109,3 +109,34 @@ func TestReconcileAdvertisedAddresses(t *testing.T) {
 		})
 	}
 }
+
+func TestAdvertisedAddresses(t *testing.T) {
+	const ns = "advertise-ns"
+	cr := &apiv1.PerconaServerMySQL{Name: "cluster1", Namespace: ns}
+
+	t.Run("configmap present", func(t *testing.T) {
+		scheme := newScheme(t)
+		cm := &corev1.ConfigMap{
+			Name:      "cluster1-mysql-advertised-addresses",
+			Namespace: ns,
+			Data:      map[string]string{"cluster1-mysql-0": "10.0.0.1"},
+		}
+		cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cr, cm).Build()
+		r := &PerconaServerMySQLReconciler{Client: cl, Scheme: scheme}
+
+		got, err := r.advertisedAddresses(t.Context(), cr)
+		require.NoError(t, err)
+		assert.Equal(t, map[string]string{"cluster1-mysql-0": "10.0.0.1"}, got)
+	})
+
+	t.Run("no configmap", func(t *testing.T) {
+		scheme := newScheme(t)
+		cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cr).Build()
+		r := &PerconaServerMySQLReconciler{Client: cl, Scheme: scheme}
+
+		got, err := r.advertisedAddresses(t.Context(), cr)
+		require.NoError(t, err)
+		assert.Empty(t, got)
+		assert.NotNil(t, got)
+	})
+}

@@ -1,6 +1,9 @@
 package mysql
 
 import (
+	"net"
+	"strings"
+
 	corev1 "k8s.io/api/core/v1"
 
 	apiv1 "github.com/percona/percona-server-mysql-operator/api/v1"
@@ -54,6 +57,46 @@ func advertisedAddressesEnv() corev1.EnvVar {
 		Name:  naming.EnvMySQLAdvertisedAddressDir,
 		Value: AdvertisedAddressesMountPath,
 	}
+}
+
+// PodNameFromMemberAddress maps a Group Replication member address, "host" or
+// "host:port" (IPv6 in brackets), to the pod it belongs to. host is either the
+// pod's internal name "<pod>.<ServiceFQDN(cr)>" or the pod's value in
+// advertised. Both forms exist while a cluster switches between them.
+func PodNameFromMemberAddress(
+	cr *apiv1.PerconaServerMySQL,
+	address string,
+	advertised map[string]string,
+) (string, bool) {
+	host := address
+	if h, _, err := net.SplitHostPort(address); err == nil {
+		host = h
+	}
+	if host == "" {
+		return "", false
+	}
+
+	if pod, ok := strings.CutSuffix(host, "."+ServiceFQDN(cr)); ok && pod != "" && !strings.Contains(pod, ".") {
+		return pod, true
+	}
+
+	for pod, addr := range advertised {
+		if addr == host {
+			return pod, true
+		}
+	}
+
+	return "", false
+}
+
+// MemberAddressCandidates returns the addresses pod may be registered under in
+// Group Replication: its advertised address (if any), then its internal name.
+func MemberAddressCandidates(cr *apiv1.PerconaServerMySQL, pod *corev1.Pod, advertised map[string]string) []string {
+	candidates := make([]string, 0, 2)
+	if addr := advertised[pod.Name]; addr != "" {
+		candidates = append(candidates, addr)
+	}
+	return append(candidates, PodFQDN(cr, pod))
 }
 
 func AdvertisedAddressesConfigMap(cr *apiv1.PerconaServerMySQL, data map[string]string) *corev1.ConfigMap {

@@ -44,3 +44,21 @@ func (r *PerconaServerMySQLReconciler) reconcileAdvertisedAddresses(ctx context.
 
 	return nil
 }
+
+// advertisedAddresses returns the pod name → advertised address map. A missing
+// ConfigMap yields an empty map.
+func (r *PerconaServerMySQLReconciler) advertisedAddresses(ctx context.Context, cr *apiv1.PerconaServerMySQL) (map[string]string, error) {
+	cm := new(corev1.ConfigMap)
+	nn := types.NamespacedName{Name: mysql.AdvertisedAddressesConfigMapName(cr), Namespace: cr.Namespace}
+	if err := r.Get(ctx, nn, cm); err != nil {
+		if k8serrors.IsNotFound(err) {
+			return map[string]string{}, nil
+		}
+		return nil, errors.Wrap(err, "get advertised addresses configmap")
+	}
+
+	if cm.Data == nil {
+		return map[string]string{}, nil
+	}
+	return cm.Data, nil
+}
