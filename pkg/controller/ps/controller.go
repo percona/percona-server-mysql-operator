@@ -2264,14 +2264,14 @@ func (r *PerconaServerMySQLReconciler) getPrimaryPod(ctx context.Context, cr *ap
 		return nil, errors.Wrap(err, "get primary host")
 	}
 
-	idx, err := getPodIndexFromHostname(primaryHost)
+	podName, err := r.memberPodName(ctx, cr, primaryHost)
 	if err != nil {
-		return nil, errors.Wrapf(err, "get pod index from %s", primaryHost)
+		return nil, errors.Wrapf(err, "get pod name from %s", primaryHost)
 	}
 
-	primPod, err := mysql.GetPod(ctx, r.Client, cr, idx)
-	if err != nil {
-		return nil, errors.Wrapf(err, "get primary pod by index %d", idx)
+	primPod := &corev1.Pod{}
+	if err := r.Get(ctx, types.NamespacedName{Name: podName, Namespace: cr.Namespace}, primPod); err != nil {
+		return nil, errors.Wrapf(err, "get primary pod %s", podName)
 	}
 
 	return primPod, nil

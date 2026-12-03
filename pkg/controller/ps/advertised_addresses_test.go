@@ -393,3 +393,43 @@ func TestReconcileStaleAdvertisedAddresses(t *testing.T) {
 		})
 	}
 }
+
+func TestMemberPodName(t *testing.T) {
+	const ns = "advertise-ns"
+
+	tests := map[string]struct {
+		clusterType apiv1.ClusterType
+		host        string
+		wantPod     string
+		wantErr     bool
+	}{
+		"gr internal name": {clusterType: apiv1.ClusterTypeGR, host: "cluster1-mysql-0.cluster1-mysql.advertise-ns", wantPod: "cluster1-mysql-0"},
+		"gr advertised ip": {clusterType: apiv1.ClusterTypeGR, host: "34.14.1.2", wantPod: "cluster1-mysql-1"},
+		"gr unknown ip":    {clusterType: apiv1.ClusterTypeGR, host: "34.14.9.9", wantErr: true},
+		"async bare name":  {clusterType: apiv1.ClusterTypeAsync, host: "cluster1-mysql-1", wantPod: "cluster1-mysql-1"},
+		"async fqdn":       {clusterType: apiv1.ClusterTypeAsync, host: "cluster1-mysql-1.cluster1-mysql.advertise-ns", wantPod: "cluster1-mysql-1"},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			cr := &apiv1.PerconaServerMySQL{Name: "cluster1", Namespace: ns}
+			cr.Spec.MySQL.ClusterType = tt.clusterType
+			cm := &corev1.ConfigMap{
+				Name:      "cluster1-mysql-advertised-addresses",
+				Namespace: ns,
+				Data:      map[string]string{"cluster1-mysql-1": "34.14.1.2"},
+			}
+			scheme := newScheme(t)
+			cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cr, cm).Build()
+			r := &PerconaServerMySQLReconciler{Client: cl, Scheme: scheme}
+
+			got, err := r.memberPodName(t.Context(), cr, tt.host)
+			if tt.wantErr {
+				assert.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantPod, got)
+		})
+	}
+}

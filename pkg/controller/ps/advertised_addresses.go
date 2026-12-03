@@ -81,6 +81,27 @@ func (r *PerconaServerMySQLReconciler) reconcileAdvertisedAddresses(ctx context.
 	return nil
 }
 
+// memberPodName maps a primary/member host, as reported by Group Replication
+// (MEMBER_HOST) or Orchestrator, to a MySQL pod name. In group replication the
+// host may be the pod's advertised LoadBalancer address, so the name cannot be
+// parsed out of it. Orchestrator reports internal names, sometimes just the pod
+// name.
+func (r *PerconaServerMySQLReconciler) memberPodName(ctx context.Context, cr *apiv1.PerconaServerMySQL, host string) (string, error) {
+	if !cr.AppliedIsGR() {
+		return strings.SplitN(host, ".", 2)[0], nil
+	}
+
+	advertised, err := r.advertisedAddresses(ctx, cr)
+	if err != nil {
+		return "", err
+	}
+	name, ok := mysql.PodNameFromMemberAddress(cr, host, advertised)
+	if !ok {
+		return "", errors.Errorf("no MySQL pod matches member host %q", host)
+	}
+	return name, nil
+}
+
 // mergeAdvertisedAddresses builds the next ConfigMap data for podNames: the
 // Service's current address when non-empty, else the previous value, so a
 // recreated Service still waiting for an IP is seen as a change once the new IP

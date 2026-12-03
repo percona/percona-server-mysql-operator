@@ -145,13 +145,13 @@ func (r *PerconaServerMySQLReconciler) mysqlPrimaryPod(ctx context.Context, cr *
 		return nil, errors.Wrap(err, "get primary host")
 	}
 
-	idx, err := getPodIndexFromHostname(primaryHost)
+	podName, err := r.memberPodName(ctx, cr, primaryHost)
 	if err != nil {
-		return nil, errors.Wrap(err, "get pod index from hostname")
+		return nil, errors.Wrap(err, "get pod name from primary host")
 	}
 
-	pod, err := mysql.GetPod(ctx, r.Client, cr, idx)
-	if err != nil {
+	pod := new(corev1.Pod)
+	if err := r.Get(ctx, types.NamespacedName{Name: podName, Namespace: cr.Namespace}, pod); err != nil {
 		return nil, errors.Wrap(err, "get primary pod")
 	}
 
@@ -320,8 +320,8 @@ func (r *PerconaServerMySQLReconciler) switchOverAndWait(
 			return err
 		}
 
-		hostParts := strings.SplitN(primHost, ".", 2)
-		if len(hostParts) == 0 || hostParts[0] != target.Name {
+		primName, err := r.memberPodName(ctx, cr, primHost)
+		if err != nil || primName != target.Name {
 			return errPrimaryNotChanged
 		}
 
