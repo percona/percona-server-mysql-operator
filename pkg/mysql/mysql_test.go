@@ -778,13 +778,24 @@ func TestPodService(t *testing.T) {
 
 	tests := map[string]struct {
 		serviceType                 corev1.ServiceType
+		advertiseExternalAddress    bool
 		expectLoadBalancer          bool
 		expectExternalTrafficPolicy bool
+		expectPublishNotReady       bool
 	}{
 		"LoadBalancer service for GR": {
 			serviceType:                 corev1.ServiceTypeLoadBalancer,
 			expectLoadBalancer:          true,
 			expectExternalTrafficPolicy: true,
+		},
+		// The Service address is the member's report_host, which MySQL Shell
+		// connects to while the pod is still bootstrapping (not ready).
+		"LoadBalancer service for GR advertising its external address": {
+			serviceType:                 corev1.ServiceTypeLoadBalancer,
+			advertiseExternalAddress:    true,
+			expectLoadBalancer:          true,
+			expectExternalTrafficPolicy: true,
+			expectPublishNotReady:       true,
 		},
 		"NodePort service for GR": {
 			serviceType:                 corev1.ServiceTypeNodePort,
@@ -801,6 +812,7 @@ func TestPodService(t *testing.T) {
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
 			cr.Spec.MySQL.Expose.Type = tt.serviceType
+			cr.Spec.MySQL.Expose.AdvertiseExternalAddress = tt.advertiseExternalAddress
 
 			service := PodService(cr, tt.serviceType, podName)
 
@@ -837,6 +849,7 @@ func TestPodService(t *testing.T) {
 			}
 
 			assert.Equal(t, cr.Spec.MySQL.Expose.InternalTrafficPolicy, service.Spec.InternalTrafficPolicy)
+			assert.Equal(t, tt.expectPublishNotReady, service.Spec.PublishNotReadyAddresses)
 		})
 	}
 }
