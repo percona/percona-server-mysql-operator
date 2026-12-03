@@ -1,24 +1,29 @@
 apiVersion: kuttl.dev/v1beta1
 kind: TestAssert
-timeout: 30
----
-kind: ConfigMap
-apiVersion: v1
-metadata:
-  name: 13-read-data-0
-data:
-  max_id: "200501"
----
-kind: ConfigMap
-apiVersion: v1
-metadata:
-  name: 13-read-data-1
-data:
-  max_id: "200501"
----
-kind: ConfigMap
-apiVersion: v1
-metadata:
-  name: 13-read-data-2
-data:
-  max_id: "200501"
+timeout: 600
+collectors:
+  - type: command
+    command: kubectl logs deployment/percona-server-mysql-operator -n "${OPERATOR_NS:-$NAMESPACE}" --tail=500
+  - type: pod
+    selector: "app.kubernetes.io/component=pitr"
+    tail: 1000
+resourceRefs:
+  - apiVersion: ps.percona.com/v1
+    kind: PerconaServerMySQL
+    name: gr-pitr-s3
+    ref: cluster
+  - apiVersion: ps.percona.com/v1
+    kind: PerconaServerMySQLRestore
+    name: gr-pitr-s3-restore-post-failover
+    ref: restore
+assertAll:
+  - celExpr: cluster.status.state == "ready" && cluster.status.mysql.ready == 3 && cluster.status.router.ready == 3
+    message: "Cluster should be ready after restore"
+
+  - celExpr: restore.status.state == "Succeeded"
+    message: "PITR restore after failover and CA rotation should succeed"
+
+  - celExpr: >-
+      restore.spec.backupSource.storage.s3.caBundle.name == "s3-ca-bundle-rotated" &&
+      restore.spec.pitr.backupSource.binlogServer.storage.s3.caBundle.name == "s3-ca-bundle-rotated"
+    message: "Restore and binlog source should use the rotated CA bundle"

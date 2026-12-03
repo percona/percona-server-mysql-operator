@@ -250,6 +250,12 @@ create_default_cnf() {
 			) >>$CFG
 		fi
 	done
+
+	# The GR plugin is loaded later (load_group_replication_plugin), so bare
+	# group_replication_* keys are unknown during "mysqld --initialize" and
+	# would make initialization fail. Rewrite them to loose_ so mysqld
+	# silently ignores them when the plugin is absent.
+	sed -i -E 's/^([[:space:]]*)group_replication_/\1loose_group_replication_/' $CFG
 }
 
 load_group_replication_plugin() {
@@ -293,7 +299,7 @@ system_user_grants() {
 
 	cat <<-EOSQL
 		CREATE USER IF NOT EXISTS 'monitor'@'${MONITOR_HOST}' IDENTIFIED BY '$(escape_special "${MONITOR_PASSWORD}")' WITH MAX_USER_CONNECTIONS 100 PASSWORD EXPIRE NEVER;
-		GRANT SYSTEM_USER, SELECT, PROCESS, SUPER, REPLICATION CLIENT, RELOAD, BACKUP_ADMIN ON *.* TO 'monitor'@'${MONITOR_HOST}';
+		GRANT SYSTEM_USER, SELECT, PROCESS, SUPER, REPLICATION CLIENT, RELOAD, BACKUP_ADMIN, AUDIT_ADMIN ON *.* TO 'monitor'@'${MONITOR_HOST}';
 		GRANT SELECT ON performance_schema.* TO 'monitor'@'${MONITOR_HOST}';
 		GRANT SERVICE_CONNECTION_ADMIN ON *.* TO 'monitor'@'${MONITOR_HOST}';
 	EOSQL

@@ -7,7 +7,7 @@ metadata:
     app.kubernetes.io/component: crd
     app.kubernetes.io/name: percona-server-crd
     app.kubernetes.io/part-of: percona-server-mysql-operator
-    app.kubernetes.io/version: v1.3.0
+    app.kubernetes.io/version: v1.4.0
   name: perconaservermysqlbackups.ps.percona.com
 spec:
   group: ps.percona.com
@@ -1286,7 +1286,7 @@ metadata:
     app.kubernetes.io/component: crd
     app.kubernetes.io/name: percona-server-crd
     app.kubernetes.io/part-of: percona-server-mysql-operator
-    app.kubernetes.io/version: v1.2.0
+    app.kubernetes.io/version: v1.4.0
   name: perconaservermysqlclustersets.ps.percona.com
 spec:
   group: ps.percona.com
@@ -1518,7 +1518,7 @@ metadata:
     app.kubernetes.io/component: crd
     app.kubernetes.io/name: percona-server-crd
     app.kubernetes.io/part-of: percona-server-mysql-operator
-    app.kubernetes.io/version: v1.3.0
+    app.kubernetes.io/version: v1.4.0
   name: perconaservermysqlrestores.ps.percona.com
 spec:
   group: ps.percona.com
@@ -4048,6 +4048,9 @@ spec:
               completed:
                 format: date-time
                 type: string
+              erroredGeneration:
+                format: int64
+                type: integer
               state:
                 type: string
               stateDescription:
@@ -4068,7 +4071,7 @@ metadata:
     app.kubernetes.io/component: crd
     app.kubernetes.io/name: percona-server-crd
     app.kubernetes.io/part-of: percona-server-mysql-operator
-    app.kubernetes.io/version: v1.3.0
+    app.kubernetes.io/version: v1.4.0
   name: perconaservermysqls.ps.percona.com
 spec:
   group: ps.percona.com
@@ -11482,14 +11485,14 @@ spec:
                     || (has(self.resources.requests) && ''memory'' in self.resources.requests)))'
                 - message: mysql.resources cpu must be greater than 0 when mysql.autoConfig.enabled
                     is true
-                  rule: '!(self.?autoConfig.?enabled.orValue(false)) || sign(quantity(has(self.resources.limits)
+                  rule: '!(self.?autoConfig.?enabled.orValue(false)) || sign(quantity(string(has(self.resources.limits)
                     && ''cpu'' in self.resources.limits ? self.resources.limits[''cpu'']
-                    : self.resources.requests[''cpu''])) == 1'
+                    : self.resources.requests[''cpu'']))) == 1'
                 - message: mysql.resources memory must be at least 12Mi when mysql.autoConfig.enabled
                     is true
-                  rule: '!(self.?autoConfig.?enabled.orValue(false)) || quantity(has(self.resources.limits)
+                  rule: '!(self.?autoConfig.?enabled.orValue(false)) || quantity(string(has(self.resources.limits)
                     && ''memory'' in self.resources.limits ? self.resources.limits[''memory'']
-                    : self.resources.requests[''memory'']).compareTo(quantity(''12Mi''))
+                    : self.resources.requests[''memory''])).compareTo(quantity(''12Mi''))
                     >= 0'
                 - message: mysql.autoConfig.version is required when mysql.autoConfig.enabled
                     is true
@@ -12160,12 +12163,8 @@ spec:
                         - Abort
                         - ForceWithPossibleDataLoss
                         type: string
-                      switchoverCatchUpTimeout:
-                        default: 5m
-                        pattern: ^([0-9]+(\.[0-9]+)?(ns|us|ms|s|m|h))+$
-                        type: string
                       timeout:
-                        default: 6h
+                        default: 1h
                         pattern: ^([0-9]+(\.[0-9]+)?(ns|us|ms|s|m|h))+$
                         type: string
                     type: object
@@ -16221,6 +16220,8 @@ spec:
                   rule: has(self.image) && size(self.image) > 0
               unsafeFlags:
                 properties:
+                  asyncFailoverWithPossibleDataLoss:
+                    type: boolean
                   backupNonReadyCluster:
                     type: boolean
                   mysqlSize:
@@ -16290,6 +16291,12 @@ spec:
               rule: '!(self.mysql.clusterType == ''async'') || self.unsafeFlags.orchestrator
                 || (has(self.orchestrator) && self.orchestrator.enabled)'
             - message: 'Invalid configuration: When ''mysql.clusterType'' is set to
+                ''async'', ''backup.enabled'' must be true unless ''unsafeFlags.asyncFailoverWithPossibleDataLoss''
+                is enabled. Without backups a failover cannot recover the transactions
+                stranded on the old primary'
+              rule: '!(self.mysql.clusterType == ''async'') || self.unsafeFlags.asyncFailoverWithPossibleDataLoss
+                || (has(self.backup) && self.backup.enabled)'
+            - message: 'Invalid configuration: When ''mysql.clusterType'' is set to
                 ''async'', ''proxy.haproxy.enabled'' must be true unless ''unsafeFlags.proxy''
                 is enabled'
               rule: '!(self.mysql.clusterType == ''async'') || self.unsafeFlags.proxy
@@ -16344,10 +16351,6 @@ spec:
                 async cluster type
               rule: (oldSelf.mysql.clusterType == self.mysql.clusterType) || self.mysql.clusterType
                 == 'async' || !self.?orchestrator.?enabled.orValue(false)
-            - message: 'Invalid configuration: ''orchestrator.failover'' only applies
-                when ''mysql.clusterType'' is set to ''async'''
-              rule: '!(self.mysql.clusterType == ''group-replication'') || !has(self.orchestrator)
-                || !has(self.orchestrator.failover)'
           status:
             properties:
               backupVersion:
