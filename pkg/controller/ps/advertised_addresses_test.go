@@ -351,6 +351,7 @@ func TestReconcileStaleAdvertisedAddresses(t *testing.T) {
 	pod := func(cr *apiv1.PerconaServerMySQL, name string, primary, stale, ready bool) *corev1.Pod {
 		p := stalePod(name, primary, stale, ready)
 		maps.Copy(p.Labels, mysql.MatchLabels(cr))
+		p.Labels[controllerRevisionHash] = "rev-1"
 		return p
 	}
 
