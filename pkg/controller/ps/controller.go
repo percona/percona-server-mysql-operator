@@ -704,6 +704,9 @@ func (r *PerconaServerMySQLReconciler) doReconcile(
 	if err := r.reconcileGRMySQLPrimaryLabel(ctx, cr); err != nil {
 		return errors.Wrap(err, "failed to reconcile MySQL primary")
 	}
+	if err := r.reconcileStaleAdvertisedAddresses(ctx, cr); err != nil {
+		return errors.Wrap(err, "restart pods with stale advertised address")
+	}
 	if err := r.reconcileOrchestrator(ctx, cr); err != nil {
 		return errors.Wrap(err, "orchestrator")
 	}
