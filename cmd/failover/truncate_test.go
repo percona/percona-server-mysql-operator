@@ -682,6 +682,42 @@ func TestTrimSourceLogsIncomplete(t *testing.T) {
 			b.largeTxLen-(gtidEnd-b.largeTxAt)))
 	})
 
+	t.Run("refuses a rest that ends inside an event", func(t *testing.T) {
+		b := realBinlogs[1]
+		content := b.read(t)
+		gtidEnd := eventEnd(content, b.largeTxAt)
+		txEnd := b.largeTxAt + b.largeTxLen
+		relayLogs := relayLogsOf(t, content[:gtidEnd])
+		incomplete, err := trailingIncompleteTx(relayLogs, relayLogs[0], uint64(gtidEnd))
+		require.NoError(t, err)
+		incomplete.txLen--
+
+		logs := stagedLogs(t, content[gtidEnd:txEnd])
+		_, _, err = trimSourceLogs(logs, incomplete, false)
+
+		lastAt := lastEventAt(content, b) - gtidEnd
+		require.EqualError(t, err, fmt.Sprintf(
+			"binlog.000004: the rest of transaction ee61b2b7-c64f-11f1-b6f6-a8a159366a35:5 should end at %d, inside the event from %d to %d",
+			txEnd-gtidEnd-1, lastAt, txEnd-gtidEnd))
+	})
+
+	t.Run("refuses transaction events after the rest with no GTID event", func(t *testing.T) {
+		b := realBinlogs[1]
+		content := b.read(t)
+		gtidEnd := eventEnd(content, b.largeTxAt)
+		txEnd := b.largeTxAt + b.largeTxLen
+		relayLogs := relayLogsOf(t, content[:gtidEnd])
+		incomplete, err := trailingIncompleteTx(relayLogs, relayLogs[0], uint64(gtidEnd))
+		require.NoError(t, err)
+
+		logs := stagedLogs(t, content[gtidEnd:txEnd]+typedEvent(queryEventType, "BEGIN"))
+		_, _, err = trimSourceLogs(logs, incomplete, false)
+
+		require.EqualError(t, err, fmt.Sprintf(
+			"binlog.000004: the rest of transaction ee61b2b7-c64f-11f1-b6f6-a8a159366a35:5 ends at %d, but transaction events follow it with no GTID event",
+			txEnd-gtidEnd))
+	})
+
 	t.Run("refuses an unfinished transaction in the first of several logs", func(t *testing.T) {
 		b := realBinlogs[1]
 		content := b.read(t)

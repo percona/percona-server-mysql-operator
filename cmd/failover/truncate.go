@@ -389,6 +389,23 @@ func scanLog(path string, start int64, incomplete *incompleteTx) (logScan, error
 			break
 		}
 
+		// the incomplete transaction's rest must end on an event boundary and be
+		// followed by nothing that needs a GTID event of its own
+		if inIncomplete {
+			txEnd := lastTxAt + int64(lastTx.txLen)
+			switch {
+			case end < txEnd && end+eventSize > txEnd:
+				return logScan{}, fmt.Errorf("%s: the rest of transaction %s should end at %d, inside the event from %d to %d",
+					name, lastTx, txEnd, end, end+eventSize)
+			case end == txEnd:
+				if isTxBodyEvent(header[4]) {
+					return logScan{}, fmt.Errorf("%s: the rest of transaction %s ends at %d, but transaction events follow it with no GTID event",
+						name, lastTx, txEnd)
+				}
+				inIncomplete = false
+			}
+		}
+
 		switch header[4] {
 		case gtidEventType, taggedGTIDEventType:
 			if eventSize > maxGTIDEventSize {
