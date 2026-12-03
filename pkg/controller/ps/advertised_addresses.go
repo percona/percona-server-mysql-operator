@@ -187,6 +187,14 @@ func (r *PerconaServerMySQLReconciler) reconcileStaleAdvertisedAddresses(ctx con
 		return nil
 	}
 
+	running, err := r.isBackupRunning(ctx, cr)
+	if err != nil {
+		return errors.Wrap(err, "check running backups")
+	}
+	if running {
+		return nil
+	}
+
 	logf.FromContext(ctx).Info("Restarting pod to update report_host", "pod", pod.Name)
 	if err := r.Client.Delete(ctx, pod); client.IgnoreNotFound(err) != nil {
 		return errors.Wrapf(err, "delete pod %s", pod.Name)
