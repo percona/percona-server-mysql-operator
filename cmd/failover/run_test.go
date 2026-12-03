@@ -620,6 +620,24 @@ func TestRun(t *testing.T) {
 		assert.Greater(t, len(after), len(before), "the retry splices from the receiver position")
 	})
 
+	t.Run("a record survives fetched logs torn before their end", func(t *testing.T) {
+		j := newJobFixture(t)
+		require.NoError(t, os.WriteFile(filepath.Join(j.src.dir, "binlog.000005"),
+			[]byte(magic+binlogEvent("whole-five")+tornEvent("half-five")), 0o644))
+		state := spliceState{
+			SourceHost: "mysql-0.mysql",
+			SourceUUID: testSourceUUID,
+			Start:      sourceCoord{File: "binlog.000004", Pos: j.src.position},
+			End:        sourceCoord{File: "binlog.000004", Pos: j.src.position},
+			RelayLog:   "relay-bin.000002",
+		}
+		require.NoError(t, saveSpliceState(j.statePath(), state))
+
+		require.ErrorIs(t, run(t.Context(), j.cfg), errTornBinlog)
+
+		assert.Equal(t, &state, j.state(t))
+	})
+
 	t.Run("a record survives a source that refuses the password", func(t *testing.T) {
 		j := newJobFixture(t)
 		j.cfg.sourcePassword = func() (string, error) { return "wrong", nil }

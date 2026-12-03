@@ -353,8 +353,7 @@ func run(ctx context.Context, cfg failoverConfig) (err error) {
 	var incomplete *incompleteTx
 	var dropOrphan bool
 	if !resumed {
-		// it only lets the wait cover the transaction the relay log ends inside, so
-		// failing to find it is no reason to give up the failover
+		// failing to find it fails the attempt only if the fetched logs start inside a transaction
 		incomplete, err = trailingIncompleteTx(relayLogs, positions.RelayLog, positions.SourcePos)
 		if err != nil {
 			log.Printf("WARNING: not waiting for a transaction the relay log may end inside: %v", err)
@@ -386,7 +385,7 @@ func run(ctx context.Context, cfg failoverConfig) (err error) {
 	} else {
 		fetchedGTIDs, dropped, err = trimSourceLogs(sourceLogs, incomplete, dropOrphan)
 		if err != nil {
-			if resumed {
+			if resumed && errors.Is(err, errOrphanTail) {
 				// a wrong record would fail every retry the same way
 				removeSpliceState(statePath)
 			}
