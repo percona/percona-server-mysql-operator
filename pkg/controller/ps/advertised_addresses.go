@@ -177,7 +177,7 @@ func (r *PerconaServerMySQLReconciler) reconcileStaleAdvertisedAddresses(ctx con
 		return errors.Wrap(err, "get statefulset")
 	}
 	if sts.Spec.Replicas == nil ||
-		sts.Status.UpdateRevision != sts.Status.CurrentRevision ||
+		stsChanged(sts, pods) ||
 		sts.Status.UpdatedReplicas != *sts.Spec.Replicas {
 		return nil
 	}
