@@ -589,12 +589,18 @@ func Bootstrap(ctx context.Context) error {
 	}
 	log.Printf("Primary is %s", primary)
 
-	member, memberKey, ok := findLocalMember(status.DefaultReplicaSet.Topology, advertised, localShell.host)
+	// If the instance is registered under an address it no longer announces,
+	// the metadata is not rewritten here: rescan() connects to every member at
+	// its metadata address, and this pod is not ready (so its LoadBalancer has
+	// no endpoint) until bootstrap succeeds. Cluster status reports the
+	// mismatch once the pod is ready, and the operator runs the rescan then
+	// (rescan-needed annotation).
+	member, _, ok := findLocalMember(status.DefaultReplicaSet.Topology, advertised, localShell.host)
 	if !ok {
 		// The metadata may still hold an address this instance no longer
 		// announces, e.g. the LoadBalancer IP after advertiseExternalAddress was
 		// turned off. Look the instance up by server UUID.
-		member, memberKey, ok = findLocalMemberByUUID(ctx, shell, localShell, status.DefaultReplicaSet.Topology)
+		member, _, ok = findLocalMemberByUUID(ctx, shell, localShell, status.DefaultReplicaSet.Topology)
 	}
 	if !ok {
 		recoveryMethod, err := getRecoveryMethod(ctx, primary, localShell.host)
@@ -644,13 +650,6 @@ func Bootstrap(ctx context.Context) error {
 	case innodbcluster.MemberStateUnreachable:
 		log.Printf("Instance (%s) is in InnoDB Cluster but its state is %s", localShell.host, member.MemberState)
 		os.Exit(1)
-	}
-
-	// The metadata holds an address other than the one this instance announces
-	// now; rescan() rewrites it.
-	if ok && memberKey != fmt.Sprintf("%s:%d", advertised, 3306) {
-		log.Printf("Instance is registered as %s but announces %s, rescan needed", memberKey, advertised)
-		rescanNeeded = true
 	}
 
 	if err := updateGroupPeers(ctx, peers, mysqlshVer); err != nil {
