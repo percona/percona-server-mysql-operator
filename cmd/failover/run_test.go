@@ -712,6 +712,40 @@ func TestRun(t *testing.T) {
 		assert.Equal(t, flushed, string(three))
 	})
 
+	// the receiver stays in binlog.000004 while the relay logs end with a
+	// transaction from binlog.000005, so its position says nothing about that one
+	t.Run("a retry with no record after a splice into the next source log", func(t *testing.T) {
+		for _, tt := range []struct {
+			name       string
+			four, five realBinlog
+		}{
+			{name: "positions that would make the last transaction look incomplete", four: realBinlogs[3], five: realBinlogs[4]},
+			{name: "positions that would complete it inside the orphan", four: realBinlogs[1], five: realBinlogs[0]},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				j := newJobFixture(t)
+				four := tt.four.read(t)[:tt.four.largeTxAt+tt.four.largeTxLen]
+				five := tt.five.read(t)[:tt.five.largeTxAt+tt.five.largeTxLen]
+				gtidEnd := eventEnd(four, tt.four.largeTxAt)
+				j.useRealBinlog(t, four, gtidEnd)
+				writeFile(t, j.src.dir, "binlog.000005", []byte(five))
+				writeIndex(t, filepath.Join(j.src.dir, "binlog.index"), "./binlog.000004", "./binlog.000005")
+
+				require.NoError(t, run(t.Context(), j.cfg))
+				spliced, err := os.ReadFile(j.relay.target)
+				require.NoError(t, err)
+				require.NoError(t, os.Remove(j.statePath()))
+
+				require.NoError(t, run(t.Context(), j.cfg))
+
+				after, err := os.ReadFile(j.relay.target)
+				require.NoError(t, err)
+				assert.False(t, strings.HasPrefix(string(after[len(spliced):]), four[gtidEnd:]),
+					"the rest of the large transaction must not be spliced again")
+			})
+		}
+	})
+
 	t.Run("a retried attempt appends to the same log", func(t *testing.T) {
 		j := newJobFixture(t)
 		j.cfg.sourcePassword = func() (string, error) { return "wrong", nil }
