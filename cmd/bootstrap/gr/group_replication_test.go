@@ -43,9 +43,9 @@ func TestFindLocalMember(t *testing.T) {
 		topology := map[string]innodbcluster.Member{
 			"34.14.1.2:3306": {Address: "34.14.1.2:3306", MemberState: innodbcluster.MemberStateOnline},
 		}
-		member, key, ok := findLocalMember(topology, advertised, fqdn)
+		member, ok := findLocalMember(topology, advertised, fqdn)
 		assert.True(t, ok)
-		assert.Equal(t, "34.14.1.2:3306", key)
+		assert.Equal(t, "34.14.1.2:3306", member.Address)
 		assert.Equal(t, innodbcluster.MemberStateOnline, member.MemberState)
 	})
 
@@ -53,9 +53,9 @@ func TestFindLocalMember(t *testing.T) {
 		topology := map[string]innodbcluster.Member{
 			fqdn + ":3306": {Address: fqdn + ":3306", MemberState: innodbcluster.MemberStateMissing},
 		}
-		member, key, ok := findLocalMember(topology, advertised, fqdn)
+		member, ok := findLocalMember(topology, advertised, fqdn)
 		assert.True(t, ok)
-		assert.Equal(t, fqdn+":3306", key)
+		assert.Equal(t, fqdn+":3306", member.Address)
 		assert.Equal(t, innodbcluster.MemberStateMissing, member.MemberState)
 	})
 
@@ -63,7 +63,7 @@ func TestFindLocalMember(t *testing.T) {
 		topology := map[string]innodbcluster.Member{
 			"other:3306": {Address: "other:3306"},
 		}
-		_, _, ok := findLocalMember(topology, advertised, fqdn)
+		_, ok := findLocalMember(topology, advertised, fqdn)
 		assert.False(t, ok)
 	})
 }

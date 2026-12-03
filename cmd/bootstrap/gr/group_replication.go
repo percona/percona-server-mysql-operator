@@ -589,18 +589,9 @@ func Bootstrap(ctx context.Context) error {
 	}
 	log.Printf("Primary is %s", primary)
 
-	// If the instance is registered under an address it no longer announces,
-	// the metadata is not rewritten here: rescan() connects to every member at
-	// its metadata address, and this pod is not ready (so its LoadBalancer has
-	// no endpoint) until bootstrap succeeds. Cluster status reports the
-	// mismatch once the pod is ready, and the operator runs the rescan then
-	// (rescan-needed annotation).
-	member, _, ok := findLocalMember(status.DefaultReplicaSet.Topology, advertised, localShell.host)
+	member, ok := findLocalMember(status.DefaultReplicaSet.Topology, advertised, localShell.host)
 	if !ok {
-		// The metadata may still hold an address this instance no longer
-		// announces, e.g. the LoadBalancer IP after advertiseExternalAddress was
-		// turned off. Look the instance up by server UUID.
-		member, _, ok = findLocalMemberByUUID(ctx, shell, localShell, status.DefaultReplicaSet.Topology)
+		member, ok = findLocalMemberByUUID(ctx, shell, localShell, status.DefaultReplicaSet.Topology)
 	}
 	if !ok {
 		recoveryMethod, err := getRecoveryMethod(ctx, primary, localShell.host)
@@ -673,15 +664,15 @@ func Bootstrap(ctx context.Context) error {
 }
 
 // findLocalMember returns the member registered under "advertised:3306", else
-// under "fqdn:3306", and the key it was found under.
-func findLocalMember(topology map[string]innodbcluster.Member, advertised, fqdn string) (innodbcluster.Member, string, bool) {
+// under "fqdn:3306".
+func findLocalMember(topology map[string]innodbcluster.Member, advertised, fqdn string) (innodbcluster.Member, bool) {
 	for _, host := range []string{advertised, fqdn} {
 		key := fmt.Sprintf("%s:%d", host, 3306)
 		if member, ok := topology[key]; ok {
-			return member, key, true
+			return member, true
 		}
 	}
-	return innodbcluster.Member{}, "", false
+	return innodbcluster.Member{}, false
 }
 
 var serverUUIDRegexp = regexp.MustCompile(`^[0-9a-fA-F-]{36}$`)
@@ -698,27 +689,27 @@ func instanceLabelQuery(uuid string) (string, error) {
 // findLocalMemberByUUID looks the local instance up in the cluster metadata by
 // its server UUID. Any failure is logged and reported as not found, which keeps
 // the previous behaviour of adding the instance.
-func findLocalMemberByUUID(ctx context.Context, shell, localShell *mysqlsh, topology map[string]innodbcluster.Member) (innodbcluster.Member, string, bool) {
+func findLocalMemberByUUID(ctx context.Context, shell, localShell *mysqlsh, topology map[string]innodbcluster.Member) (innodbcluster.Member, bool) {
 	result, err := localShell.runSQL(ctx, "SELECT @@server_uuid AS uuid")
 	if err != nil || len(result.Rows) == 0 {
 		log.Printf("WARNING: failed to get local server uuid: %v", err)
-		return innodbcluster.Member{}, "", false
+		return innodbcluster.Member{}, false
 	}
 	uuid, _ := result.Rows[0]["uuid"].(string)
 
 	query, err := instanceLabelQuery(uuid)
 	if err != nil {
 		log.Printf("WARNING: %v", err)
-		return innodbcluster.Member{}, "", false
+		return innodbcluster.Member{}, false
 	}
 
 	result, err = shell.runSQL(ctx, query)
 	if err != nil {
 		log.Printf("WARNING: failed to look up instance %s in metadata: %v", uuid, err)
-		return innodbcluster.Member{}, "", false
+		return innodbcluster.Member{}, false
 	}
 	if len(result.Rows) == 0 {
-		return innodbcluster.Member{}, "", false
+		return innodbcluster.Member{}, false
 	}
 
 	label, _ := result.Rows[0]["instance_name"].(string)
@@ -726,7 +717,7 @@ func findLocalMemberByUUID(ctx context.Context, shell, localShell *mysqlsh, topo
 	if ok {
 		log.Printf("Instance %s found in metadata as %s", uuid, label)
 	}
-	return member, label, ok
+	return member, ok
 }
 
 func getSQLRunners(primary, replica string) (primarySQLRunner *sqlRunner, replicaSQLRunner *sqlRunner, err error) {
