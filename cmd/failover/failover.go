@@ -994,6 +994,15 @@ func spliceInto(target string, startPos uint64, first *sourceCoord, sourceLogs [
 		log.Printf("written %d bytes from %s into %s", w, filepath.Base(sourceLog), filepath.Base(target))
 	}
 
+	// the splice record is saved durably after this, and a retry trusts it
+	// without reading the relay log back
+	if err := relay.Sync(); err != nil {
+		return errors.Join(
+			fmt.Errorf("sync %s: %w", target, err),
+			rollbackSplice(relay, target, startPos),
+		)
+	}
+
 	return relay.Close()
 }
 
