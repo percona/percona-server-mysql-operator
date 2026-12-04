@@ -262,7 +262,7 @@ type MySQLSpec struct {
 	Bootstrap     BootstrapConfig        `json:"bootstrap,omitempty"`
 	AutoConfig    AutoConfigSpec         `json:"autoConfig,omitempty"`
 	ExposePrimary ServiceExposeTogglable `json:"exposePrimary,omitempty"`
-	Expose        ServiceExposeTogglable `json:"expose,omitempty"`
+	Expose        MySQLExpose            `json:"expose,omitempty"`
 	AutoRecovery  bool                   `json:"autoRecovery,omitempty"`
 
 	Sidecars       []corev1.Container `json:"sidecars,omitempty"`
@@ -1053,6 +1053,17 @@ type ServiceExposeTogglable struct {
 	ServiceExpose `json:",inline"`
 }
 
+type MySQLExpose struct {
+	ServiceExposeTogglable `json:",inline"`
+
+	// AdvertiseExternalAddress makes each member announce its per-pod
+	// LoadBalancer address as report_host. Requires group-replication,
+	// expose.enabled and expose.type LoadBalancer. If
+	// loadBalancerSourceRanges is set it must include the pod CIDRs of
+	// every Kubernetes cluster in the ClusterSet.
+	AdvertiseExternalAddress bool `json:"advertiseExternalAddress,omitempty"`
+}
+
 type StatefulAppState string
 
 func (s StatefulAppState) String() string {
@@ -1330,6 +1341,11 @@ func (cr *PerconaServerMySQL) CheckNSetDefaults(_ context.Context, serverVersion
 
 	if valid := cr.Spec.MySQL.ClusterType.isValid(); !valid {
 		return errors.Errorf("%s is not a valid clusterType, valid options are %s and %s", cr.Spec.MySQL.ClusterType, ClusterTypeGR, ClusterTypeAsync)
+	}
+
+	if cr.Spec.MySQL.Expose.AdvertiseExternalAddress &&
+		(cr.Spec.MySQL.ClusterType != ClusterTypeGR || !cr.MySQLPerPodLoadBalancer()) {
+		return errors.New("spec.mysql.expose.advertiseExternalAddress requires clusterType group-replication, expose.enabled: true and expose.type: LoadBalancer")
 	}
 
 	if cr.Spec.MySQL.AutoConfig.IsEnabled() && cr.Spec.MySQL.AutoConfig.LoadType == "" {
@@ -2046,6 +2062,17 @@ func (cr *PerconaServerMySQL) AppliedIsAsync() bool {
 
 func (cr *PerconaServerMySQL) AppliedIsGR() bool {
 	return cr.AppliedClusterType() == ClusterTypeGR
+}
+
+// MySQLPerPodLoadBalancer reports whether every MySQL pod gets its own LoadBalancer Service.
+func (cr *PerconaServerMySQL) MySQLPerPodLoadBalancer() bool {
+	return cr.Spec.MySQL.Expose.Enabled && cr.Spec.MySQL.Expose.Type == corev1.ServiceTypeLoadBalancer
+}
+
+// AdvertisesExternalAddress reports whether MySQL members announce their
+// per-pod LoadBalancer address as report_host.
+func (cr *PerconaServerMySQL) AdvertisesExternalAddress() bool {
+	return cr.AppliedIsGR() && cr.MySQLPerPodLoadBalancer() && cr.Spec.MySQL.Expose.AdvertiseExternalAddress
 }
 
 func (cr *PerconaServerMySQL) BackupEnabled() bool {

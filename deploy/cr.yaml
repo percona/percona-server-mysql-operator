@@ -188,6 +188,7 @@ spec:
 #        - 10.0.0.0/8
 #      type: ClusterIP
 #    expose:
+#      advertiseExternalAddress: false
 #      allocateLoadBalancerNodePorts: false
 #      annotations:
 #        service.beta.kubernetes.io/aws-load-balancer-backend-protocol: tcp

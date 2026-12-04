@@ -385,6 +385,10 @@ func volumes(cr *apiv1.PerconaServerMySQL) []corev1.Volume {
 
 	volumes = append(volumes, logcollector.Volumes(cr)...)
 
+	if cr.AdvertisesExternalAddress() {
+		volumes = append(volumes, advertisedAddressesVolume(cr))
+	}
+
 	return volumes
 }
 
@@ -553,6 +557,14 @@ func PodService(cr *apiv1.PerconaServerMySQL, t corev1.ServiceType, podName stri
 		externalTrafficPolicy = expose.ExternalTrafficPolicy
 	}
 
+	publishUnready := false
+	if cr.AdvertisesExternalAddress() {
+		// With advertiseExternalAddress the Service address is the
+		// member's report_host, and MySQL Shell connects to it while the
+		// pod is still bootstrapping, i.e. before it is ready.
+		publishUnready = true
+	}
+
 	return &corev1.Service{
 		APIVersion:  "v1",
 		Kind:        "Service",
@@ -568,6 +580,7 @@ func PodService(cr *apiv1.PerconaServerMySQL, t corev1.ServiceType, podName stri
 			AllocateLoadBalancerNodePorts: allocateLoadBalancerNodePorts,
 			InternalTrafficPolicy:         expose.InternalTrafficPolicy,
 			ExternalTrafficPolicy:         externalTrafficPolicy,
+			PublishNotReadyAddresses:      publishUnready,
 		},
 	}
 }
@@ -686,6 +699,10 @@ func mysqldVolumeMounts(cr *apiv1.PerconaServerMySQL) []corev1.VolumeMount {
 		})
 	}
 
+	if cr.AdvertisesExternalAddress() {
+		mounts = append(mounts, advertisedAddressesVolumeMount())
+	}
+
 	return mounts
 }
 
@@ -775,6 +792,10 @@ func mysqldContainer(cr *apiv1.PerconaServerMySQL) corev1.Container {
 	}
 
 	env = append(env, logcollector.MySQLEnv(cr, DataMountPath)...)
+
+	if cr.AdvertisesExternalAddress() {
+		env = append(env, advertisedAddressesEnv())
+	}
 
 	container := corev1.Container{
 		Name:                     AppName,

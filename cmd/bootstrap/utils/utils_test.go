@@ -300,3 +300,45 @@ func TestGetSourceConnectRetry(t *testing.T) {
 		})
 	}
 }
+
+func TestGetAdvertisedAddress(t *testing.T) {
+	const fqdn = "cluster1-mysql-0.cluster1-mysql.ns"
+
+	t.Run("env unset returns fqdn", func(t *testing.T) {
+		t.Setenv("ADVERTISED_ADDRESS_DIR", "")
+		os.Unsetenv("ADVERTISED_ADDRESS_DIR")
+
+		got, err := GetAdvertisedAddress(fqdn)
+		require.NoError(t, err)
+		assert.Equal(t, fqdn, got)
+	})
+
+	t.Run("file content is trimmed", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Setenv("ADVERTISED_ADDRESS_DIR", dir)
+		t.Setenv("HOSTNAME", "cluster1-mysql-0")
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "cluster1-mysql-0"), []byte("34.14.1.2\n"), 0o644))
+
+		got, err := GetAdvertisedAddress(fqdn)
+		require.NoError(t, err)
+		assert.Equal(t, "34.14.1.2", got)
+	})
+
+	t.Run("empty file is an error", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Setenv("ADVERTISED_ADDRESS_DIR", dir)
+		t.Setenv("HOSTNAME", "cluster1-mysql-0")
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "cluster1-mysql-0"), []byte(" \n"), 0o644))
+
+		_, err := GetAdvertisedAddress(fqdn)
+		assert.Error(t, err)
+	})
+
+	t.Run("missing file is an error", func(t *testing.T) {
+		t.Setenv("ADVERTISED_ADDRESS_DIR", t.TempDir())
+		t.Setenv("HOSTNAME", "cluster1-mysql-0")
+
+		_, err := GetAdvertisedAddress(fqdn)
+		assert.Error(t, err)
+	})
+}

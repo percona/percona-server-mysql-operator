@@ -448,7 +448,12 @@ func (r *PerconaServerMySQLReconciler) deleteMySQLPods(ctx context.Context, cr *
 
 		log.Info("Cluster primary detected", "primary", clusterStatus.DefaultReplicaSet.Primary)
 
-		if !strings.HasPrefix(clusterStatus.DefaultReplicaSet.Primary, mysql.PodFQDN(cr, &firstPod)) {
+		advertised, err := r.advertisedAddresses(ctx, cr)
+		if err != nil {
+			return errors.Wrap(err, "get advertised addresses")
+		}
+
+		if name, _ := mysql.PodNameFromMemberAddress(cr, clusterStatus.DefaultReplicaSet.Primary, advertised); name != firstPod.Name {
 			log.Info("Primary is not pod-0", "primary", clusterStatus.DefaultReplicaSet.Primary)
 
 			log.Info("Ensuring pod-0 is the primary")
@@ -469,9 +474,17 @@ func (r *PerconaServerMySQLReconciler) deleteMySQLPods(ctx context.Context, cr *
 
 			podFQDN := fmt.Sprintf("%s.%s.%s", pod.Name, mysql.ServiceName(cr), cr.Namespace)
 
-			state, err := um.GetMemberState(ctx, podFQDN)
-			if err != nil {
-				return errors.Wrapf(err, "get member state of %s from performance_schema", pod.Name)
+			// The member may be registered under its advertised address or its
+			// internal name; use the first one Group Replication knows.
+			state := database.MemberStateOffline
+			for _, addr := range mysql.MemberAddressCandidates(cr, &pod, advertised) {
+				state, err = um.GetMemberState(ctx, addr)
+				if err != nil {
+					return errors.Wrapf(err, "get member state of %s from performance_schema", pod.Name)
+				}
+				if state != database.MemberStateOffline {
+					break
+				}
 			}
 
 			if state == database.MemberStateOffline {
@@ -690,6 +703,9 @@ func (r *PerconaServerMySQLReconciler) doReconcile(
 	}
 	if err := r.reconcileGRMySQLPrimaryLabel(ctx, cr); err != nil {
 		return errors.Wrap(err, "failed to reconcile MySQL primary")
+	}
+	if err := r.reconcileStaleAdvertisedAddresses(ctx, cr); err != nil {
+		return errors.Wrap(err, "restart pods with stale advertised address")
 	}
 	if err := r.reconcileOrchestrator(ctx, cr); err != nil {
 		return errors.Wrap(err, "orchestrator")
@@ -1233,6 +1249,10 @@ func (r *PerconaServerMySQLReconciler) reconcileMySQLServices(ctx context.Contex
 	exposer := mysql.Exposer(*cr)
 	if err := r.reconcileServicePerPod(ctx, cr, &exposer); err != nil {
 		return errors.Wrap(err, "reconcile service per pod")
+	}
+
+	if err := r.reconcileAdvertisedAddresses(ctx, cr); err != nil {
+		return errors.Wrap(err, "reconcile advertised addresses")
 	}
 
 	if cr.Spec.MySQL.ExposePrimary.Enabled {
@@ -2244,14 +2264,14 @@ func (r *PerconaServerMySQLReconciler) getPrimaryPod(ctx context.Context, cr *ap
 		return nil, errors.Wrap(err, "get primary host")
 	}
 
-	idx, err := getPodIndexFromHostname(primaryHost)
+	podName, err := r.memberPodName(ctx, cr, primaryHost)
 	if err != nil {
-		return nil, errors.Wrapf(err, "get pod index from %s", primaryHost)
+		return nil, errors.Wrapf(err, "get pod name from %s", primaryHost)
 	}
 
-	primPod, err := mysql.GetPod(ctx, r.Client, cr, idx)
-	if err != nil {
-		return nil, errors.Wrapf(err, "get primary pod by index %d", idx)
+	primPod := &corev1.Pod{}
+	if err := r.Get(ctx, types.NamespacedName{Name: podName, Namespace: cr.Namespace}, primPod); err != nil {
+		return nil, errors.Wrapf(err, "get primary pod %s", podName)
 	}
 
 	return primPod, nil

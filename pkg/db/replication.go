@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/csv"
 	"fmt"
+	"net"
 	"regexp"
 	"strings"
 
@@ -166,7 +167,8 @@ func (m *ReplicationDBManager) GetGroupReplicationReplicas(ctx context.Context) 
 }
 
 func (m *ReplicationDBManager) GetMemberState(ctx context.Context, host string) (MemberState, error) {
-	if !dns1123Hostname.MatchString(host) {
+	// the host may be pod FQDN or an IP address v4 or v6
+	if !dns1123Hostname.MatchString(host) && net.ParseIP(host) == nil {
 		return MemberStateError, errors.Errorf("invalid host %q", host)
 	}
 	rows := []*struct {
