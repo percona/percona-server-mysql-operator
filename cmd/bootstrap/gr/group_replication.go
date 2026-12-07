@@ -301,19 +301,25 @@ func (m *mysqlsh) discardForeignMetadata(ctx context.Context) (bool, error) {
 	return true, nil
 }
 
-func (m *mysqlsh) metadataPresent(ctx context.Context) (bool, error) {
-	result, err := m.runSQL(ctx, "SELECT COUNT(*) AS cnt FROM information_schema.schemata WHERE schema_name = 'mysql_innodb_cluster_metadata'")
+func (m *mysqlsh) countGreaterThanZero(ctx context.Context, query, what string) (bool, error) {
+	result, err := m.runSQL(ctx, query)
 	if err != nil {
-		return false, errors.Wrap(err, "check metadata schema")
+		return false, errors.Wrap(err, what)
 	}
 	if len(result.Rows) != 1 {
-		return false, errors.Errorf("unexpected schema query output: %+v", result)
+		return false, errors.Errorf("unexpected %s output: %+v", what, result)
 	}
 	n, err := sqlCount(result.Rows[0]["cnt"])
 	if err != nil {
 		return false, err
 	}
 	return n > 0, nil
+}
+
+func (m *mysqlsh) metadataPresent(ctx context.Context) (bool, error) {
+	return m.countGreaterThanZero(ctx,
+		"SELECT COUNT(*) AS cnt FROM information_schema.schemata WHERE schema_name = 'mysql_innodb_cluster_metadata'",
+		"check metadata schema")
 }
 
 func (m *mysqlsh) installedMetadataVersion(ctx context.Context) (*v.Version, error) {
@@ -348,18 +354,9 @@ func (m *mysqlsh) recordedInMetadata(ctx context.Context) (bool, error) {
 	if err != nil || !present {
 		return false, err
 	}
-	result, err := m.runSQL(ctx, "SELECT COUNT(*) AS cnt FROM mysql_innodb_cluster_metadata.instances WHERE mysql_server_uuid = @@server_uuid")
-	if err != nil {
-		return false, errors.Wrap(err, "check metadata membership")
-	}
-	if len(result.Rows) != 1 {
-		return false, errors.Errorf("unexpected membership query output: %+v", result)
-	}
-	n, err := sqlCount(result.Rows[0]["cnt"])
-	if err != nil {
-		return false, err
-	}
-	return n > 0, nil
+	return m.countGreaterThanZero(ctx,
+		"SELECT COUNT(*) AS cnt FROM mysql_innodb_cluster_metadata.instances WHERE mysql_server_uuid = @@server_uuid",
+		"check metadata membership")
 }
 
 func sqlCount(v any) (int64, error) {
