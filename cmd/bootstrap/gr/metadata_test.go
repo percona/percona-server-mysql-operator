@@ -1,39 +1,30 @@
 package gr
 
-import "testing"
+import (
+	"testing"
 
-func TestIncompatibleMetadataOutput(t *testing.T) {
+	v "github.com/hashicorp/go-version"
+)
+
+func TestMetadataTooOldForShell(t *testing.T) {
 	t.Parallel()
 
-	cases := []struct {
-		name  string
-		input string
-		want  bool
-	}{
-		{
-			name:  "shell 26.10 message",
-			input: "ERROR: Incompatible Metadata version. The installed metadata version is 2.2.0, but this operation requires the metadata version 2.4.0 or later. Please use the latest mysqlsh to upgrade the metadata. MYSQLSH 51107",
-			want:  true,
-		},
-		{
-			name:  "alternate wording",
-			input: "Metadata version is not compatible with this version of MySQL Shell",
-			want:  true,
-		},
-		{
-			name:  "unrelated error",
-			input: "The instance is missing transactions that were purged from all cluster members.",
-			want:  false,
-		},
-	}
+	shell2610 := v.Must(v.NewVersion("26.10.0"))
+	shell84 := v.Must(v.NewVersion("8.4.10"))
+	md220 := v.Must(v.NewVersion("2.2.0"))
+	md240 := v.Must(v.NewVersion("2.4.0"))
 
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			if got := incompatibleMetadataOutput(tc.input); got != tc.want {
-				t.Fatalf("incompatibleMetadataOutput() = %v, want %v", got, tc.want)
-			}
-		})
+	if !metadataTooOldForShell(shell2610, md220) {
+		t.Fatal("mysqlsh 26.10 should reject metadata 2.2.0")
+	}
+	if metadataTooOldForShell(shell2610, md240) {
+		t.Fatal("mysqlsh 26.10 should accept metadata 2.4.0")
+	}
+	if metadataTooOldForShell(shell84, md220) {
+		t.Fatal("mysqlsh 8.4 should still accept metadata 2.2.0")
+	}
+	if metadataTooOldForShell(shell2610, nil) {
+		t.Fatal("missing metadata is not an old schema")
 	}
 }
 

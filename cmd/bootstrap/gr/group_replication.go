@@ -35,12 +35,19 @@ var (
 	errRebootClusterFromCompleteOutage   = errors.New("run dba.rebootClusterFromCompleteOutage() to reboot the cluster from complete outage")
 	errEmptyGTIDSet                      = errors.New("The target instance has an empty GTID set so it cannot be safely rejoined to the cluster. Please remove it and add it back to the cluster.")
 	errInstanceMissingPurgedTransactions = errors.New("The instance is missing transactions that were purged from all cluster members.")
-	// errIncompatibleMetadata is returned when mysqlsh refuses configureInstance
-	// because installed InnoDB Cluster metadata is older than the shell requires
-	// (MYSQLSH 51107). dba.upgradeMetadata() is the fix, but it can only run
-	// against an online cluster.
-	errIncompatibleMetadata = errors.New("incompatible metadata version")
 )
+
+// mysqlsh 26.10 configureInstance requires metadata 2.4.0 and rejects any older
+// installed schema. Missing metadata is allowed. Older shells still accept 2.2.0.
+func metadataTooOldForShell(shellVer, metadataVer *v.Version) bool {
+	if shellVer == nil || metadataVer == nil {
+		return false
+	}
+	if shellVer.Compare(v.Must(v.NewVersion("26.10.0"))) < 0 {
+		return false
+	}
+	return metadataVer.Compare(v.Must(v.NewVersion("2.4.0"))) < 0
+}
 
 var sensitiveRegexp = regexp.MustCompile(":.*@")
 
@@ -252,11 +259,7 @@ func (m *mysqlsh) configureInstance(ctx context.Context, opts *configureInstance
 		cmd = fmt.Sprintf("dba.configureLocalInstance('%s', {'clearReadOnly': true})", m.getURI())
 	}
 
-	stdout, stderr, err := m.run(ctx, cmd)
-	if err != nil {
-		if incompatibleMetadataOutput(stderr.String()) || incompatibleMetadataOutput(stdout.String()) {
-			return errIncompatibleMetadata
-		}
+	if _, _, err := m.run(ctx, cmd); err != nil {
 		return errors.Wrap(err, "configure instance")
 	}
 
@@ -280,12 +283,13 @@ func (m *mysqlsh) upgradeMetadata(ctx context.Context) error {
 // A real member keeps the schema so crash recovery can reboot it.
 // The bool reports whether the schema was dropped.
 func (m *mysqlsh) discardForeignMetadata(ctx context.Context) (bool, error) {
-	member, err := m.recordedInMetadata(ctx)
-	if err != nil {
+	present, err := m.metadataPresent(ctx)
+	if err != nil || !present {
 		return false, err
 	}
-	if member {
-		return false, nil
+	member, err := m.recordedInMetadata(ctx)
+	if err != nil || member {
+		return false, err
 	}
 
 	log.Printf("Local server_uuid is not in mysql_innodb_cluster_metadata.instances; dropping stale metadata")
@@ -303,12 +307,55 @@ func (m *mysqlsh) discardForeignMetadata(ctx context.Context) (bool, error) {
 	return true, nil
 }
 
+func (m *mysqlsh) metadataPresent(ctx context.Context) (bool, error) {
+	result, err := m.runSQL(ctx, "SELECT COUNT(*) AS cnt FROM information_schema.schemata WHERE schema_name = 'mysql_innodb_cluster_metadata'")
+	if err != nil {
+		return false, errors.Wrap(err, "check metadata schema")
+	}
+	if len(result.Rows) != 1 {
+		return false, errors.Errorf("unexpected schema query output: %+v", result)
+	}
+	n, err := sqlCount(result.Rows[0]["cnt"])
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
+func (m *mysqlsh) installedMetadataVersion(ctx context.Context) (*v.Version, error) {
+	result, err := m.runSQL(ctx, "SELECT major, minor, patch FROM mysql_innodb_cluster_metadata.schema_version")
+	if err != nil {
+		return nil, errors.Wrap(err, "read metadata schema version")
+	}
+	if len(result.Rows) == 0 {
+		return nil, nil
+	}
+	major, err := sqlCount(result.Rows[0]["major"])
+	if err != nil {
+		return nil, err
+	}
+	minor, err := sqlCount(result.Rows[0]["minor"])
+	if err != nil {
+		return nil, err
+	}
+	patch, err := sqlCount(result.Rows[0]["patch"])
+	if err != nil {
+		return nil, err
+	}
+	ver, err := v.NewVersion(fmt.Sprintf("%d.%d.%d", major, minor, patch))
+	if err != nil {
+		return nil, errors.Wrap(err, "parse metadata schema version")
+	}
+	return ver, nil
+}
+
 func (m *mysqlsh) recordedInMetadata(ctx context.Context) (bool, error) {
+	present, err := m.metadataPresent(ctx)
+	if err != nil || !present {
+		return false, err
+	}
 	result, err := m.runSQL(ctx, "SELECT COUNT(*) AS cnt FROM mysql_innodb_cluster_metadata.instances WHERE mysql_server_uuid = @@server_uuid")
 	if err != nil {
-		if strings.Contains(err.Error(), "Unknown database") || strings.Contains(err.Error(), "doesn't exist") {
-			return false, nil
-		}
 		return false, errors.Wrap(err, "check metadata membership")
 	}
 	if len(result.Rows) != 1 {
@@ -341,11 +388,7 @@ func sqlCount(v any) (int64, error) {
 func (m *mysqlsh) createCluster(ctx context.Context, opts *createClusterOpts) error {
 	_, stderr, err := m.run(ctx, fmt.Sprintf("dba.createCluster('%s', %s)", m.clusterName, opts))
 	if err != nil {
-		// Older shells say the metadata already exists and to reboot. mysqlsh
-		// 26.10 fails first with MYSQLSH 51107 when that metadata is also older
-		// than the shell. Both mean this is not a new cluster.
-		if strings.Contains(stderr.String(), "dba.rebootClusterFromCompleteOutage") ||
-			incompatibleMetadataOutput(stderr.String()) {
+		if strings.Contains(stderr.String(), "dba.rebootClusterFromCompleteOutage") {
 			return errRebootClusterFromCompleteOutage
 		}
 		return errors.Wrap(err, "create InnoDB cluster")
@@ -548,35 +591,38 @@ func Bootstrap(ctx context.Context) error {
 		return errors.Wrap(err, "get configureInstance options")
 	}
 
-	err = localShell.configureInstance(ctx, configureOpts)
-	// mysqlsh 26.10 refuses configureInstance when restored metadata is older
-	// than the shell. A restored datadir is not a member of that metadata
-	// (new server_uuid), so drop it and configure a new cluster. A real member
-	// keeps the schema for crash recovery.
+	// A restored datadir keeps the donor's metadata but gets a new server_uuid.
+	// Drop that schema before configureInstance. A recorded member keeps it.
+	dropped, err := localShell.discardForeignMetadata(ctx)
+	if err != nil {
+		return errors.Wrap(err, "drop stale InnoDB Cluster metadata")
+	}
+
 	metadataUpgradePending := false
-	if errors.Is(err, errIncompatibleMetadata) {
-		dropped, derr := localShell.discardForeignMetadata(ctx)
-		if derr != nil {
-			return errors.Wrap(derr, "drop stale InnoDB Cluster metadata")
+	if !dropped {
+		present, err := localShell.metadataPresent(ctx)
+		if err != nil {
+			return err
 		}
-		if dropped {
-			err = localShell.configureInstance(ctx, configureOpts)
+		if present {
+			mdVer, err := localShell.installedMetadataVersion(ctx)
+			if err != nil {
+				return err
+			}
+			if metadataTooOldForShell(mysqlshVer, mdVer) {
+				log.Printf("Installed InnoDB Cluster metadata %s is older than mysqlsh %s supports", mdVer, mysqlshVer)
+				if uerr := localShell.upgradeMetadata(ctx); uerr != nil {
+					// Expected while Group Replication is down. Upgrade again once a primary is ONLINE.
+					log.Printf("WARNING: dba.upgradeMetadata() on the local instance failed: %v", uerr)
+					metadataUpgradePending = true
+				}
+			}
 		}
 	}
-	if err != nil {
-		if !errors.Is(err, errIncompatibleMetadata) {
+	if !metadataUpgradePending {
+		if err := localShell.configureInstance(ctx, configureOpts); err != nil {
 			return err
 		}
-		log.Printf("Instance has InnoDB Cluster metadata older than this mysqlsh supports. Skipping configureInstance until dba.upgradeMetadata() can run")
-		if uerr := localShell.upgradeMetadata(ctx); uerr != nil {
-			log.Printf("WARNING: dba.upgradeMetadata() on the local instance failed (expected when Group Replication is not online yet): %v", uerr)
-			metadataUpgradePending = true
-		} else if err := localShell.configureInstance(ctx, configureOpts); err != nil {
-			return err
-		} else {
-			log.Printf("Instance (%s) configured to join to the InnoDB cluster", localShell.host)
-		}
-	} else {
 		log.Printf("Instance (%s) configured to join to the InnoDB cluster", localShell.host)
 	}
 
@@ -606,6 +652,18 @@ func Bootstrap(ctx context.Context) error {
 
 				log.Printf("Manual bootstrap mode: skipping cluster creation")
 				return nil
+			}
+
+			member, err := localShell.recordedInMetadata(ctx)
+			if err != nil {
+				return err
+			}
+			if member {
+				log.Printf("Instance is already recorded in InnoDB Cluster metadata; rebooting instead of creating a cluster")
+				if err := handleFullClusterCrash(ctx, mysqlshVer); err != nil {
+					return errors.Wrap(err, "handle full cluster crash")
+				}
+				os.Exit(1)
 			}
 
 			createOpts, err := getCreateClusterOpts(myCnf)
@@ -782,10 +840,4 @@ func getSQLRunners(primary, replica string) (primarySQLRunner *sqlRunner, replic
 	}
 
 	return &sqlRunner{db: primaryDB}, &sqlRunner{db: localDB}, nil
-}
-
-func incompatibleMetadataOutput(output string) bool {
-	return strings.Contains(output, "Incompatible Metadata version") ||
-		strings.Contains(output, "Metadata version is not compatible") ||
-		strings.Contains(output, "MYSQLSH 51107")
 }
