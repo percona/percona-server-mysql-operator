@@ -18,6 +18,7 @@ demand-backup,9.7
 demand-backup-cloud,9.7
 demand-backup-incremental,9.7
 demand-backup-retry,9.7
+gr-big-data,8.4
 gr-cross-cluster,9.7
 gr-cross-cluster-backup,9.7
 gr-data-at-rest-encryption,9.7
