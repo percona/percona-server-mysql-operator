@@ -27,6 +27,7 @@ import (
 	controllerruntime "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	apiv1 "github.com/percona/percona-server-mysql-operator/api/v1"
@@ -627,6 +628,134 @@ func TestPrepareStatusDestination(t *testing.T) {
 		require.NoError(t, reconciler.prepareStatus(backup, cluster, storage, &status, "mysql-0"))
 		assert.Equal(t, destination, status.Destination)
 	})
+}
+
+func TestReconcileDestinationWithStaleJobCache(t *testing.T) {
+	ctx := t.Context()
+	const namespace = "stale-job-cache"
+	const storageName = "s3-us-west"
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, apiv1.AddToScheme(scheme))
+
+	cluster, err := readDefaultCR("ps-cluster1", namespace)
+	require.NoError(t, err)
+	cluster.Status.State = apiv1.StateReady
+	cluster.Status.MySQL.State = apiv1.StateReady
+	cluster.Spec.InitContainer.Image = "init-image"
+
+	backup, err := readDefaultCRBackup("backup1", namespace)
+	require.NoError(t, err)
+	backup.Spec.ClusterName = cluster.Name
+	backup.Spec.StorageName = storageName
+	backup.Spec.SourcePod = "ps-cluster1-mysql-0"
+
+	storageSpec := cluster.Spec.Backup.Storages[storageName]
+	require.NotNil(t, storageSpec)
+	baseBackup := backup.DeepCopy()
+	baseBackup.Name = "base-backup"
+	baseBackup.Spec.Type = apiv1.BackupTypeFull
+	baseBackup.Status.Type = apiv1.BackupTypeFull
+	baseBackup.Status.State = apiv1.BackupSucceeded
+	baseBackup.Status.CompletedAt = &metav1.Time{Time: time.Now()}
+	baseBackup.Status.Destination = "s3://bucket/ps-cluster1-existing-full"
+	baseBackup.Status.Storage = storageSpec.DeepCopy()
+	backup.Spec.Type = apiv1.BackupTypeIncremental
+	backup.Spec.IncrementalBaseBackupName = ptr.To(baseBackup.Name)
+	sidecarClient := &recordingSidecarClient{}
+	storageSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: storageSpec.S3.CredentialsSecret, Namespace: namespace},
+		Data: map[string][]byte{
+			secret.CredentialsAWSAccessKey: []byte("access-key"),
+			secret.CredentialsAWSSecretKey: []byte("secret-key"),
+		},
+	}
+	sourcePod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: backup.Spec.SourcePod, Namespace: namespace},
+	}
+
+	staleJob := false
+	jobKey := xtrabackup.JobNamespacedName(backup)
+	api := fake.NewClientBuilder().WithScheme(scheme).
+		WithObjects(backup, baseBackup, cluster, storageSecret, sourcePod).
+		WithStatusSubresource(backup, baseBackup, cluster).
+		WithIndex(&apiv1.PerconaServerMySQLBackup{}, "spec.clusterName", func(obj client.Object) []string {
+			return []string{obj.(*apiv1.PerconaServerMySQLBackup).Spec.ClusterName}
+		}).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, apiClient client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if staleJob && key == jobKey {
+					return k8serrors.NewNotFound(batchv1.Resource("jobs"), key.Name)
+				}
+				return apiClient.Get(ctx, key, obj, opts...)
+			},
+		}).Build()
+	reconciler := PerconaServerMySQLBackupReconciler{
+		Client:           api,
+		Scheme:           scheme,
+		ServerVersion:    &platform.ServerVersion{Platform: platform.PlatformKubernetes},
+		NewStorageClient: fakestorage.NewFakeClient,
+		NewSidecarClient: func(string) xtrabackup.SidecarClient {
+			return sidecarClient
+		},
+	}
+	request := controllerruntime.Request{NamespacedName: client.ObjectKeyFromObject(backup)}
+
+	_, err = reconciler.Reconcile(ctx, request)
+	require.NoError(t, err)
+	storedBackup := new(apiv1.PerconaServerMySQLBackup)
+	require.NoError(t, api.Get(ctx, request.NamespacedName, storedBackup))
+	require.Equalf(t, apiv1.BackupStarting, storedBackup.Status.State, "description: %s", storedBackup.Status.StateDesc)
+	require.NotEmpty(t, storedBackup.Status.Destination)
+
+	time.Sleep(time.Until(time.Now().Truncate(time.Second).Add(time.Second)) + 100*time.Millisecond)
+	_, err = reconciler.Reconcile(ctx, request)
+	require.NoError(t, err)
+
+	staleJob = true
+	time.Sleep(time.Until(time.Now().Truncate(time.Second).Add(time.Second)) + 100*time.Millisecond)
+	_, err = reconciler.Reconcile(ctx, request)
+	require.Error(t, err)
+	assert.True(t, k8serrors.IsAlreadyExists(errors.Cause(err)), err.Error())
+
+	staleJob = false
+	_, err = reconciler.Reconcile(ctx, request)
+	require.NoError(t, err)
+	require.NoError(t, api.Get(ctx, request.NamespacedName, storedBackup))
+	job := new(batchv1.Job)
+	require.NoError(t, api.Get(ctx, jobKey, job))
+	require.NotEmpty(t, job.Spec.Template.Spec.Containers)
+	jobDestination := ""
+	for _, env := range job.Spec.Template.Spec.Containers[0].Env {
+		if env.Name == "BACKUP_DEST" {
+			jobDestination = env.Value
+		}
+	}
+	require.NotEmpty(t, jobDestination)
+	t.Logf("Job BACKUP_DEST=%s, CR destination=%s", jobDestination, storedBackup.Status.Destination.PathWithoutBucket())
+	assert.Equal(t, jobDestination, storedBackup.Status.Destination.PathWithoutBucket())
+
+	storedBackup.Spec.IncrementalBaseBackupName = nil
+	require.NoError(t, api.Update(ctx, storedBackup))
+	storedBackup.Status.State = apiv1.BackupSucceeded
+	storedBackup.Status.CompletedAt = &metav1.Time{Time: time.Now()}
+	require.NoError(t, api.Status().Update(ctx, storedBackup))
+	lsn, err := reconciler.getPreviousBackupLSN(ctx, storedBackup, storedBackup.Status.BackupSource, storageSpec)
+	require.NoError(t, err)
+	assert.Equal(t, "2000", lsn)
+	t.Logf("Next incremental GetCheckpointInfo destination=%s", sidecarClient.checkpointDestination)
+	assert.Equal(t, jobDestination, sidecarClient.checkpointDestination)
+}
+
+type recordingSidecarClient struct {
+	fakeSidecarClient
+	checkpointDestination string
+}
+
+func (c *recordingSidecarClient) GetCheckpointInfo(ctx context.Context, cfg xtrabackup.BackupConfig) (*xtrabackup.CheckpointInfo, error) {
+	c.checkpointDestination = cfg.Destination
+	return c.fakeSidecarClient.GetCheckpointInfo(ctx, cfg)
 }
 
 func TestCheckFinalizers(t *testing.T) {
