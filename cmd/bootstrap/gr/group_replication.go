@@ -17,7 +17,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/go-ini/ini"
 	_ "github.com/go-sql-driver/mysql"
 	v "github.com/hashicorp/go-version"
 	"github.com/pkg/errors"
@@ -35,7 +34,6 @@ import (
 
 var (
 	errRebootClusterFromCompleteOutage   = errors.New("run dba.rebootClusterFromCompleteOutage() to reboot the cluster from complete outage")
-	errRestartToClearGroupName           = errors.New("restart to clear persisted group_replication_group_name")
 	errEmptyGTIDSet                      = errors.New("The target instance has an empty GTID set so it cannot be safely rejoined to the cluster. Please remove it and add it back to the cluster.")
 	errInstanceMissingPurgedTransactions = errors.New("The instance is missing transactions that were purged from all cluster members.")
 )
@@ -177,22 +175,6 @@ func (m *mysqlsh) runSQL(ctx context.Context, sql string) (SQLResult, error) {
 	return result, nil
 }
 
-// runSQLScript runs statements in one mysqlsh session. runSQL starts a new
-// process per call, so session settings such as sql_log_bin would not apply
-// to a following statement.
-func (m *mysqlsh) runSQLScript(ctx context.Context, script string) error {
-	var stdoutb, stderrb bytes.Buffer
-
-	args := []string{"--uri", m.getURI(), "--sql", "--quiet-start", "2", "-e", script}
-	c := exec.CommandContext(ctx, "mysqlsh", args...)
-	c.Stdout = &stdoutb
-	c.Stderr = &stderrb
-	if err := c.Run(); err != nil {
-		return errors.Wrapf(err, "run sql script, stdout: %s, stderr: %s", stdoutb.String(), stderrb.String())
-	}
-	return nil
-}
-
 func (m *mysqlsh) getGTIDExecuted(ctx context.Context) (string, error) {
 	result, err := m.runSQL(ctx, "SELECT @@GTID_EXECUTED")
 	if err != nil {
@@ -287,55 +269,10 @@ func (m *mysqlsh) configureInstance(ctx context.Context, opts *configureInstance
 
 // upgradeMetadata runs dba.upgradeMetadata() against an online cluster member.
 // mysqlsh 26.10+ rejects configureInstance when installed metadata is older
-// than the shell (for example 2.2.0 from a backup vs required 2.4.0).
+// than the shell (for example 2.2.0 kept across a rolling upgrade).
 func (m *mysqlsh) upgradeMetadata(ctx context.Context) error {
 	if _, _, err := m.run(ctx, "dba.upgradeMetadata()"); err != nil {
 		return errors.Wrap(err, "upgrade metadata")
-	}
-	return nil
-}
-
-func (m *mysqlsh) discardForeignMetadata(ctx context.Context) (bool, error) {
-	present, err := m.metadataPresent(ctx)
-	if err != nil || !present {
-		return false, err
-	}
-	member, err := m.recordedInMetadata(ctx)
-	if err != nil || member {
-		return false, err
-	}
-
-	log.Printf("Local server_uuid is not in mysql_innodb_cluster_metadata.instances; dropping stale metadata")
-	if _, err := m.runSQL(ctx, "SET GLOBAL super_read_only = OFF"); err != nil {
-		return false, errors.Wrap(err, "disable super_read_only")
-	}
-	if _, err := m.runSQL(ctx, "SET GLOBAL read_only = OFF"); err != nil {
-		return false, errors.Wrap(err, "disable read_only")
-	}
-	// A cloned member can already be in the group when the startup probe runs
-	// again. STOP first, and do not write the DROP to the binary log: that
-	// statement replicates and deletes the primary's metadata.
-	if _, err := m.runSQL(ctx, "STOP GROUP_REPLICATION"); err != nil {
-		log.Printf("WARNING: stop group replication before dropping metadata: %v", err)
-	}
-	// sql_log_bin is session scoped, so the DROP must run in this same script.
-	// A separate mysqlsh process would binlog it and replicate the drop.
-	if err := m.runSQLScript(ctx, "SET SESSION sql_log_bin = 0; DROP DATABASE IF EXISTS mysql_innodb_cluster_metadata; RESET PERSIST IF EXISTS group_replication_group_name"); err != nil {
-		return false, errors.Wrap(err, "drop metadata schema without binary logging")
-	}
-	configured, err := isGRConfigured(ctx, m)
-	if err != nil {
-		return false, err
-	}
-	if configured {
-		return false, errRestartToClearGroupName
-	}
-	return true, nil
-}
-
-func (m *mysqlsh) forgetPersistedGroupName(ctx context.Context) error {
-	if _, err := m.runSQL(ctx, "RESET PERSIST IF EXISTS group_replication_group_name"); err != nil {
-		return errors.Wrap(err, "reset persisted group_replication_group_name")
 	}
 	return nil
 }
@@ -372,102 +309,31 @@ func isLowestOrdinal(host string, peers sets.Set[string]) bool {
 	return true
 }
 
-func metadataAbsent(ctx context.Context, shell *mysqlsh) (bool, error) {
-	present, err := shell.metadataPresent(ctx)
-	if err != nil {
-		return false, err
-	}
-	return !present, nil
-}
-
-func createInnoDBCluster(ctx context.Context, localShell *mysqlsh, myCnf *ini.Section) error {
-	createOpts, err := getCreateClusterOpts(myCnf)
-	if err != nil {
-		return errors.Wrap(err, "get createCluster options")
-	}
-	log.Printf("Creating InnoDB cluster: %s", localShell.clusterName)
-	if err := localShell.createCluster(ctx, createOpts); err != nil {
-		if errors.Is(err, errRebootClusterFromCompleteOutage) {
-			return errors.Wrap(err, "create cluster without metadata")
-		}
-		return err
-	}
-	return nil
-}
-
-func (m *mysqlsh) countGreaterThanZero(ctx context.Context, query, what string) (bool, error) {
-	result, err := m.runSQL(ctx, query)
-	if err != nil {
-		return false, errors.Wrap(err, what)
-	}
-	if len(result.Rows) != 1 {
-		return false, errors.Errorf("unexpected %s output: %+v", what, result)
-	}
-	n, err := sqlCount(result.Rows[0]["cnt"])
-	if err != nil {
-		return false, err
-	}
-	return n > 0, nil
-}
-
 func (m *mysqlsh) metadataPresent(ctx context.Context) (bool, error) {
-	return m.countGreaterThanZero(ctx,
-		"SELECT COUNT(*) AS cnt FROM information_schema.schemata WHERE schema_name = 'mysql_innodb_cluster_metadata'",
-		"check metadata schema")
+	result, err := m.runSQL(ctx, "SELECT SCHEMA_NAME FROM information_schema.schemata WHERE schema_name = 'mysql_innodb_cluster_metadata'")
+	if err != nil {
+		return false, errors.Wrap(err, "check metadata schema")
+	}
+	return len(result.Rows) > 0, nil
 }
 
 func (m *mysqlsh) installedMetadataVersion(ctx context.Context) (*v.Version, error) {
-	result, err := m.runSQL(ctx, "SELECT major, minor, patch FROM mysql_innodb_cluster_metadata.schema_version")
+	result, err := m.runSQL(ctx, "SELECT CONCAT(major, '.', minor, '.', patch) AS ver FROM mysql_innodb_cluster_metadata.schema_version")
 	if err != nil {
 		return nil, errors.Wrap(err, "read metadata schema version")
 	}
 	if len(result.Rows) == 0 {
 		return nil, nil
 	}
-	major, err := sqlCount(result.Rows[0]["major"])
-	if err != nil {
-		return nil, err
+	raw, ok := result.Rows[0]["ver"].(string)
+	if !ok {
+		return nil, errors.Errorf("unexpected metadata version type %T", result.Rows[0]["ver"])
 	}
-	minor, err := sqlCount(result.Rows[0]["minor"])
-	if err != nil {
-		return nil, err
-	}
-	patch, err := sqlCount(result.Rows[0]["patch"])
-	if err != nil {
-		return nil, err
-	}
-	ver, err := v.NewVersion(fmt.Sprintf("%d.%d.%d", major, minor, patch))
+	ver, err := v.NewVersion(raw)
 	if err != nil {
 		return nil, errors.Wrap(err, "parse metadata schema version")
 	}
 	return ver, nil
-}
-
-func (m *mysqlsh) recordedInMetadata(ctx context.Context) (bool, error) {
-	present, err := m.metadataPresent(ctx)
-	if err != nil || !present {
-		return false, err
-	}
-	return m.countGreaterThanZero(ctx,
-		"SELECT COUNT(*) AS cnt FROM mysql_innodb_cluster_metadata.instances WHERE mysql_server_uuid = @@server_uuid",
-		"check metadata membership")
-}
-
-func sqlCount(v any) (int64, error) {
-	switch n := v.(type) {
-	case float64:
-		return int64(n), nil
-	case int64:
-		return n, nil
-	case json.Number:
-		return n.Int64()
-	case string:
-		var parsed int64
-		_, err := fmt.Sscan(n, &parsed)
-		return parsed, err
-	default:
-		return 0, errors.Errorf("unexpected count type %T", v)
-	}
 }
 
 func (m *mysqlsh) createCluster(ctx context.Context, opts *createClusterOpts) error {
@@ -682,61 +548,24 @@ func Bootstrap(ctx context.Context) error {
 	}
 	log.Printf("peers: %v", sets.List(peers))
 
-	// A restored datadir keeps the donor's metadata but gets a new server_uuid.
-	// Drop that schema only on the pod that will create the cluster. A cloned
-	// member has the same mismatch until it catches up, and dropping there
-	// replicates to the primary.
-	dropped := false
-	joiningExisting := false
+	// mysqlsh 26.10 configureInstance rejects an installed schema older than 2.4.0.
+	// A missing schema is allowed. rejoin and reboot still accept metadata >= 2.0.0.
+	metadataUpgradePending := false
 	present, err := localShell.metadataPresent(ctx)
 	if err != nil {
 		return err
 	}
 	if present {
-		member, err := localShell.recordedInMetadata(ctx)
+		mdVer, err := localShell.installedMetadataVersion(ctx)
 		if err != nil {
 			return err
 		}
-		if !member {
-			others := peers.Clone()
-			others.Delete(localShell.host)
-			if peer, err := connectToCluster(ctx, others, mysqlshVer); err == nil {
-				log.Printf("Local server_uuid is not in metadata, but %s already has a cluster; keeping the schema", peer.host)
-				joiningExisting = true
-			} else if !shouldDropForeignMetadata(false, isLowestOrdinal(localShell.host, peers)) {
-				log.Printf("Local server_uuid is not in metadata; waiting for the lowest ordinal to create the cluster")
-				os.Exit(1)
-			} else {
-				dropped, err = localShell.discardForeignMetadata(ctx)
-				if errors.Is(err, errRestartToClearGroupName) {
-					log.Printf("%v", err)
-					os.Exit(1)
-				}
-				if err != nil {
-					return errors.Wrap(err, "drop stale InnoDB Cluster metadata")
-				}
-			}
+		if metadataTooOldForShell(mysqlshVer, mdVer) {
+			log.Printf("Installed InnoDB Cluster metadata %s is older than mysqlsh %s supports; skipping configureInstance", mdVer, mysqlshVer)
+			metadataUpgradePending = true
 		}
 	}
-
-	metadataUpgradePending := false
-	if !dropped && !joiningExisting {
-		present, err := localShell.metadataPresent(ctx)
-		if err != nil {
-			return err
-		}
-		if present {
-			mdVer, err := localShell.installedMetadataVersion(ctx)
-			if err != nil {
-				return err
-			}
-			if metadataTooOldForShell(mysqlshVer, mdVer) {
-				log.Printf("Installed InnoDB Cluster metadata %s is older than mysqlsh %s supports; skipping configureInstance", mdVer, mysqlshVer)
-				metadataUpgradePending = true
-			}
-		}
-	}
-	if !metadataUpgradePending && !joiningExisting {
+	if !metadataUpgradePending {
 		if err := localShell.configureInstance(ctx, configureOpts); err != nil {
 			return err
 		}
@@ -765,18 +594,6 @@ func Bootstrap(ctx context.Context) error {
 				return nil
 			}
 
-			member, err := localShell.recordedInMetadata(ctx)
-			if err != nil {
-				return err
-			}
-			if member {
-				log.Printf("Instance is already recorded in InnoDB Cluster metadata; rebooting instead of creating a cluster")
-				if err := handleFullClusterCrash(ctx, mysqlshVer); err != nil {
-					return errors.Wrap(err, "handle full cluster crash")
-				}
-				os.Exit(1)
-			}
-
 			createOpts, err := getCreateClusterOpts(myCnf)
 			if err != nil {
 				return errors.Wrap(err, "get createCluster options")
@@ -786,13 +603,6 @@ func Bootstrap(ctx context.Context) error {
 			err = localShell.createCluster(ctx, createOpts)
 			if err != nil {
 				if errors.Is(err, errRebootClusterFromCompleteOutage) {
-					absent, absentErr := metadataAbsent(ctx, localShell)
-					if absentErr != nil {
-						return absentErr
-					}
-					if absent {
-						return errors.Wrap(err, "create cluster without metadata")
-					}
 					log.Printf("Cluster already exists, we need to reboot")
 					if err := handleFullClusterCrash(ctx, mysqlshVer); err != nil {
 						return errors.Wrap(err, "handle full cluster crash")
@@ -800,27 +610,32 @@ func Bootstrap(ctx context.Context) error {
 
 					// force restart container
 					os.Exit(1)
-				} else {
-					return err
 				}
+				return err
 			}
 
 			shell, err = connectToCluster(ctx, peers, mysqlshVer)
 			if err != nil {
 				return errors.Wrap(err, "connect to the cluster")
 			}
-		} else if absent, err := metadataAbsent(ctx, localShell); err != nil {
+		} else if present, err := localShell.metadataPresent(ctx); err != nil {
 			return err
-		} else if absent {
-			// Restore drops the donor schema and gives this pod a new server_uuid.
-			// rebootClusterFromCompleteOutage cannot run without that schema.
-			// mysql-0 still has the data; the other pods wait and join.
+		} else if !present {
+			// The restore job drops the donor schema. rebootClusterFromCompleteOutage
+			// cannot run without it. mysql-0 still has the data; the other pods wait.
 			if !isLowestOrdinal(localShell.host, peers) {
 				log.Printf("No InnoDB Cluster metadata; waiting for the lowest ordinal to create the cluster")
 				os.Exit(1)
 			}
 			log.Printf("No InnoDB Cluster metadata; creating a cluster instead of rebooting")
-			if err := createInnoDBCluster(ctx, localShell, myCnf); err != nil {
+			createOpts, err := getCreateClusterOpts(myCnf)
+			if err != nil {
+				return errors.Wrap(err, "get createCluster options")
+			}
+			if err := localShell.createCluster(ctx, createOpts); err != nil {
+				if errors.Is(err, errRebootClusterFromCompleteOutage) {
+					return errors.Wrap(err, "create cluster without metadata")
+				}
 				return err
 			}
 			shell, err = connectToCluster(ctx, peers, mysqlshVer)
@@ -971,13 +786,4 @@ func getSQLRunners(primary, replica string) (primarySQLRunner *sqlRunner, replic
 	}
 
 	return &sqlRunner{db: primaryDB}, &sqlRunner{db: localDB}, nil
-}
-
-// shouldDropForeignMetadata reports whether this pod should delete a schema
-// whose instances table does not contain the local server_uuid. That schema is
-// the donor copy after restore. After clone recovery the same check is true
-// until the primary's metadata insert is applied, but another peer already has
-// the cluster, so the copy must be kept.
-func shouldDropForeignMetadata(otherPeerHasCluster, lowestOrdinal bool) bool {
-	return !otherPeerHasCluster && lowestOrdinal
 }

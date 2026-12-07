@@ -69,7 +69,7 @@ func PrepareJob(
 						),
 					},
 					Containers: []corev1.Container{
-						prepareContainer(cluster, storage),
+						prepareContainer(cluster, restore, storage),
 					},
 					Affinity:                  storage.Affinity,
 					TopologySpreadConstraints: storage.TopologySpreadConstraints,
@@ -125,6 +125,7 @@ func PrepareJob(
 
 func prepareContainer(
 	cluster *apiv1.PerconaServerMySQL,
+	restore *apiv1.PerconaServerMySQLRestore,
 	storage *apiv1.BackupStorageSpec,
 ) corev1.Container {
 	volumeMounts := []corev1.VolumeMount{
@@ -152,16 +153,24 @@ func prepareContainer(
 		})
 	}
 
-	return corev1.Container{
-		Name:            "prepare",
-		Image:           cluster.Spec.MySQL.Image,
-		ImagePullPolicy: cluster.Spec.MySQL.ImagePullPolicy,
-		Env: []corev1.EnvVar{
-			{
-				Name:  "KEYRING_VAULT_PATH",
-				Value: fmt.Sprintf("%s/keyring_vault.cnf", vaultSecretMountPath),
-			},
+	env := []corev1.EnvVar{
+		{
+			Name:  "KEYRING_VAULT_PATH",
+			Value: fmt.Sprintf("%s/keyring_vault.cnf", vaultSecretMountPath),
 		},
+	}
+	if restore.Spec.PITR != nil {
+		env = append(env, corev1.EnvVar{
+			Name:  "KEEP_INNODB_METADATA",
+			Value: "1",
+		})
+	}
+
+	return corev1.Container{
+		Name:                     "prepare",
+		Image:                    cluster.Spec.MySQL.Image,
+		ImagePullPolicy:          cluster.Spec.MySQL.ImagePullPolicy,
+		Env:                      env,
 		VolumeMounts:             volumeMounts,
 		Command:                  []string{"/opt/percona/run-prepare-restore.sh"},
 		TerminationMessagePath:   "/dev/termination-log",

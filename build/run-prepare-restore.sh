@@ -36,4 +36,13 @@ start_mysqld \
 	--skip-networking
 
 cleanup_clusterset_meta
+# PITR replays binlog events that still reference this schema. Drop it after
+# recovery instead.
+if [ "${KEEP_INNODB_METADATA}" = "1" ]; then
+	log "Leaving InnoDB Cluster metadata for PITR"
+	mysql_exec "RESET PERSIST IF EXISTS group_replication_group_name;" \
+		|| log "WARNING: could not reset persisted group_replication_group_name"
+else
+	drop_restored_innodb_metadata
+fi
 stop_mysqld

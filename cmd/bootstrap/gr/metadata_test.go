@@ -29,22 +29,6 @@ func TestMetadataTooOldForShell(t *testing.T) {
 	}
 }
 
-func TestSQLCount(t *testing.T) {
-	t.Parallel()
-
-	n, err := sqlCount(float64(0))
-	if err != nil || n != 0 {
-		t.Fatalf("sqlCount(0) = %d, %v", n, err)
-	}
-	n, err = sqlCount(float64(2))
-	if err != nil || n != 2 {
-		t.Fatalf("sqlCount(2) = %d, %v", n, err)
-	}
-	if _, err := sqlCount(true); err == nil {
-		t.Fatal("sqlCount(bool) expected error")
-	}
-}
-
 func TestIsLowestOrdinal(t *testing.T) {
 	t.Parallel()
 
@@ -61,19 +45,5 @@ func TestIsLowestOrdinal(t *testing.T) {
 	}
 	if isLowestOrdinal("not-a-pod", peers) {
 		t.Fatal("unparseable host must not create a cluster")
-	}
-}
-
-func TestShouldDropForeignMetadata(t *testing.T) {
-	t.Parallel()
-
-	if !shouldDropForeignMetadata(false, true) {
-		t.Fatal("lowest ordinal should drop donor metadata when no other peer has a cluster")
-	}
-	if shouldDropForeignMetadata(true, true) {
-		t.Fatal("must not drop metadata cloned from a peer that already has a cluster")
-	}
-	if shouldDropForeignMetadata(false, false) {
-		t.Fatal("a higher ordinal must wait instead of dropping metadata")
 	}
 }

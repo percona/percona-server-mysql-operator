@@ -96,15 +96,6 @@ func (r *PerconaServerMySQLReconciler) reconcileFullClusterCrash(ctx context.Con
 			break
 		}
 
-		if metadataSchemaMissing(err) {
-			// A restored datadir has a new server_uuid, so bootstrap drops the donor
-			// schema. rebootClusterFromCompleteOutage then fails forever with
-			// MYSQLSH 51113. Drop the markers and let bootstrap create a cluster.
-			log.Info("InnoDB Cluster metadata is missing; reboot cannot succeed. Restarting MySQL pods so bootstrap can create a cluster")
-			r.restartPodsForClusterCreate(ctx, pods)
-			break
-		}
-
 		log.Error(err, "failed to reboot cluster from complete outage", "pod", pod.Name, "host", podFQDN)
 	}
 
@@ -380,27 +371,4 @@ func (r *PerconaServerMySQLReconciler) cleanupFullClusterCrashFile(ctx context.C
 	}
 
 	return nil
-}
-
-func metadataSchemaMissing(err error) bool {
-	if err == nil {
-		return false
-	}
-	msg := err.Error()
-	return strings.Contains(msg, "MYSQLSH 51113") || strings.Contains(msg, "Metadata Schema not found")
-}
-
-func (r *PerconaServerMySQLReconciler) restartPodsForClusterCreate(ctx context.Context, pods []corev1.Pod) {
-	log := logf.FromContext(ctx).WithName("Crash recovery")
-
-	for i := range pods {
-		pod := &pods[i]
-		if _, err := r.removeFullClusterCrashFileFromPod(ctx, pod); err != nil {
-			log.Error(err, "failed to remove /var/lib/mysql/full-cluster-crash", "pod", pod.Name)
-		}
-		log.Info("Deleting pod so bootstrap can create the cluster", "pod", pod.Name)
-		if err := r.Delete(ctx, pod); err != nil {
-			log.Error(err, "failed to delete pod", "pod", pod.Name)
-		}
-	}
 }

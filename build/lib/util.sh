@@ -150,3 +150,21 @@ stop_mysqld() {
 	log "Stopping mysqld"
 	mysqladmin_exec shutdown 2>/dev/null
 }
+
+# A restored datadir keeps the donor InnoDB Cluster metadata and a persisted
+# group_replication_group_name, but the pod gets a new server_uuid. Bootstrap
+# cannot reboot that cluster. Drop the schema here, while mysqld is offline to
+# the rest of the cluster, so startup only has to create a new one.
+drop_restored_innodb_metadata() {
+	local schemas
+	schemas=$(mysql_exec "SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name = 'mysql_innodb_cluster_metadata';")
+	mysql_exec "SET GLOBAL super_read_only = OFF;"
+	mysql_exec "SET GLOBAL read_only = OFF;"
+	if [ "${schemas}" != "0" ]; then
+		log "Dropping restored InnoDB Cluster metadata so bootstrap can create a new cluster"
+		mysql_exec "DROP DATABASE IF EXISTS mysql_innodb_cluster_metadata;"
+	fi
+	# Ignore failure when the Group Replication plugin is not loaded.
+	mysql_exec "RESET PERSIST IF EXISTS group_replication_group_name;" \
+		|| log "WARNING: could not reset persisted group_replication_group_name"
+}

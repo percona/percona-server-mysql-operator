@@ -30,4 +30,5 @@ fi
 log "starting recovery"
 /opt/percona/pitr
 
+drop_restored_innodb_metadata
 stop_mysqld
