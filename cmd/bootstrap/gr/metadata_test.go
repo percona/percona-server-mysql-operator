@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	v "github.com/hashicorp/go-version"
+	"k8s.io/apimachinery/pkg/util/sets"
 )
 
 func TestMetadataTooOldForShell(t *testing.T) {
@@ -41,5 +42,24 @@ func TestSQLCount(t *testing.T) {
 	}
 	if _, err := sqlCount(true); err == nil {
 		t.Fatal("sqlCount(bool) expected error")
+	}
+}
+
+func TestIsLowestOrdinal(t *testing.T) {
+	t.Parallel()
+
+	peers := sets.New[string](
+		"gr-big-data-mysql-0.gr-big-data-mysql.ns",
+		"gr-big-data-mysql-1.gr-big-data-mysql.ns",
+		"gr-big-data-mysql-2.gr-big-data-mysql.ns",
+	)
+	if !isLowestOrdinal("gr-big-data-mysql-0.gr-big-data-mysql.ns", peers) {
+		t.Fatal("mysql-0 should create the restored cluster")
+	}
+	if isLowestOrdinal("gr-big-data-mysql-1.gr-big-data-mysql.ns", peers) {
+		t.Fatal("mysql-1 should wait for mysql-0")
+	}
+	if isLowestOrdinal("not-a-pod", peers) {
+		t.Fatal("unparseable host must not create a cluster")
 	}
 }

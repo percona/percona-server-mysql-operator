@@ -14,8 +14,10 @@ import (
 	"os/exec"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 
+	"github.com/go-ini/ini"
 	_ "github.com/go-sql-driver/mysql"
 	v "github.com/hashicorp/go-version"
 	"github.com/pkg/errors"
@@ -33,6 +35,7 @@ import (
 
 var (
 	errRebootClusterFromCompleteOutage   = errors.New("run dba.rebootClusterFromCompleteOutage() to reboot the cluster from complete outage")
+	errRestartToClearGroupName           = errors.New("restart to clear persisted group_replication_group_name")
 	errEmptyGTIDSet                      = errors.New("The target instance has an empty GTID set so it cannot be safely rejoined to the cluster. Please remove it and add it back to the cluster.")
 	errInstanceMissingPurgedTransactions = errors.New("The instance is missing transactions that were purged from all cluster members.")
 )
@@ -298,7 +301,85 @@ func (m *mysqlsh) discardForeignMetadata(ctx context.Context) (bool, error) {
 	if _, err := m.runSQL(ctx, "DROP DATABASE IF EXISTS mysql_innodb_cluster_metadata"); err != nil {
 		return false, errors.Wrap(err, "drop metadata schema")
 	}
+	// The backup persists group_replication_group_name. createCluster then tells
+	// us to reboot, and reboot fails because the schema is gone. RESET PERSIST
+	// takes effect on the next start.
+	if err := m.forgetPersistedGroupName(ctx); err != nil {
+		return false, err
+	}
+	configured, err := isGRConfigured(ctx, m)
+	if err != nil {
+		return false, err
+	}
+	if configured {
+		return false, errRestartToClearGroupName
+	}
 	return true, nil
+}
+
+func (m *mysqlsh) forgetPersistedGroupName(ctx context.Context) error {
+	if _, err := m.runSQL(ctx, "STOP GROUP_REPLICATION"); err != nil {
+		log.Printf("WARNING: stop group replication before dropping metadata: %v", err)
+	}
+	if _, err := m.runSQL(ctx, "RESET PERSIST IF EXISTS group_replication_group_name"); err != nil {
+		return errors.Wrap(err, "reset persisted group_replication_group_name")
+	}
+	return nil
+}
+
+func podOrdinal(host string) (int, bool) {
+	name := host
+	if i := strings.IndexByte(host, '.'); i >= 0 {
+		name = host[:i]
+	}
+	i := strings.LastIndex(name, "-")
+	if i < 0 || i == len(name)-1 {
+		return 0, false
+	}
+	n, err := strconv.Atoi(name[i+1:])
+	if err != nil {
+		return 0, false
+	}
+	return n, true
+}
+
+// isLowestOrdinal reports whether host should create the cluster. After a
+// restore every pod can see the others, and only mysql-0 still has the data.
+func isLowestOrdinal(host string, peers sets.Set[string]) bool {
+	local, ok := podOrdinal(host)
+	if !ok {
+		return false
+	}
+	for _, peer := range peers.UnsortedList() {
+		n, ok := podOrdinal(peer)
+		if ok && n < local {
+			return false
+		}
+	}
+	return true
+}
+
+func metadataAbsent(ctx context.Context, shell *mysqlsh) (bool, error) {
+	present, err := shell.metadataPresent(ctx)
+	if err != nil {
+		return false, err
+	}
+	return !present, nil
+}
+
+func createInnoDBCluster(ctx context.Context, localShell *mysqlsh, myCnf *ini.Section) error {
+	createOpts, err := getCreateClusterOpts(myCnf)
+	if err != nil {
+		return errors.Wrap(err, "get createCluster options")
+	}
+	log.Printf("Creating InnoDB cluster: %s", localShell.clusterName)
+	if err := localShell.createCluster(ctx, createOpts); err != nil {
+		if errors.Is(err, errRebootClusterFromCompleteOutage) {
+			return errors.Wrap(err, "create cluster without metadata")
+		}
+		return err
+	}
+	return nil
 }
 
 func (m *mysqlsh) countGreaterThanZero(ctx context.Context, query, what string) (bool, error) {
@@ -585,6 +666,10 @@ func Bootstrap(ctx context.Context) error {
 	// A restored datadir keeps the donor's metadata but gets a new server_uuid.
 	// Drop that schema before configureInstance. A recorded member keeps it.
 	dropped, err := localShell.discardForeignMetadata(ctx)
+	if errors.Is(err, errRestartToClearGroupName) {
+		log.Printf("%v", err)
+		os.Exit(1)
+	}
 	if err != nil {
 		return errors.Wrap(err, "drop stale InnoDB Cluster metadata")
 	}
@@ -662,6 +747,13 @@ func Bootstrap(ctx context.Context) error {
 			err = localShell.createCluster(ctx, createOpts)
 			if err != nil {
 				if errors.Is(err, errRebootClusterFromCompleteOutage) {
+					absent, absentErr := metadataAbsent(ctx, localShell)
+					if absentErr != nil {
+						return absentErr
+					}
+					if absent {
+						return errors.Wrap(err, "create cluster without metadata")
+					}
 					log.Printf("Cluster already exists, we need to reboot")
 					if err := handleFullClusterCrash(ctx, mysqlshVer); err != nil {
 						return errors.Wrap(err, "handle full cluster crash")
@@ -674,6 +766,24 @@ func Bootstrap(ctx context.Context) error {
 				}
 			}
 
+			shell, err = connectToCluster(ctx, peers, mysqlshVer)
+			if err != nil {
+				return errors.Wrap(err, "connect to the cluster")
+			}
+		} else if absent, err := metadataAbsent(ctx, localShell); err != nil {
+			return err
+		} else if absent {
+			// Restore drops the donor schema and gives this pod a new server_uuid.
+			// rebootClusterFromCompleteOutage cannot run without that schema.
+			// mysql-0 still has the data; the other pods wait and join.
+			if !isLowestOrdinal(localShell.host, peers) {
+				log.Printf("No InnoDB Cluster metadata; waiting for the lowest ordinal to create the cluster")
+				os.Exit(1)
+			}
+			log.Printf("No InnoDB Cluster metadata; creating a cluster instead of rebooting")
+			if err := createInnoDBCluster(ctx, localShell, myCnf); err != nil {
+				return err
+			}
 			shell, err = connectToCluster(ctx, peers, mysqlshVer)
 			if err != nil {
 				return errors.Wrap(err, "connect to the cluster")
