@@ -273,6 +273,71 @@ func (m *mysqlsh) upgradeMetadata(ctx context.Context) error {
 	return nil
 }
 
+// discardForeignMetadata drops InnoDB Cluster metadata left by a backup when
+// this server is not one of the recorded members. Restore gives the pod a new
+// server_uuid, so mysqlsh 26.10 rejects configureInstance and
+// rebootClusterFromCompleteOutage ("instance does not belong to that metadata").
+// A real member keeps the schema so crash recovery can reboot it.
+// The bool reports whether the schema was dropped.
+func (m *mysqlsh) discardForeignMetadata(ctx context.Context) (bool, error) {
+	member, err := m.recordedInMetadata(ctx)
+	if err != nil {
+		return false, err
+	}
+	if member {
+		return false, nil
+	}
+
+	log.Printf("Local server_uuid is not in mysql_innodb_cluster_metadata.instances; dropping stale metadata")
+	if _, err := m.runSQL(ctx, "SET GLOBAL super_read_only = OFF"); err != nil {
+		return false, errors.Wrap(err, "disable super_read_only")
+	}
+	if _, err := m.runSQL(ctx, "SET GLOBAL read_only = OFF"); err != nil {
+		return false, errors.Wrap(err, "disable read_only")
+	}
+	// SQL, not dba.dropMetadataSchema(): mysqlsh 26.10 also rejects that AdminAPI
+	// call when the installed metadata is older than the shell.
+	if _, err := m.runSQL(ctx, "DROP DATABASE IF EXISTS mysql_innodb_cluster_metadata"); err != nil {
+		return false, errors.Wrap(err, "drop metadata schema")
+	}
+	return true, nil
+}
+
+func (m *mysqlsh) recordedInMetadata(ctx context.Context) (bool, error) {
+	result, err := m.runSQL(ctx, "SELECT COUNT(*) AS cnt FROM mysql_innodb_cluster_metadata.instances WHERE mysql_server_uuid = @@server_uuid")
+	if err != nil {
+		if strings.Contains(err.Error(), "Unknown database") || strings.Contains(err.Error(), "doesn't exist") {
+			return false, nil
+		}
+		return false, errors.Wrap(err, "check metadata membership")
+	}
+	if len(result.Rows) != 1 {
+		return false, errors.Errorf("unexpected membership query output: %+v", result)
+	}
+	n, err := sqlCount(result.Rows[0]["cnt"])
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
+func sqlCount(v any) (int64, error) {
+	switch n := v.(type) {
+	case float64:
+		return int64(n), nil
+	case int64:
+		return n, nil
+	case json.Number:
+		return n.Int64()
+	case string:
+		var parsed int64
+		_, err := fmt.Sscan(n, &parsed)
+		return parsed, err
+	default:
+		return 0, errors.Errorf("unexpected count type %T", v)
+	}
+}
+
 func (m *mysqlsh) createCluster(ctx context.Context, opts *createClusterOpts) error {
 	_, stderr, err := m.run(ctx, fmt.Sprintf("dba.createCluster('%s', %s)", m.clusterName, opts))
 	if err != nil {
@@ -484,11 +549,20 @@ func Bootstrap(ctx context.Context) error {
 	}
 
 	err = localShell.configureInstance(ctx, configureOpts)
-	// mysqlsh 26.10 refuses configureInstance when restored or pre-upgrade
-	// metadata is older than the shell requires. The instance is already
-	// configured; upgradeMetadata needs an online cluster, so keep going and
-	// let crash recovery or a later peer upgrade the schema.
+	// mysqlsh 26.10 refuses configureInstance when restored metadata is older
+	// than the shell. A restored datadir is not a member of that metadata
+	// (new server_uuid), so drop it and configure a new cluster. A real member
+	// keeps the schema for crash recovery.
 	metadataUpgradePending := false
+	if errors.Is(err, errIncompatibleMetadata) {
+		dropped, derr := localShell.discardForeignMetadata(ctx)
+		if derr != nil {
+			return errors.Wrap(derr, "drop stale InnoDB Cluster metadata")
+		}
+		if dropped {
+			err = localShell.configureInstance(ctx, configureOpts)
+		}
+	}
 	if err != nil {
 		if !errors.Is(err, errIncompatibleMetadata) {
 			return err

@@ -36,3 +36,19 @@ func TestIncompatibleMetadataOutput(t *testing.T) {
 		})
 	}
 }
+
+func TestSQLCount(t *testing.T) {
+	t.Parallel()
+
+	n, err := sqlCount(float64(0))
+	if err != nil || n != 0 {
+		t.Fatalf("sqlCount(0) = %d, %v", n, err)
+	}
+	n, err = sqlCount(float64(2))
+	if err != nil || n != 2 {
+		t.Fatalf("sqlCount(2) = %d, %v", n, err)
+	}
+	if _, err := sqlCount(true); err == nil {
+		t.Fatal("sqlCount(bool) expected error")
+	}
+}
