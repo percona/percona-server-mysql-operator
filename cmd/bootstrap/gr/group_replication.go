@@ -276,7 +276,11 @@ func (m *mysqlsh) upgradeMetadata(ctx context.Context) error {
 func (m *mysqlsh) createCluster(ctx context.Context, opts *createClusterOpts) error {
 	_, stderr, err := m.run(ctx, fmt.Sprintf("dba.createCluster('%s', %s)", m.clusterName, opts))
 	if err != nil {
-		if strings.Contains(stderr.String(), "dba.rebootClusterFromCompleteOutage") {
+		// Older shells say the metadata already exists and to reboot. mysqlsh
+		// 26.10 fails first with MYSQLSH 51107 when that metadata is also older
+		// than the shell. Both mean this is not a new cluster.
+		if strings.Contains(stderr.String(), "dba.rebootClusterFromCompleteOutage") ||
+			incompatibleMetadataOutput(stderr.String()) {
 			return errRebootClusterFromCompleteOutage
 		}
 		return errors.Wrap(err, "create InnoDB cluster")
