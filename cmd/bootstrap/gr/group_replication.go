@@ -35,6 +35,11 @@ var (
 	errRebootClusterFromCompleteOutage   = errors.New("run dba.rebootClusterFromCompleteOutage() to reboot the cluster from complete outage")
 	errEmptyGTIDSet                      = errors.New("The target instance has an empty GTID set so it cannot be safely rejoined to the cluster. Please remove it and add it back to the cluster.")
 	errInstanceMissingPurgedTransactions = errors.New("The instance is missing transactions that were purged from all cluster members.")
+	// errIncompatibleMetadata is returned when mysqlsh refuses configureInstance
+	// because installed InnoDB Cluster metadata is older than the shell requires
+	// (MYSQLSH 51107). dba.upgradeMetadata() is the fix, but it can only run
+	// against an online cluster.
+	errIncompatibleMetadata = errors.New("incompatible metadata version")
 )
 
 var sensitiveRegexp = regexp.MustCompile(":.*@")
@@ -247,10 +252,24 @@ func (m *mysqlsh) configureInstance(ctx context.Context, opts *configureInstance
 		cmd = fmt.Sprintf("dba.configureLocalInstance('%s', {'clearReadOnly': true})", m.getURI())
 	}
 
-	if _, _, err := m.run(ctx, cmd); err != nil {
+	stdout, stderr, err := m.run(ctx, cmd)
+	if err != nil {
+		if incompatibleMetadataOutput(stderr.String()) || incompatibleMetadataOutput(stdout.String()) {
+			return errIncompatibleMetadata
+		}
 		return errors.Wrap(err, "configure instance")
 	}
 
+	return nil
+}
+
+// upgradeMetadata runs dba.upgradeMetadata() against an online cluster member.
+// mysqlsh 26.10+ rejects configureInstance when installed metadata is older
+// than the shell (for example 2.2.0 from a backup vs required 2.4.0).
+func (m *mysqlsh) upgradeMetadata(ctx context.Context) error {
+	if _, _, err := m.run(ctx, "dba.upgradeMetadata()"); err != nil {
+		return errors.Wrap(err, "upgrade metadata")
+	}
 	return nil
 }
 
@@ -461,10 +480,27 @@ func Bootstrap(ctx context.Context) error {
 	}
 
 	err = localShell.configureInstance(ctx, configureOpts)
+	// mysqlsh 26.10 refuses configureInstance when restored or pre-upgrade
+	// metadata is older than the shell requires. The instance is already
+	// configured; upgradeMetadata needs an online cluster, so keep going and
+	// let crash recovery or a later peer upgrade the schema.
+	metadataUpgradePending := false
 	if err != nil {
-		return err
+		if !errors.Is(err, errIncompatibleMetadata) {
+			return err
+		}
+		log.Printf("Instance has InnoDB Cluster metadata older than this mysqlsh supports. Skipping configureInstance until dba.upgradeMetadata() can run")
+		if uerr := localShell.upgradeMetadata(ctx); uerr != nil {
+			log.Printf("WARNING: dba.upgradeMetadata() on the local instance failed (expected when Group Replication is not online yet): %v", uerr)
+			metadataUpgradePending = true
+		} else if err := localShell.configureInstance(ctx, configureOpts); err != nil {
+			return err
+		} else {
+			log.Printf("Instance (%s) configured to join to the InnoDB cluster", localShell.host)
+		}
+	} else {
+		log.Printf("Instance (%s) configured to join to the InnoDB cluster", localShell.host)
 	}
-	log.Printf("Instance (%s) configured to join to the InnoDB cluster", localShell.host)
 
 	peers, err := utils.Lookup(os.Getenv("SERVICE_NAME"))
 	if err != nil {
@@ -557,6 +593,19 @@ func Bootstrap(ctx context.Context) error {
 		}
 	}
 	log.Printf("Primary is %s", primary)
+
+	if metadataUpgradePending {
+		log.Printf("Upgrading InnoDB Cluster metadata on %s", shell.host)
+		if err := shell.upgradeMetadata(ctx); err != nil {
+			// Not fatal: addInstance/rejoin/reboot still accept metadata >= 2.0.0.
+			// Upgrade needs every member ONLINE and may also stop on outdated Routers.
+			log.Printf("WARNING: failed to upgrade InnoDB Cluster metadata: %v", err)
+		} else if err := localShell.configureInstance(ctx, configureOpts); err != nil {
+			return err
+		} else {
+			log.Printf("Instance (%s) configured after metadata upgrade", localShell.host)
+		}
+	}
 
 	member, ok := status.DefaultReplicaSet.Topology[fmt.Sprintf("%s:%d", localShell.host, 3306)]
 	if !ok {
@@ -655,4 +704,10 @@ func getSQLRunners(primary, replica string) (primarySQLRunner *sqlRunner, replic
 	}
 
 	return &sqlRunner{db: primaryDB}, &sqlRunner{db: localDB}, nil
+}
+
+func incompatibleMetadataOutput(output string) bool {
+	return strings.Contains(output, "Incompatible Metadata version") ||
+		strings.Contains(output, "Metadata version is not compatible") ||
+		strings.Contains(output, "MYSQLSH 51107")
 }
