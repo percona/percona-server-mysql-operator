@@ -63,3 +63,17 @@ func TestIsLowestOrdinal(t *testing.T) {
 		t.Fatal("unparseable host must not create a cluster")
 	}
 }
+
+func TestShouldDropForeignMetadata(t *testing.T) {
+	t.Parallel()
+
+	if !shouldDropForeignMetadata(false, true) {
+		t.Fatal("lowest ordinal should drop donor metadata when no other peer has a cluster")
+	}
+	if shouldDropForeignMetadata(true, true) {
+		t.Fatal("must not drop metadata cloned from a peer that already has a cluster")
+	}
+	if shouldDropForeignMetadata(false, false) {
+		t.Fatal("a higher ordinal must wait instead of dropping metadata")
+	}
+}

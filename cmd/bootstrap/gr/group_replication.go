@@ -177,6 +177,22 @@ func (m *mysqlsh) runSQL(ctx context.Context, sql string) (SQLResult, error) {
 	return result, nil
 }
 
+// runSQLScript runs statements in one mysqlsh session. runSQL starts a new
+// process per call, so session settings such as sql_log_bin would not apply
+// to a following statement.
+func (m *mysqlsh) runSQLScript(ctx context.Context, script string) error {
+	var stdoutb, stderrb bytes.Buffer
+
+	args := []string{"--uri", m.getURI(), "--sql", "--quiet-start", "2", "-e", script}
+	c := exec.CommandContext(ctx, "mysqlsh", args...)
+	c.Stdout = &stdoutb
+	c.Stderr = &stderrb
+	if err := c.Run(); err != nil {
+		return errors.Wrapf(err, "run sql script, stdout: %s, stderr: %s", stdoutb.String(), stderrb.String())
+	}
+	return nil
+}
+
 func (m *mysqlsh) getGTIDExecuted(ctx context.Context) (string, error) {
 	result, err := m.runSQL(ctx, "SELECT @@GTID_EXECUTED")
 	if err != nil {
@@ -296,16 +312,16 @@ func (m *mysqlsh) discardForeignMetadata(ctx context.Context) (bool, error) {
 	if _, err := m.runSQL(ctx, "SET GLOBAL read_only = OFF"); err != nil {
 		return false, errors.Wrap(err, "disable read_only")
 	}
-	// SQL, not dba.dropMetadataSchema(): mysqlsh 26.10 also rejects that AdminAPI
-	// call when the installed metadata is older than the shell.
-	if _, err := m.runSQL(ctx, "DROP DATABASE IF EXISTS mysql_innodb_cluster_metadata"); err != nil {
-		return false, errors.Wrap(err, "drop metadata schema")
+	// A cloned member can already be in the group when the startup probe runs
+	// again. STOP first, and do not write the DROP to the binary log: that
+	// statement replicates and deletes the primary's metadata.
+	if _, err := m.runSQL(ctx, "STOP GROUP_REPLICATION"); err != nil {
+		log.Printf("WARNING: stop group replication before dropping metadata: %v", err)
 	}
-	// The backup persists group_replication_group_name. createCluster then tells
-	// us to reboot, and reboot fails because the schema is gone. RESET PERSIST
-	// takes effect on the next start.
-	if err := m.forgetPersistedGroupName(ctx); err != nil {
-		return false, err
+	// sql_log_bin is session scoped, so the DROP must run in this same script.
+	// A separate mysqlsh process would binlog it and replicate the drop.
+	if err := m.runSQLScript(ctx, "SET SESSION sql_log_bin = 0; DROP DATABASE IF EXISTS mysql_innodb_cluster_metadata; RESET PERSIST IF EXISTS group_replication_group_name"); err != nil {
+		return false, errors.Wrap(err, "drop metadata schema without binary logging")
 	}
 	configured, err := isGRConfigured(ctx, m)
 	if err != nil {
@@ -318,9 +334,6 @@ func (m *mysqlsh) discardForeignMetadata(ctx context.Context) (bool, error) {
 }
 
 func (m *mysqlsh) forgetPersistedGroupName(ctx context.Context) error {
-	if _, err := m.runSQL(ctx, "STOP GROUP_REPLICATION"); err != nil {
-		log.Printf("WARNING: stop group replication before dropping metadata: %v", err)
-	}
 	if _, err := m.runSQL(ctx, "RESET PERSIST IF EXISTS group_replication_group_name"); err != nil {
 		return errors.Wrap(err, "reset persisted group_replication_group_name")
 	}
@@ -329,8 +342,8 @@ func (m *mysqlsh) forgetPersistedGroupName(ctx context.Context) error {
 
 func podOrdinal(host string) (int, bool) {
 	name := host
-	if i := strings.IndexByte(host, '.'); i >= 0 {
-		name = host[:i]
+	if before, _, ok := strings.Cut(host, "."); ok {
+		name = before
 	}
 	i := strings.LastIndex(name, "-")
 	if i < 0 || i == len(name)-1 {
@@ -663,19 +676,51 @@ func Bootstrap(ctx context.Context) error {
 		return errors.Wrap(err, "get configureInstance options")
 	}
 
-	// A restored datadir keeps the donor's metadata but gets a new server_uuid.
-	// Drop that schema before configureInstance. A recorded member keeps it.
-	dropped, err := localShell.discardForeignMetadata(ctx)
-	if errors.Is(err, errRestartToClearGroupName) {
-		log.Printf("%v", err)
-		os.Exit(1)
-	}
+	peers, err := utils.Lookup(os.Getenv("SERVICE_NAME"))
 	if err != nil {
-		return errors.Wrap(err, "drop stale InnoDB Cluster metadata")
+		return errors.Wrap(err, "lookup")
+	}
+	log.Printf("peers: %v", sets.List(peers))
+
+	// A restored datadir keeps the donor's metadata but gets a new server_uuid.
+	// Drop that schema only on the pod that will create the cluster. A cloned
+	// member has the same mismatch until it catches up, and dropping there
+	// replicates to the primary.
+	dropped := false
+	joiningExisting := false
+	present, err := localShell.metadataPresent(ctx)
+	if err != nil {
+		return err
+	}
+	if present {
+		member, err := localShell.recordedInMetadata(ctx)
+		if err != nil {
+			return err
+		}
+		if !member {
+			others := peers.Clone()
+			others.Delete(localShell.host)
+			if peer, err := connectToCluster(ctx, others, mysqlshVer); err == nil {
+				log.Printf("Local server_uuid is not in metadata, but %s already has a cluster; keeping the schema", peer.host)
+				joiningExisting = true
+			} else if !shouldDropForeignMetadata(false, isLowestOrdinal(localShell.host, peers)) {
+				log.Printf("Local server_uuid is not in metadata; waiting for the lowest ordinal to create the cluster")
+				os.Exit(1)
+			} else {
+				dropped, err = localShell.discardForeignMetadata(ctx)
+				if errors.Is(err, errRestartToClearGroupName) {
+					log.Printf("%v", err)
+					os.Exit(1)
+				}
+				if err != nil {
+					return errors.Wrap(err, "drop stale InnoDB Cluster metadata")
+				}
+			}
+		}
 	}
 
 	metadataUpgradePending := false
-	if !dropped {
+	if !dropped && !joiningExisting {
 		present, err := localShell.metadataPresent(ctx)
 		if err != nil {
 			return err
@@ -691,18 +736,12 @@ func Bootstrap(ctx context.Context) error {
 			}
 		}
 	}
-	if !metadataUpgradePending {
+	if !metadataUpgradePending && !joiningExisting {
 		if err := localShell.configureInstance(ctx, configureOpts); err != nil {
 			return err
 		}
 		log.Printf("Instance (%s) configured to join to the InnoDB cluster", localShell.host)
 	}
-
-	peers, err := utils.Lookup(os.Getenv("SERVICE_NAME"))
-	if err != nil {
-		return errors.Wrap(err, "lookup")
-	}
-	log.Printf("peers: %v", sets.List(peers))
 
 	shell, err := connectToCluster(ctx, peers, mysqlshVer)
 	if err != nil {
@@ -932,4 +971,13 @@ func getSQLRunners(primary, replica string) (primarySQLRunner *sqlRunner, replic
 	}
 
 	return &sqlRunner{db: primaryDB}, &sqlRunner{db: localDB}, nil
+}
+
+// shouldDropForeignMetadata reports whether this pod should delete a schema
+// whose instances table does not contain the local server_uuid. That schema is
+// the donor copy after restore. After clone recovery the same check is true
+// until the primary's metadata insert is applied, but another peer already has
+// the cluster, so the copy must be kept.
+func shouldDropForeignMetadata(otherPeerHasCluster, lowestOrdinal bool) bool {
+	return !otherPeerHasCluster && lowestOrdinal
 }
