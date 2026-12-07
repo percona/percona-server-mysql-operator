@@ -276,12 +276,6 @@ func (m *mysqlsh) upgradeMetadata(ctx context.Context) error {
 	return nil
 }
 
-// discardForeignMetadata drops InnoDB Cluster metadata left by a backup when
-// this server is not one of the recorded members. Restore gives the pod a new
-// server_uuid, so mysqlsh 26.10 rejects configureInstance and
-// rebootClusterFromCompleteOutage ("instance does not belong to that metadata").
-// A real member keeps the schema so crash recovery can reboot it.
-// The bool reports whether the schema was dropped.
 func (m *mysqlsh) discardForeignMetadata(ctx context.Context) (bool, error) {
 	present, err := m.metadataPresent(ctx)
 	if err != nil || !present {
@@ -610,12 +604,8 @@ func Bootstrap(ctx context.Context) error {
 				return err
 			}
 			if metadataTooOldForShell(mysqlshVer, mdVer) {
-				log.Printf("Installed InnoDB Cluster metadata %s is older than mysqlsh %s supports", mdVer, mysqlshVer)
-				if uerr := localShell.upgradeMetadata(ctx); uerr != nil {
-					// Expected while Group Replication is down. Upgrade again once a primary is ONLINE.
-					log.Printf("WARNING: dba.upgradeMetadata() on the local instance failed: %v", uerr)
-					metadataUpgradePending = true
-				}
+				log.Printf("Installed InnoDB Cluster metadata %s is older than mysqlsh %s supports; skipping configureInstance", mdVer, mysqlshVer)
+				metadataUpgradePending = true
 			}
 		}
 	}
@@ -730,19 +720,6 @@ func Bootstrap(ctx context.Context) error {
 	}
 	log.Printf("Primary is %s", primary)
 
-	if metadataUpgradePending {
-		log.Printf("Upgrading InnoDB Cluster metadata on %s", shell.host)
-		if err := shell.upgradeMetadata(ctx); err != nil {
-			// Not fatal: addInstance/rejoin/reboot still accept metadata >= 2.0.0.
-			// Upgrade needs every member ONLINE and may also stop on outdated Routers.
-			log.Printf("WARNING: failed to upgrade InnoDB Cluster metadata: %v", err)
-		} else if err := localShell.configureInstance(ctx, configureOpts); err != nil {
-			return err
-		} else {
-			log.Printf("Instance (%s) configured after metadata upgrade", localShell.host)
-		}
-	}
-
 	member, ok := status.DefaultReplicaSet.Topology[fmt.Sprintf("%s:%d", localShell.host, 3306)]
 	if !ok {
 		recoveryMethod, err := getRecoveryMethod(ctx, primary, localShell.host)
@@ -792,6 +769,14 @@ func Bootstrap(ctx context.Context) error {
 	case innodbcluster.MemberStateUnreachable:
 		log.Printf("Instance (%s) is in InnoDB Cluster but its state is %s", localShell.host, member.MemberState)
 		os.Exit(1)
+	}
+
+	if metadataUpgradePending {
+		log.Printf("Upgrading InnoDB Cluster metadata on %s", shell.host)
+		if err := shell.upgradeMetadata(ctx); err != nil {
+			// Not fatal. rejoin and reboot still accept metadata >= 2.0.0.
+			log.Printf("WARNING: failed to upgrade InnoDB Cluster metadata: %v", err)
+		}
 	}
 
 	if err := updateGroupPeers(ctx, peers, mysqlshVer); err != nil {
