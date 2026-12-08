@@ -664,9 +664,7 @@ func instanceLabelQuery(uuid string) (string, error) {
 	return fmt.Sprintf("SELECT instance_name FROM mysql_innodb_cluster_metadata.instances WHERE mysql_server_uuid = '%s'", uuid), nil
 }
 
-// findLocalMemberByUUID looks the local instance up in the cluster metadata by
-// its server UUID. Any failure is logged and reported as not found, which keeps
-// the previous behaviour of adding the instance.
+// findLocalMemberByUUID looks the local instance up in the cluster metadata by its server UUID.
 func findLocalMemberByUUID(ctx context.Context, shell, localShell *mysqlsh, topology map[string]innodbcluster.Member) (innodbcluster.Member, bool) {
 	result, err := localShell.runSQL(ctx, "SELECT @@server_uuid AS uuid")
 	if err != nil || len(result.Rows) == 0 {
