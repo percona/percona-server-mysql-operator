@@ -36,4 +36,13 @@ start_mysqld \
 	--skip-networking
 
 cleanup_clusterset_meta
+
+# The PITR job replays binlogs that can write to the metadata schema, so it
+# drops the metadata itself once the replay is done.
+if [[ ${PITR_ENABLED} == "true" ]]; then
+	log "PITR restore, leaving InnoDB Cluster metadata to the PITR job"
+else
+	drop_cluster_metadata
+fi
+
 stop_mysqld

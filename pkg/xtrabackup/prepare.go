@@ -2,6 +2,7 @@ package xtrabackup
 
 import (
 	"fmt"
+	"strconv"
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -69,7 +70,7 @@ func PrepareJob(
 						),
 					},
 					Containers: []corev1.Container{
-						prepareContainer(cluster, storage),
+						prepareContainer(cluster, restore, storage),
 					},
 					Affinity:                  storage.Affinity,
 					TopologySpreadConstraints: storage.TopologySpreadConstraints,
@@ -125,6 +126,7 @@ func PrepareJob(
 
 func prepareContainer(
 	cluster *apiv1.PerconaServerMySQL,
+	restore *apiv1.PerconaServerMySQLRestore,
 	storage *apiv1.BackupStorageSpec,
 ) corev1.Container {
 	volumeMounts := []corev1.VolumeMount{
@@ -160,6 +162,10 @@ func prepareContainer(
 			{
 				Name:  "KEYRING_VAULT_PATH",
 				Value: fmt.Sprintf("%s/keyring_vault.cnf", vaultSecretMountPath),
+			},
+			{
+				Name:  "PITR_ENABLED",
+				Value: strconv.FormatBool(restore.Spec.PITR != nil),
 			},
 		},
 		VolumeMounts:             volumeMounts,
