@@ -1121,7 +1121,7 @@ func TestStatefulSetAdvertisedAddresses(t *testing.T) {
 		require.NotNil(t, vol)
 		require.NotNil(t, vol.ConfigMap)
 		assert.Equal(t, "cluster-mysql-advertised-addresses", vol.ConfigMap.Name)
-		assert.Equal(t, ptr.To(true), vol.ConfigMap.Optional)
+		assert.Equal(t, new(true), vol.ConfigMap.Optional)
 
 		c := mysqlContainer(t, sts)
 		mount := findMount(c)
