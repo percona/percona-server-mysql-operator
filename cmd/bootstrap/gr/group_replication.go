@@ -239,6 +239,13 @@ func updateGroupPeers(ctx context.Context, peers sets.Set[string], version *v.Ve
 	return nil
 }
 
+// setReplicaParallelWorkers persists replica_parallel_workers on the instance,
+// the same way configureInstance does for its applierWorkerThreads option.
+func (m *mysqlsh) setReplicaParallelWorkers(ctx context.Context, workers int32) error {
+	_, err := m.runSQL(ctx, fmt.Sprintf("SET PERSIST replica_parallel_workers = %d", workers))
+	return err
+}
+
 func (m *mysqlsh) configureInstance(ctx context.Context, opts *configureInstanceOpts) error {
 	var cmd string
 	if m.compareVersionWith("8.4") >= 0 {
@@ -261,6 +268,15 @@ func (m *mysqlsh) createCluster(ctx context.Context, opts *createClusterOpts) er
 			return errRebootClusterFromCompleteOutage
 		}
 		return errors.Wrap(err, "create InnoDB cluster")
+	}
+
+	return nil
+}
+
+func (m *mysqlsh) upgradeMetadata(ctx context.Context) error {
+	_, _, err := m.run(ctx, "dba.upgradeMetadata()")
+	if err != nil {
+		return errors.Wrap(err, "upgrade InnoDB cluster metadata")
 	}
 
 	return nil
@@ -461,10 +477,27 @@ func Bootstrap(ctx context.Context) error {
 	}
 
 	err = localShell.configureInstance(ctx, configureOpts)
-	if err != nil {
+	switch {
+	case err != nil && errNeedsMetadataUpgrade(err):
+		// The local instance has a stale copy of the metadata schema from when it was
+		// last a cluster member, and mysql-shell refuses configureInstance against it.
+		// We cannot upgrade the metadata just yet because it is not allowed in a standalone instance.
+		// So we upgrade the metadata on the primary and let the local instance catch up later using addInstance.
+		log.Printf("InnoDB Cluster metadata is older than mysql-shell %s requires, upgrading it on the primary", mysqlshVer)
+		if err := upgradeClusterMetadata(ctx, mysqlshVer); err != nil {
+			return errors.Wrap(err, "upgrade cluster metadata")
+		}
+		log.Printf("Metadata upgraded on the primary, skipping configureInstance for %s", localShell.host)
+
+		// Since we are skipping configureInstance, this needs to be done explicitly
+		if err := localShell.setReplicaParallelWorkers(ctx, configureOpts.applierWorkerThreads); err != nil {
+			return errors.Wrap(err, "set replica_parallel_workers")
+		}
+	case err != nil:
 		return err
+	default:
+		log.Printf("Instance (%s) configured to join to the InnoDB cluster", localShell.host)
 	}
-	log.Printf("Instance (%s) configured to join to the InnoDB cluster", localShell.host)
 
 	peers, err := utils.Lookup(os.Getenv("SERVICE_NAME"))
 	if err != nil {
@@ -655,4 +688,39 @@ func getSQLRunners(primary, replica string) (primarySQLRunner *sqlRunner, replic
 	}
 
 	return &sqlRunner{db: primaryDB}, &sqlRunner{db: localDB}, nil
+}
+
+func errNeedsMetadataUpgrade(err error) bool {
+	return strings.Contains(err.Error(), "Metadata version is not compatible")
+}
+
+// upgradeClusterMetadata runs dba.upgradeMetadata() against the cluster primary.
+// It can't run against the local instance, which isn't a group member yet.
+// It is a no-op if the metadata is already up to date.
+func upgradeClusterMetadata(ctx context.Context, version *v.Version) error {
+	peers, err := utils.Lookup(os.Getenv("SERVICE_NAME"))
+	if err != nil {
+		return errors.Wrap(err, "lookup")
+	}
+
+	shell, err := connectToCluster(ctx, peers, version)
+	if err != nil {
+		return errors.Wrap(err, "connect to cluster")
+	}
+
+	status, err := shell.clusterStatus(ctx)
+	if err != nil {
+		return errors.Wrap(err, "get cluster status")
+	}
+
+	if status.DefaultReplicaSet.Primary == "" {
+		return errors.New("cluster has no primary")
+	}
+
+	primary, err := newShell(status.DefaultReplicaSet.Primary, version)
+	if err != nil {
+		return errors.Wrap(err, "new shell for primary")
+	}
+
+	return primary.upgradeMetadata(ctx)
 }
