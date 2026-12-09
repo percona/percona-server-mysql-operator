@@ -307,7 +307,7 @@ func TestGetAdvertisedAddress(t *testing.T) {
 
 	t.Run("env unset returns fqdn", func(t *testing.T) {
 		t.Setenv("ADVERTISED_ADDRESS_DIR", "")
-		os.Unsetenv("ADVERTISED_ADDRESS_DIR")
+		os.Unsetenv("ADVERTISED_ADDRESS_DIR") //nolint:errcheck
 
 		got, err := GetAdvertisedAddress(fqdn)
 		require.NoError(t, err)

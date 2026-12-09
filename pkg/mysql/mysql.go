@@ -557,14 +557,6 @@ func PodService(cr *apiv1.PerconaServerMySQL, t corev1.ServiceType, podName stri
 		externalTrafficPolicy = expose.ExternalTrafficPolicy
 	}
 
-	publishUnready := false
-	if cr.AdvertisesExternalAddress() {
-		// With advertiseExternalAddress the Service address is the
-		// member's report_host, and MySQL Shell connects to it while the
-		// pod is still bootstrapping, i.e. before it is ready.
-		publishUnready = true
-	}
-
 	return &corev1.Service{
 		APIVersion:  "v1",
 		Kind:        "Service",
@@ -580,7 +572,10 @@ func PodService(cr *apiv1.PerconaServerMySQL, t corev1.ServiceType, podName stri
 			AllocateLoadBalancerNodePorts: allocateLoadBalancerNodePorts,
 			InternalTrafficPolicy:         expose.InternalTrafficPolicy,
 			ExternalTrafficPolicy:         externalTrafficPolicy,
-			PublishNotReadyAddresses:      publishUnready,
+			// With advertiseExternalAddress the Service address is the
+			// member's report_host, and MySQL Shell connects to it while the
+			// pod is still bootstrapping, i.e. before it is ready.
+			PublishNotReadyAddresses: cr.AdvertisesExternalAddress(),
 		},
 	}
 }
