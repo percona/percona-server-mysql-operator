@@ -22,30 +22,7 @@ const (
 	PurgeCommand       = "purge_binlogs"
 	PurgeAppName       = "binlog-purger"
 	PurgeContainerName = PurgeAppName
-	purgeOutputFile    = "purge-output.json"
-	terminationLogPath = "/dev/termination-log"
 )
-
-// purgeScript runs binlog_server, prints its output to the container logs and
-// stores the JSON response in the termination message, so the operator can
-// report the result without reading the pod logs.
-const purgeScript = `output_path=$1
-shift
-"$@" >"$output_path"
-rc=$?
-cat "$output_path"
-result=""
-while IFS= read -r line || [ -n "$line" ]; do
-	case "$line" in
-	'{'*) result=$line ;;
-	esac
-done <"$output_path"
-if [ -n "$result" ]; then
-	printf '%s' "$result" >` + terminationLogPath + `
-else
-	cat "$output_path" >` + terminationLogPath + `
-fi
-exit $rc`
 
 // PurgeConfigSecretName returns the name of the secret holding the binlog server
 // configuration used by the purge Job. The regular binlog server config secret
@@ -93,12 +70,8 @@ func PurgeJob(cr *apiv1.PerconaServerMySQL, spec *apiv1.BinlogServerSpec, initIm
 		Name:            PurgeContainerName,
 		Image:           spec.Image,
 		ImagePullPolicy: spec.ImagePullPolicy,
-		Command:         []string{"/bin/sh", "-c"},
+		Command:         []string{BinlogServerBinary},
 		Args: []string{
-			purgeScript,
-			PurgeAppName,
-			path.Join(BufferMountPath, purgeOutputFile),
-			BinlogServerBinary,
 			PurgeCommand,
 			path.Join(ConfigMountPath, ConfigKey),
 			upTo,
@@ -109,8 +82,9 @@ func PurgeJob(cr *apiv1.PerconaServerMySQL, spec *apiv1.BinlogServerSpec, initIm
 			{Name: ConfigVolumeName, MountPath: ConfigMountPath},
 			{Name: bufferVolumeName, MountPath: BufferMountPath},
 		},
-		TerminationMessagePath:   terminationLogPath,
-		TerminationMessagePolicy: corev1.TerminationMessageReadFile,
+		// If the purge fails, the tail of the output (containing the error
+		// reported by binlog_server) becomes the termination message.
+		TerminationMessagePolicy: corev1.TerminationMessageFallbackToLogsOnError,
 		SecurityContext:          spec.ContainerSecurityContext,
 		Resources:                spec.Resources,
 	}
@@ -211,16 +185,4 @@ func ParsePurgeResponse(output string) (*PurgeResponse, error) {
 	}
 
 	return nil, errors.Errorf("no JSON response found in output: %s", output)
-}
-
-// BinlogNames returns the names of the binary logs in the response.
-func (r *SearchResponse) BinlogNames() []string {
-	if r == nil {
-		return nil
-	}
-	names := make([]string, 0, len(r.Result))
-	for _, e := range r.Result {
-		names = append(names, e.Name)
-	}
-	return names
 }

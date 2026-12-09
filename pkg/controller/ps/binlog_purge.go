@@ -156,62 +156,29 @@ func (r *PerconaServerMySQLReconciler) reconcileBinlogPurge(ctx context.Context,
 			fmt.Sprintf("Purging binary logs up to %s in job %s", upTo, job.Name))
 	}
 
-	output, err := r.binlogPurgeJobOutput(ctx, job, finished.Type == batchv1.JobComplete)
+	if finished.Type == batchv1.JobComplete {
+		return r.finishBinlogPurge(ctx, cr, upTo, metav1.ConditionTrue, apiv1.BinlogPurgeReasonSucceeded,
+			fmt.Sprintf("Purged binary logs up to %s. See logs of job %s for details", upTo, job.Name))
+	}
+
+	output, err := r.binlogPurgeJobOutput(ctx, job)
 	if err != nil {
 		log.Error(err, "failed to get purge job output", "job", job.Name)
 	}
-	resp, parseErr := binlogserver.ParsePurgeResponse(output)
-
-	status, reason := metav1.ConditionFalse, apiv1.BinlogPurgeReasonFailed
-	var msg string
-	switch finished.Type {
-	case batchv1.JobComplete:
-		switch {
-		case parseErr != nil:
-			status, reason = metav1.ConditionTrue, apiv1.BinlogPurgeReasonSucceeded
-			msg = fmt.Sprintf("Purged binary logs up to %s. See logs of job %s for details", upTo, job.Name)
-		case resp.Status != "success":
-			msg = purgeErrorMessage(resp, output)
-		default:
-			status, reason = metav1.ConditionTrue, apiv1.BinlogPurgeReasonSucceeded
-			msg = purgeSuccessMessage(resp.BinlogNames(), upTo, job.Name)
-		}
-	case batchv1.JobFailed:
-		switch {
-		case parseErr == nil:
-			msg = purgeErrorMessage(resp, output)
-		case output != "":
-			msg = output
-		default:
-			msg = fmt.Sprintf("Purge job %s failed: %s", job.Name, finished.Message)
-		}
-	}
-
-	return r.finishBinlogPurge(ctx, cr, upTo, status, reason, msg)
+	return r.finishBinlogPurge(ctx, cr, upTo, metav1.ConditionFalse, apiv1.BinlogPurgeReasonFailed,
+		purgeErrorMessage(output, job.Name, finished.Message))
 }
 
-// purgeSuccessMessage summarizes purged binary logs. The full list is
-// available in the logs of the purge Job.
-func purgeSuccessMessage(purged []string, upTo, jobName string) string {
-	switch len(purged) {
-	case 0:
-		return fmt.Sprintf("No binary logs up to %s to purge. See logs of job %s for details", upTo, jobName)
-	case 1:
-		return fmt.Sprintf("Purged binary log %s. See logs of job %s for details", purged[0], jobName)
-	default:
-		return fmt.Sprintf("Purged %d binary logs (%s - %s). See logs of job %s for details",
-			len(purged), purged[0], purged[len(purged)-1], jobName)
-	}
-}
-
-func purgeErrorMessage(resp *binlogserver.PurgeResponse, output string) string {
-	if resp.Message != "" {
+// purgeErrorMessage returns the error reported by binlog_server. The output is
+// the tail of the purge container logs, which contains the JSON response.
+func purgeErrorMessage(output, jobName, jobMessage string) string {
+	if resp, err := binlogserver.ParsePurgeResponse(output); err == nil && resp.Message != "" {
 		return resp.Message
 	}
 	if output != "" {
 		return output
 	}
-	return fmt.Sprintf("purge finished with status %q", resp.Status)
+	return fmt.Sprintf("Purge job %s failed: %s", jobName, jobMessage)
 }
 
 // finishBinlogPurge cleans up after a purge and reports its result.
@@ -425,9 +392,10 @@ func (r *PerconaServerMySQLReconciler) deletePreviousBinlogPurgeJob(ctx context.
 	return false, nil
 }
 
-// binlogPurgeJobOutput returns the termination message of the purge container.
-// The purge container stores the JSON response of binlog_server there.
-func (r *PerconaServerMySQLReconciler) binlogPurgeJobOutput(ctx context.Context, job *batchv1.Job, succeeded bool) (string, error) {
+// binlogPurgeJobOutput returns the termination message of the failed purge
+// container. With the FallbackToLogsOnError policy it holds the tail of the
+// container logs, i.e. the error reported by binlog_server.
+func (r *PerconaServerMySQLReconciler) binlogPurgeJobOutput(ctx context.Context, job *batchv1.Job) (string, error) {
 	if job.Spec.Selector == nil {
 		return "", errors.New("job has no selector")
 	}
@@ -448,10 +416,7 @@ func (r *PerconaServerMySQLReconciler) binlogPurgeJobOutput(ctx context.Context,
 
 	for _, pod := range pods.Items {
 		for _, cs := range pod.Status.ContainerStatuses {
-			if cs.Name != binlogserver.PurgeContainerName || cs.State.Terminated == nil {
-				continue
-			}
-			if succeeded && cs.State.Terminated.ExitCode != 0 {
+			if cs.Name != binlogserver.PurgeContainerName || cs.State.Terminated == nil || cs.State.Terminated.ExitCode == 0 {
 				continue
 			}
 			return strings.TrimSpace(cs.State.Terminated.Message), nil
