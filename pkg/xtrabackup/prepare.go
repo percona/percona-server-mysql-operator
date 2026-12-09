@@ -158,6 +158,10 @@ func prepareContainer(
 			Name:  "KEYRING_VAULT_PATH",
 			Value: fmt.Sprintf("%s/keyring_vault.cnf", vaultSecretMountPath),
 		},
+		{
+			Name:  naming.EnvRestoredMarkerFile,
+			Value: naming.RestoredMarkerFile,
+		},
 	}
 	if restore.Spec.PITR != nil {
 		env = append(env, corev1.EnvVar{

@@ -72,6 +72,15 @@ const (
 
 const ClusterSetRecoveryFile = "/var/lib/mysql/clusterset-recovery"
 
+// RestoredMarkerFile is written by the restore prepare/PITR jobs after they drop
+// the donor InnoDB Cluster metadata. Bootstrap creates a new cluster only when it
+// is present. The jobs receive the path via EnvRestoredMarkerFile; the fallback in
+// build/lib/util.sh must match (see TestRestoredMarkerFileMatchesUtilSh).
+const (
+	RestoredMarkerFile    = "/var/lib/mysql/restored-without-innodb-metadata"
+	EnvRestoredMarkerFile = "RESTORED_MARKER_FILE"
+)
+
 func InternalHAProxyConfigMapName(clusterName string) string {
 	return "internal-haproxy-config-" + clusterName
 }

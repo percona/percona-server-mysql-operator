@@ -208,8 +208,8 @@ func LockExists(lockName string) (bool, error) {
 }
 
 // RestoredMarkerFile is written by the restore prepare/PITR jobs after they drop
-// the donor InnoDB Cluster metadata. Must match RESTORED_MARKER_FILE in build/lib/util.sh.
-const RestoredMarkerFile = "/var/lib/mysql/restored-without-innodb-metadata"
+// the donor InnoDB Cluster metadata.
+const RestoredMarkerFile = naming.RestoredMarkerFile
 
 // RestoredWithoutMetadata reports whether this datadir was restored from a
 // backup and its InnoDB Cluster metadata was dropped by the restore job.

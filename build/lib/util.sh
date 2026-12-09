@@ -153,8 +153,17 @@ stop_mysqld() {
 
 # Bootstrap creates a new InnoDB Cluster only when this marker is present and
 # the metadata schema is gone. Without the marker, missing metadata is handled
-# as a full cluster crash. Must match cmd/bootstrap/utils.RestoredMarkerFile.
-RESTORED_MARKER_FILE="${DATADIR}/restored-without-innodb-metadata"
+# as a full cluster crash. The operator passes the path from
+# pkg/naming.RestoredMarkerFile; the fallback is checked by a Go test.
+RESTORED_MARKER_FILE=${RESTORED_MARKER_FILE:-/var/lib/mysql/restored-without-innodb-metadata}
+
+write_restored_marker() {
+	touch "${RESTORED_MARKER_FILE}"
+	# Bootstrap runs as mysql and must be able to remove it.
+	chown mysql:mysql "${RESTORED_MARKER_FILE}" 2>/dev/null || true
+	chmod 0664 "${RESTORED_MARKER_FILE}" 2>/dev/null || true
+	log "Wrote restore marker ${RESTORED_MARKER_FILE}"
+}
 
 # A restored datadir keeps the donor InnoDB Cluster metadata and a persisted
 # group_replication_group_name, but the pod gets a new server_uuid. Bootstrap
@@ -172,5 +181,5 @@ drop_restored_innodb_metadata() {
 	# Ignore failure when the Group Replication plugin is not loaded.
 	mysql_exec "RESET PERSIST IF EXISTS group_replication_group_name;" \
 		|| log "WARNING: could not reset persisted group_replication_group_name"
-	touch "${RESTORED_MARKER_FILE}"
+	write_restored_marker
 }

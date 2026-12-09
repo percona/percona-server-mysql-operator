@@ -224,6 +224,10 @@ func restoreContainer(
 			Name:  "BINLOGS_PATH",
 			Value: path.Join(binlogsMountPath, binlogsFileName),
 		},
+		{
+			Name:  naming.EnvRestoredMarkerFile,
+			Value: naming.RestoredMarkerFile,
+		},
 	}
 
 	if _, ok := restore.Annotations["percona.com/pitr-sleep-forever"]; ok {

@@ -548,6 +548,15 @@ func Bootstrap(ctx context.Context) error {
 		return err
 	}
 	if present {
+		// A marker next to existing metadata is stale (e.g. a previous removal
+		// failed). Drop it so it can never unlock cluster creation later.
+		if restored, err := utils.RestoredWithoutMetadata(); err == nil && restored {
+			log.Printf("InnoDB Cluster metadata is present; removing stale %s", utils.RestoredMarkerFile)
+			if err := utils.RemoveRestoredMarker(); err != nil {
+				log.Printf("WARNING: failed to remove %s: %v", utils.RestoredMarkerFile, err)
+			}
+		}
+
 		mdVer, err := localShell.installedMetadataVersion(ctx)
 		if err != nil {
 			return err
