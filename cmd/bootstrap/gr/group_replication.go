@@ -486,8 +486,25 @@ func Bootstrap(ctx context.Context) error {
 		// So we upgrade the metadata on the primary and let the local instance catch up later using addInstance.
 		log.Printf("InnoDB Cluster metadata is older than mysql-shell %s requires, upgrading it on the primary", mysqlshVer)
 		if err := upgradeClusterMetadata(ctx, mysqlshVer); err != nil {
+			// Return early if the error is not due to the cluster being unreachable.
+			// Otherwise we handle this case explicitly below.
 			if !errors.Is(err, errClusterUnreachable) {
 				return errors.Wrap(err, "upgrade cluster metadata")
+			}
+
+			// In manual mode, we need to check first if the cluster was ever configured,
+			// otherwise full cluster crash recovery will fail.
+			if os.Getenv("BOOTSTRAP_MODE") == string(apiv1.BootstrapModeManual) {
+				if grConfigured, err := isGRConfigured(ctx, localShell); err != nil {
+					log.Printf("WARNING: failed to check if GR is configured: %v", err)
+				} else if !grConfigured {
+					// Since we are skipping configureInstance, this needs to be done explicitly
+					if err := localShell.setReplicaParallelWorkers(ctx, configureOpts.applierWorkerThreads); err != nil {
+						return errors.Wrap(err, "set replica_parallel_workers")
+					}
+					log.Printf("Manual bootstrap mode: skipping cluster creation")
+					return nil
+				}
 			}
 
 			// Cluster is not reachable, there is no way to upgrade metadata.
