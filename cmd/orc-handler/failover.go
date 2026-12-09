@@ -80,27 +80,16 @@ func runFailover(ctx context.Context, args []string) error {
 			return nil
 		}
 
-		remaining, started, err := budget(g, *source, *timeout)
+		remaining, err := budget(g, *source, *timeout)
 		if err != nil {
 			return err
-		}
-
-		if started {
-			// The first attempt is the moment the cluster lost its primary, and
-			// the wait that follows should not be a surprise at its end.
-			if notifyErr := notify(ctx, g, *source, corev1.EventTypeNormal, naming.EventFailoverWaiting,
-				"Recovering the transactions stranded on %s before a replica is promoted. The cluster has no"+
-					" writable primary until that is done, for up to %s; then the %s policy applies.",
-				*source, *timeout, policy); notifyErr != nil {
-				log.Error(notifyErr, "failed to record the waiting failover event", "source", *source)
-			}
 		}
 
 		stopSeen := g.keepSeen(ctx, *source)
 		if remaining <= 0 {
 			err = timedOut(ctx, g, *source, *target, *timeout, policy)
 		} else {
-			err = failover(ctx, *source, *target, remaining)
+			err = failover(ctx, g, *source, *target, remaining, policy)
 		}
 		stopSeen()
 
@@ -234,16 +223,15 @@ func retry(ctx context.Context, wait time.Duration, fn func() error) error {
 	}
 }
 
-// budget returns what is left of the timeout for this source, and whether
-// this attempt is the one that started the clock. It is measured from the
-// first attempt rather than per attempt.
-func budget(g *gate, source string, timeout time.Duration) (time.Duration, bool, error) {
-	start, started, err := g.markSeen(source)
+// budget returns what is left of the timeout for this source. It is measured
+// from the first attempt rather than per attempt.
+func budget(g *gate, source string, timeout time.Duration) (time.Duration, error) {
+	start, _, err := g.markSeen(source)
 	if err != nil {
-		return 0, false, err
+		return 0, err
 	}
 
-	return timeout - time.Since(start), started, nil
+	return timeout - time.Since(start), nil
 }
 
 // timedOut applies the configured policy once the whole budget is spent.
@@ -269,6 +257,10 @@ func timedOut(ctx context.Context, g *gate, source, target string, timeout time.
 	if candidate == nil {
 		log.Info("Source has no replicas, nothing to promote", "source", source)
 		return nil
+	}
+
+	if _, err := g.recordCandidate(source, candidate.Hostname); err != nil {
+		log.Error(err, "failed to record the promotion candidate", "source", source)
 	}
 
 	if err := probeSource(ctx, c, source, candidate.Hostname); err != nil {
@@ -342,7 +334,7 @@ func guardedFailover(ctx context.Context, g *gate, source, uid string, do func(c
 	return nil
 }
 
-func failover(ctx context.Context, source, target string, timeout time.Duration) error {
+func failover(ctx context.Context, g *gate, source, target string, timeout time.Duration, policy apiv1.FailoverPolicy) error {
 	log := log.WithName("failover")
 
 	c, orcPod, candidate, others, err := candidateFor(ctx, source, target)
@@ -352,6 +344,20 @@ func failover(ctx context.Context, source, target string, timeout time.Duration)
 	if candidate == nil {
 		log.Info("Source has no replicas, nothing to apply", "source", source)
 		return nil
+	}
+
+	// The first attempt to get this far is when the wait becomes visible, and
+	// it should not be a surprise at its end. A later attempt that picks
+	// another replica reports it too.
+	picked, err := g.recordCandidate(source, candidate.Hostname)
+	if err != nil {
+		log.Error(err, "failed to record the promotion candidate", "source", source)
+	}
+	if picked {
+		c.event(ctx, corev1.EventTypeNormal, naming.EventFailoverWaiting,
+			"Recovering the transactions stranded on %s onto %s before it is promoted. The cluster has no"+
+				" writable primary until that is done, for up to %s; then the %s policy applies.",
+			source, candidate.Hostname, timeout.Round(time.Second), policy)
 	}
 
 	if err := waitForSourcePod(ctx, c, source, min(orchestrator.SourcePodWait, timeout)); err != nil {

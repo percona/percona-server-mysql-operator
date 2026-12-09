@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -31,7 +32,23 @@ func TestFailovers(t *testing.T) {
 
 		require.NoError(t, err)
 		require.Len(t, got, 1)
-		assert.True(t, first.Equal(got[source]), "want %s, got %s", first, got[source])
+		assert.True(t, first.Equal(got[source].first), "want %s, got %s", first, got[source].first)
+		assert.Empty(t, got[source].candidate)
+	})
+
+	t.Run("lists the candidate once an attempt picked one", func(t *testing.T) {
+		g := testGate(t)
+		first, _, err := g.markSeen(source)
+		require.NoError(t, err)
+		_, err = g.recordCandidate(source, "cluster1-mysql-2")
+		require.NoError(t, err)
+
+		got, err := g.failovers()
+
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+		assert.True(t, first.Equal(got[source].first), "want %s, got %s", first, got[source].first)
+		assert.Equal(t, "cluster1-mysql-2", got[source].candidate)
 	})
 
 	t.Run("leaves out a mark gone idle", func(t *testing.T) {
@@ -70,5 +87,57 @@ func TestFailovers(t *testing.T) {
 
 		require.NoError(t, err)
 		assert.Empty(t, got)
+	})
+}
+
+func TestRecordCandidate(t *testing.T) {
+	t.Run("reports the first and a changed candidate", func(t *testing.T) {
+		g := testGate(t)
+		first, _, err := g.markSeen(source)
+		require.NoError(t, err)
+
+		for _, step := range []struct {
+			candidate string
+			changed   bool
+		}{
+			{"cluster1-mysql-1", true},
+			{"cluster1-mysql-1", false},
+			{"cluster1-mysql-2", true},
+		} {
+			changed, err := g.recordCandidate(source, step.candidate)
+			require.NoError(t, err)
+			assert.Equal(t, step.changed, changed, "candidate %s", step.candidate)
+		}
+
+		at, ok, err := g.firstSeen(source)
+		require.NoError(t, err)
+		require.True(t, ok)
+		assert.True(t, first.Equal(at), "the candidate must not move the clock: want %s, got %s", first, at)
+	})
+
+	t.Run("does not revive a cleared mark", func(t *testing.T) {
+		g := testGate(t)
+		markSeen(t, g, source)
+		require.NoError(t, g.clearSeen(source))
+
+		changed, err := g.recordCandidate(source, "cluster1-mysql-1")
+
+		require.NoError(t, err)
+		assert.False(t, changed)
+		_, err = os.Stat(filepath.Join(g.dir, seenDir, source))
+		assert.True(t, os.IsNotExist(err), "want no mark, got %v", err)
+	})
+
+	t.Run("leaves no temporary files behind", func(t *testing.T) {
+		g := testGate(t)
+		markSeen(t, g, source)
+		_, err := g.recordCandidate(source, "cluster1-mysql-1")
+		require.NoError(t, err)
+
+		entries, err := os.ReadDir(g.dir)
+		require.NoError(t, err)
+		for _, e := range entries {
+			assert.False(t, strings.HasPrefix(e.Name(), ".mark-"), "left behind %s", e.Name())
+		}
 	})
 }

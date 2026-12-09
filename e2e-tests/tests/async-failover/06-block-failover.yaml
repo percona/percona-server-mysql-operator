@@ -92,6 +92,35 @@ commands:
           exit 1
       fi
 
+      # The first attempt names the replica it picked, in the condition and in
+      # the event. Both carry the host name orchestrator knows, the pod's FQDN.
+      retry=0
+      until kubectl -n "${NAMESPACE}" get ps "${cluster}" \
+          -o jsonpath='{.status.conditions[?(@.type=="FailoverInProgress")].message}' \
+          | grep -qE "before ${cluster}-mysql-[0-9]+[.a-z0-9-]* is promoted"; do
+          if [[ ${retry} -ge 30 ]]; then
+              echo "FailoverInProgress never named the candidate"
+              kubectl -n "${NAMESPACE}" get ps "${cluster}" -o jsonpath='{.status.conditions}'
+              exit 1
+          fi
+          sleep 2
+          retry=$((retry + 1))
+      done
+      candidate=$(kubectl -n "${NAMESPACE}" get ps "${cluster}" \
+          -o jsonpath='{.status.conditions[?(@.type=="FailoverInProgress")].message}' \
+          | grep -oE "before ${cluster}-mysql-[0-9]+" | awk '{print $2}')
+      if [[ ${candidate} == "${primary_before}" ]]; then
+          echo "FailoverInProgress names the dead primary ${candidate} as the candidate"
+          exit 1
+      fi
+      if ! kubectl -n "${NAMESPACE}" get events \
+          --field-selector "reason=FailoverWaiting,involvedObject.name=${cluster}" \
+          -o jsonpath='{.items[*].message}' | grep -qE "stranded on ${primary_before}[.a-z0-9-]* onto ${candidate}[. ]"; then
+          echo "no FailoverWaiting event names ${candidate}"
+          kubectl -n "${NAMESPACE}" get events --field-selector "involvedObject.name=${cluster}"
+          exit 1
+      fi
+
       # The hook waits the whole budget for the pod to come back, then the
       # next attempt finds the budget spent and aborts.
       retry=0

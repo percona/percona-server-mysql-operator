@@ -13,9 +13,9 @@ import (
 )
 
 // runFailovers prints every source whose failover the hook is still timing,
-// one per line, with the moment its failure was first seen. The operator
-// reads it to tell a failover that is still within its timeout from one that
-// gave up.
+// one per line, with the moment its failure was first seen and, once an
+// attempt picked one, the replica it promotes. The operator reads it to tell a
+// failover that is still within its timeout from one that gave up.
 func runFailovers(_ context.Context, _ []string) error {
 	seen, err := newGate().failovers()
 	if err != nil {
@@ -23,15 +23,19 @@ func runFailovers(_ context.Context, _ []string) error {
 	}
 
 	for _, source := range slices.Sorted(maps.Keys(seen)) {
-		fmt.Println(source, seen[source].Format(time.RFC3339Nano))
+		line := source + " " + seen[source].first.Format(time.RFC3339Nano)
+		if seen[source].candidate != "" {
+			line += " " + seen[source].candidate
+		}
+		fmt.Println(line)
 	}
 
 	return nil
 }
 
-// failovers returns when the failure of each source was first seen. It runs
-// beside the hook, so it leaves stale marks for the hook to clear.
-func (g *gate) failovers() (map[string]time.Time, error) {
+// failovers returns the mark of each source being timed. It runs beside the
+// hook, so it leaves stale marks for the hook to clear.
+func (g *gate) failovers() (map[string]seenMark, error) {
 	dir := filepath.Join(g.dir, seenDir)
 
 	entries, err := os.ReadDir(dir)
@@ -42,14 +46,14 @@ func (g *gate) failovers() (map[string]time.Time, error) {
 		return nil, errors.Wrapf(err, "read %s", dir)
 	}
 
-	seen := make(map[string]time.Time, len(entries))
+	seen := make(map[string]seenMark, len(entries))
 	for _, e := range entries {
-		first, ok, _, err := g.readSeen(e.Name())
+		mark, ok, _, err := g.readSeen(e.Name())
 		if err != nil {
 			return nil, err
 		}
 		if ok {
-			seen[e.Name()] = first
+			seen[e.Name()] = mark
 		}
 	}
 

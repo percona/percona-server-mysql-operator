@@ -90,7 +90,7 @@ func (r *PerconaServerMySQLReconciler) reconcileAsyncFailover(ctx context.Contex
 
 	obs.primary = primary
 	if reportsFailoverProgress(cr) && !hasWritablePrimary(primary) && !isSwitchover(primary) {
-		obs.firstSeen, obs.seenKnown = r.failoverFirstSeen(ctx, cr, primary.Key.Hostname)
+		obs.failover, obs.seenKnown = r.failoverOf(ctx, cr, primary.Key.Hostname)
 	}
 
 	return r.reconcileFailoverConditions(ctx, cr, obs)
@@ -110,22 +110,22 @@ func isSwitchover(primary *orchestrator.Instance) bool {
 type failoverObservation struct {
 	// primary is nil when orchestrator could not tell it.
 	primary *orchestrator.Instance
-	// firstSeen is when the hook first saw the primary fail, zero when it is
-	// not timing a failover of it.
-	firstSeen time.Time
+	// failover is what the hook reports about the primary's failover; its
+	// FirstSeen is zero when the hook is not timing one.
+	failover orchestrator.Failover
 	// seenKnown is false when the hook's timing could not be read.
 	seenKnown bool
 }
 
-// failoverFirstSeen returns when the hook first saw source fail. Only the raft
-// leader runs the hook, and its mark is the clock the hook goes by.
-func (r *PerconaServerMySQLReconciler) failoverFirstSeen(ctx context.Context, cr *apiv1.PerconaServerMySQL, source string) (time.Time, bool) {
-	log := logf.FromContext(ctx).WithName("failoverFirstSeen")
+// failoverOf returns what the hook reports about the failover of source. Only
+// the raft leader runs the hook, and its mark is the clock the hook goes by.
+func (r *PerconaServerMySQLReconciler) failoverOf(ctx context.Context, cr *apiv1.PerconaServerMySQL, source string) (orchestrator.Failover, bool) {
+	log := logf.FromContext(ctx).WithName("failoverOf")
 
 	pods, err := k8s.PodsByLabels(ctx, r.Client, orchestrator.MatchLabels(cr), cr.Namespace)
 	if err != nil {
 		log.V(1).Info("Could not list the orchestrator pods", "error", err.Error())
-		return time.Time{}, false
+		return orchestrator.Failover{}, false
 	}
 
 	// a pod on a lost node stays Running for minutes, and each exec into it
@@ -137,16 +137,16 @@ func (r *PerconaServerMySQLReconciler) failoverFirstSeen(ctx context.Context, cr
 	leader, err := orchestratorRaftLeader(ctx, r.ClientCmd, pods)
 	if err != nil || leader == nil {
 		log.V(1).Info("Could not find the orchestrator raft leader", "error", err)
-		return time.Time{}, false
+		return orchestrator.Failover{}, false
 	}
 
-	seen, err := orchestrator.Failovers(ctx, r.ClientCmd, leader)
+	failovers, err := orchestrator.Failovers(ctx, r.ClientCmd, leader)
 	if err != nil {
 		log.V(1).Info("Could not read the failover timing", "pod", leader.Name, "error", err.Error())
-		return time.Time{}, false
+		return orchestrator.Failover{}, false
 	}
 
-	return seen[source], true
+	return failovers[source], true
 }
 
 func (r *PerconaServerMySQLReconciler) reconcileFailoverConditions(ctx context.Context, cr *apiv1.PerconaServerMySQL, obs failoverObservation) error {
@@ -275,7 +275,7 @@ func setFailoverConditions(conds *[]metav1.Condition, generation int64, spec *ap
 		return
 	}
 
-	if obs.firstSeen.IsZero() {
+	if obs.failover.FirstSeen.IsZero() {
 		// orchestrator has yet to run the hook, or runs no hook that waits; an
 		// abort seen before stays one until a primary is writable again
 		if pw := meta.FindStatusCondition(*conds, apiv1.ConditionPrimaryWritable); pw != nil && pw.Reason == reasonFailoverAborted {
@@ -291,7 +291,7 @@ func setFailoverConditions(conds *[]metav1.Condition, generation int64, spec *ap
 		return
 	}
 
-	deadline := obs.firstSeen.Add(spec.TimeoutDuration())
+	deadline := obs.failover.FirstSeen.Add(spec.TimeoutDuration())
 
 	// the timeout ends in a promotion under Force, not an abort; under Abort an
 	// attempt started before the deadline may still succeed for a while after it
@@ -312,10 +312,20 @@ func setFailoverConditions(conds *[]metav1.Condition, generation int64, spec *ap
 		Status:             metav1.ConditionTrue,
 		Reason:             reasonRecovering,
 		ObservedGeneration: generation,
-		Message: fmt.Sprintf("Recovering the transactions stranded on %s before a replica is promoted."+
+		Message: fmt.Sprintf("Recovering the transactions stranded on %s before %s is promoted."+
 			" The cluster has no writable primary until that is done or until %s, when the %s policy applies.",
-			primary.Key.Hostname, deadline.UTC().Format(time.RFC3339), spec.OnTimeout),
+			primary.Key.Hostname, promotedReplica(obs.failover), deadline.UTC().Format(time.RFC3339), spec.OnTimeout),
 	})
+}
+
+// promotedReplica names the replica the hook picked, which it has not done
+// before its first attempt resolves one.
+func promotedReplica(f orchestrator.Failover) string {
+	if f.Candidate == "" {
+		return "a replica"
+	}
+
+	return f.Candidate
 }
 
 func setFailoverAborted(conds *[]metav1.Condition, writable metav1.Condition) {

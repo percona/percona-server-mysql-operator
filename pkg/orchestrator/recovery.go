@@ -124,9 +124,18 @@ func parseClaims(out string) []string {
 	return uids
 }
 
-// Failovers returns when the failure of each source whose failover timeout is
-// still running on the orchestrator in pod was first seen.
-func Failovers(ctx context.Context, cliCmd clientcmd.Client, pod *corev1.Pod) (map[string]time.Time, error) {
+// Failover is what the pre-failover hook reports about a source it is timing.
+type Failover struct {
+	// FirstSeen is when the hook first saw the source fail.
+	FirstSeen time.Time
+	// Candidate is the replica the latest attempt picked to promote, empty
+	// until one got that far.
+	Candidate string
+}
+
+// Failovers returns the failovers whose timeout is still running on the
+// orchestrator in pod, by source.
+func Failovers(ctx context.Context, cliCmd clientcmd.Client, pod *corev1.Pod) (map[string]Failover, error) {
 	var outb, errb bytes.Buffer
 	c := []string{handlerBinary, "failovers"}
 	if err := cliCmd.Exec(ctx, pod, AppName, c, nil, &outb, &errb, false); err != nil {
@@ -136,25 +145,28 @@ func Failovers(ctx context.Context, cliCmd clientcmd.Client, pod *corev1.Pod) (m
 	return parseFailovers(outb.String())
 }
 
-func parseFailovers(out string) (map[string]time.Time, error) {
-	seen := make(map[string]time.Time)
+func parseFailovers(out string) (map[string]Failover, error) {
+	failovers := make(map[string]Failover)
 	for line := range strings.SplitSeq(out, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
 			continue
 		}
-
-		source, value, ok := strings.Cut(line, " ")
-		if !ok {
+		if len(fields) > 3 || len(fields) < 2 {
 			return nil, errors.Errorf("unexpected line %q", line)
 		}
 
-		first, err := time.Parse(time.RFC3339Nano, value)
+		first, err := time.Parse(time.RFC3339Nano, fields[1])
 		if err != nil {
-			return nil, errors.Wrapf(err, "parse first seen of %s", source)
+			return nil, errors.Wrapf(err, "parse first seen of %s", fields[0])
 		}
-		seen[source] = first
+
+		f := Failover{FirstSeen: first}
+		if len(fields) == 3 {
+			f.Candidate = fields[2]
+		}
+		failovers[fields[0]] = f
 	}
 
-	return seen, nil
+	return failovers, nil
 }

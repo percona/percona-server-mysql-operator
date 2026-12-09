@@ -78,7 +78,7 @@ func TestSetFailoverConditions(t *testing.T) {
 		},
 		"writable primary ends the failover": {
 			existing: []metav1.Condition{recovering},
-			obs:      failoverObservation{primary: writable, firstSeen: now.Add(-time.Minute), seenKnown: true},
+			obs:      failoverObservation{primary: writable, failover: orchestrator.Failover{FirstSeen: now.Add(-time.Minute)}, seenKnown: true},
 			want:     want{writable: metav1.ConditionTrue, reason: reasonPrimaryWritable},
 		},
 		"orchestrator cannot tell the primary": {
@@ -98,20 +98,20 @@ func TestSetFailoverConditions(t *testing.T) {
 			want: want{writable: metav1.ConditionTrue, reason: reasonPrimaryWritable},
 		},
 		"within the timeout": {
-			obs:  failoverObservation{primary: dead, firstSeen: now.Add(-59 * time.Minute), seenKnown: true},
+			obs:  failoverObservation{primary: dead, failover: orchestrator.Failover{FirstSeen: now.Add(-59 * time.Minute)}, seenKnown: true},
 			want: want{writable: metav1.ConditionFalse, reason: reasonRecovering, inProgress: metav1.ConditionTrue},
 		},
 		"past the timeout while the last attempt may still succeed": {
-			obs:  failoverObservation{primary: dead, firstSeen: now.Add(-time.Hour - 2*time.Minute), seenKnown: true},
+			obs:  failoverObservation{primary: dead, failover: orchestrator.Failover{FirstSeen: now.Add(-time.Hour - 2*time.Minute)}, seenKnown: true},
 			want: want{writable: metav1.ConditionFalse, reason: reasonRecovering, inProgress: metav1.ConditionTrue},
 		},
 		"past the timeout and the last attempt": {
 			existing: []metav1.Condition{recovering},
-			obs:      failoverObservation{primary: dead, firstSeen: now.Add(-time.Hour - 3*time.Minute), seenKnown: true},
+			obs:      failoverObservation{primary: dead, failover: orchestrator.Failover{FirstSeen: now.Add(-time.Hour - 3*time.Minute)}, seenKnown: true},
 			want:     want{writable: metav1.ConditionFalse, reason: reasonFailoverAborted},
 		},
 		"past the timeout with a policy that promotes anyway": {
-			obs:       failoverObservation{primary: dead, firstSeen: now.Add(-2 * time.Hour), seenKnown: true},
+			obs:       failoverObservation{primary: dead, failover: orchestrator.Failover{FirstSeen: now.Add(-2 * time.Hour)}, seenKnown: true},
 			onTimeout: apiv1.FailoverPolicyForce,
 			want:      want{writable: metav1.ConditionFalse, reason: reasonRecovering, inProgress: metav1.ConditionTrue},
 		},
@@ -136,7 +136,7 @@ func TestSetFailoverConditions(t *testing.T) {
 		},
 		"readable timing replaces unknown": {
 			existing: []metav1.Condition{unknown},
-			obs:      failoverObservation{primary: dead, firstSeen: now.Add(-time.Minute), seenKnown: true},
+			obs:      failoverObservation{primary: dead, failover: orchestrator.Failover{FirstSeen: now.Add(-time.Minute)}, seenKnown: true},
 			want:     want{writable: metav1.ConditionFalse, reason: reasonRecovering, inProgress: metav1.ConditionTrue},
 		},
 		"drops the condition it replaces": {
@@ -177,18 +177,36 @@ func TestSetFailoverConditionsNamesTheDeadline(t *testing.T) {
 	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
 	spec := &apiv1.FailoverSpec{}
 	spec.SetDefaults()
-	var conds []metav1.Condition
 
-	setFailoverConditions(&conds, 1, spec, failoverObservation{
-		primary:   &orchestrator.Instance{Key: orchestrator.InstanceKey{Hostname: "cluster1-mysql-0"}, Alias: "cluster1-mysql-0"},
-		firstSeen: now.Add(-10 * time.Minute),
-		seenKnown: true,
-	}, now)
+	tests := map[string]struct {
+		candidate string
+		want      string
+	}{
+		"before an attempt picked a candidate": {
+			want: "Recovering the transactions stranded on cluster1-mysql-0 before a replica is promoted." +
+				" The cluster has no writable primary until that is done or until 2026-12-09T12:50:00Z, when the Abort policy applies.",
+		},
+		"names the candidate": {
+			candidate: "cluster1-mysql-2",
+			want: "Recovering the transactions stranded on cluster1-mysql-0 before cluster1-mysql-2 is promoted." +
+				" The cluster has no writable primary until that is done or until 2026-12-09T12:50:00Z, when the Abort policy applies.",
+		},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			var conds []metav1.Condition
 
-	fip := meta.FindStatusCondition(conds, apiv1.ConditionFailoverInProgress)
-	require.NotNil(t, fip)
-	assert.Equal(t, "Recovering the transactions stranded on cluster1-mysql-0 before a replica is promoted."+
-		" The cluster has no writable primary until that is done or until 2026-12-09T12:50:00Z, when the Abort policy applies.", fip.Message)
+			setFailoverConditions(&conds, 1, spec, failoverObservation{
+				primary:   &orchestrator.Instance{Key: orchestrator.InstanceKey{Hostname: "cluster1-mysql-0"}, Alias: "cluster1-mysql-0"},
+				failover:  orchestrator.Failover{FirstSeen: now.Add(-10 * time.Minute), Candidate: tt.candidate},
+				seenKnown: true,
+			}, now)
+
+			fip := meta.FindStatusCondition(conds, apiv1.ConditionFailoverInProgress)
+			require.NotNil(t, fip)
+			assert.Equal(t, tt.want, fip.Message)
+		})
+	}
 }
 
 func TestFailoverConditionsBefore140(t *testing.T) {
@@ -840,7 +858,7 @@ func TestReplicationLagCondition(t *testing.T) {
 
 // Only the leader runs the hook, so only its mark is the hook's clock; a pod
 // that is not ready is never asked.
-func TestFailoverFirstSeenReadsTheLeader(t *testing.T) {
+func TestFailoverOfReadsTheLeader(t *testing.T) {
 	cr, err := readDefaultCR("async-failover", "leader")
 	require.NoError(t, err)
 
@@ -869,7 +887,7 @@ func TestFailoverFirstSeenReadsTheLeader(t *testing.T) {
 		{cmd: orcURL("api/raft-state"), stdout: leader},
 		{
 			cmd:    []string{"/opt/percona/orc-handler", "failovers"},
-			stdout: []byte("leader-mysql-0 " + first.Format(time.RFC3339Nano) + "\n"),
+			stdout: []byte("leader-mysql-0 " + first.Format(time.RFC3339Nano) + " leader-mysql-2\n"),
 		},
 	}}
 	r := &PerconaServerMySQLReconciler{
@@ -878,8 +896,9 @@ func TestFailoverFirstSeenReadsTheLeader(t *testing.T) {
 		ClientCmd: fc,
 	}
 
-	got, known := r.failoverFirstSeen(t.Context(), cr, "leader-mysql-0")
+	got, known := r.failoverOf(t.Context(), cr, "leader-mysql-0")
 	require.True(t, known)
-	assert.True(t, first.Equal(got))
+	assert.True(t, first.Equal(got.FirstSeen))
+	assert.Equal(t, "leader-mysql-2", got.Candidate)
 	assert.Equal(t, len(fc.scripts), fc.execCount)
 }
