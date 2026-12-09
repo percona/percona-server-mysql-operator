@@ -280,15 +280,25 @@ func WaitForMySQLReadyState() error {
 		return errors.New("env var MYSQL_STATE_FILE is required")
 	}
 
+	return waitForMySQLReadyState(stateFilePath, time.Second)
+}
+
+// waitForMySQLReadyState polls the state file until MySQL reports ready.
+// A missing file means MySQL hasn't started yet, not an error: the entrypoint
+// can wait before starting MySQL and the state monitor (for example, for the
+// pod's advertised address), and this runs as the startup probe, which allows
+// a single failure, so failing here would restart the container while it is
+// still waiting.
+func waitForMySQLReadyState(stateFilePath string, interval time.Duration) error {
 	for {
 		mysqlState, err := os.ReadFile(stateFilePath)
-		if err != nil {
+		if err != nil && !os.IsNotExist(err) {
 			return errors.Wrap(err, "read mysql state")
 		}
-		if string(mysqlState) == string(state.MySQLReady) {
+		if err == nil && string(mysqlState) == string(state.MySQLReady) {
 			return nil
 		}
-		time.Sleep(time.Second)
+		time.Sleep(interval)
 	}
 }
 

@@ -266,20 +266,28 @@ func (m *mysqlsh) createCluster(ctx context.Context, opts *createClusterOpts) er
 	return nil
 }
 
+// addInstanceCmd builds the addInstance call. localAddress is added only when
+// non-empty.
 func addInstanceCmd(
 	clusterName,
 	instanceDef string,
 	method innodbcluster.RecoveryMethod,
 	shellAtLeast84 bool,
+	localAddress string,
 ) string {
 	progress := "'waitRecovery': 2"
 	if shellAtLeast84 {
 		progress = "'recoveryProgress': 1"
 	}
 
+	extra := ""
+	if localAddress != "" {
+		extra = fmt.Sprintf(", 'localAddress': '%s'", localAddress)
+	}
+
 	return fmt.Sprintf(
-		"dba.getCluster('%s').addInstance('%s', {'recoveryMethod': '%s', %s})",
-		clusterName, instanceDef, method, progress,
+		"dba.getCluster('%s').addInstance('%s', {'recoveryMethod': '%s', %s%s})",
+		clusterName, instanceDef, method, progress, extra,
 	)
 }
 
@@ -287,8 +295,9 @@ func (m *mysqlsh) addInstance(
 	ctx context.Context,
 	instanceDef string,
 	method innodbcluster.RecoveryMethod,
+	localAddress string,
 ) error {
-	cmd := addInstanceCmd(m.clusterName, instanceDef, method, m.compareVersionWith("8.4") >= 0)
+	cmd := addInstanceCmd(m.clusterName, instanceDef, method, m.compareVersionWith("8.4") >= 0, localAddress)
 	if _, _, err := m.run(ctx, cmd); err != nil {
 		return errors.Wrap(err, "add instance")
 	}
@@ -475,6 +484,20 @@ func Bootstrap(ctx context.Context) error {
 		return errors.Wrap(err, "get advertised address")
 	}
 
+	// When report_host is not the internal name, keep Group Replication
+	// traffic on the internal name instead of letting it follow report_host.
+	// localAddress defaults to report_host, but Group Replication only starts
+	// if localAddress resolves to an IP on one of the pod's own interfaces.
+	grLocal := ""
+	if advertised != localShell.host {
+		opts, err := getCreateClusterOpts(myCnf)
+		if err != nil {
+			return errors.Wrap(err, "get createCluster options")
+		}
+		grLocal = grLocalAddress(localShell.host, opts.communicationStack)
+		log.Printf("Instance announces %s, Group Replication local address is %s", advertised, grLocal)
+	}
+
 	peers, err := utils.Lookup(os.Getenv("SERVICE_NAME"))
 	if err != nil {
 		return errors.Wrap(err, "lookup")
@@ -499,6 +522,22 @@ func Bootstrap(ctx context.Context) error {
 					os.Exit(1)
 				}
 
+				// In manual mode the cluster is created from outside, by the
+				// ClusterSet's createReplicaCluster, which doesn't know this
+				// pod's internal name. Persist the local address here so
+				// createReplicaCluster can read it from the instance and pass
+				// it as localAddress, instead of defaulting to report_host.
+				if grLocal != "" {
+					q, err := persistLocalAddressQuery(grLocal)
+					if err != nil {
+						return err
+					}
+					if _, err := localShell.runSQL(ctx, q); err != nil {
+						return errors.Wrap(err, "persist group replication local address")
+					}
+					log.Printf("Persisted Group Replication local address %s", grLocal)
+				}
+
 				log.Printf("Manual bootstrap mode: skipping cluster creation")
 				return nil
 			}
@@ -507,6 +546,7 @@ func Bootstrap(ctx context.Context) error {
 			if err != nil {
 				return errors.Wrap(err, "get createCluster options")
 			}
+			createOpts.localAddress = grLocal
 
 			log.Printf("Creating InnoDB cluster: %s", localShell.clusterName)
 			err = localShell.createCluster(ctx, createOpts)
@@ -579,7 +619,7 @@ func Bootstrap(ctx context.Context) error {
 
 		log.Printf("Adding instance (%s) to InnoDB cluster using %s recovery", localShell.host, recoveryMethod)
 
-		if err := shell.addInstance(ctx, localShell.getURI(), recoveryMethod); err != nil {
+		if err := shell.addInstance(ctx, localShell.getURI(), recoveryMethod, grLocal); err != nil {
 			return err
 		}
 
@@ -657,6 +697,17 @@ var serverUUIDRegexp = regexp.MustCompile(`^[0-9a-fA-F-]{36}$`)
 
 // instanceLabelQuery returns the query for the metadata label (the topology key
 // in cluster status) of the instance with the given server UUID.
+var localAddressRegexp = regexp.MustCompile(`^[a-zA-Z0-9._-]+:[0-9]+$`)
+
+// persistLocalAddressQuery returns the statement that persists the Group
+// Replication local address (host:port) on the local instance.
+func persistLocalAddressQuery(address string) (string, error) {
+	if !localAddressRegexp.MatchString(address) {
+		return "", errors.Errorf("invalid group_replication_local_address value %q", address)
+	}
+	return fmt.Sprintf("SET PERSIST group_replication_local_address = '%s'", address), nil
+}
+
 func instanceLabelQuery(uuid string) (string, error) {
 	if !serverUUIDRegexp.MatchString(uuid) {
 		return "", errors.Errorf("invalid server uuid %q", uuid)

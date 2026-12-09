@@ -11,17 +11,22 @@ import (
 func TestAddInstanceCmd(t *testing.T) {
 	const uri = "operator:pass@cluster1-mysql-1.cluster1-mysql.ns"
 
-	// localAddress is left to MySQL Shell's default (report_host), so the
-	// ClusterSet connectivity checks see equivalent endpoints.
-	t.Run("8.4 shell", func(t *testing.T) {
-		got := addInstanceCmd("cluster1", uri, innodbcluster.RecoveryClone, true)
+	t.Run("8.4 shell without localAddress is unchanged", func(t *testing.T) {
+		got := addInstanceCmd("cluster1", uri, innodbcluster.RecoveryClone, true, "")
 		assert.Equal(t,
 			"dba.getCluster('cluster1').addInstance('"+uri+"', {'recoveryMethod': 'clone', 'recoveryProgress': 1})",
 			got)
 	})
 
+	t.Run("8.4 shell with localAddress", func(t *testing.T) {
+		got := addInstanceCmd("cluster1", uri, innodbcluster.RecoveryClone, true, "h:3306")
+		assert.Equal(t,
+			"dba.getCluster('cluster1').addInstance('"+uri+"', {'recoveryMethod': 'clone', 'recoveryProgress': 1, 'localAddress': 'h:3306'})",
+			got)
+	})
+
 	t.Run("older shell", func(t *testing.T) {
-		got := addInstanceCmd("cluster1", uri, innodbcluster.RecoveryIncremental, false)
+		got := addInstanceCmd("cluster1", uri, innodbcluster.RecoveryIncremental, false, "")
 		assert.Equal(t,
 			"dba.getCluster('cluster1').addInstance('"+uri+"', {'recoveryMethod': 'incremental', 'waitRecovery': 2})",
 			got)
@@ -72,5 +77,20 @@ func TestInstanceLabelQuery(t *testing.T) {
 	assert.Error(t, err)
 
 	_, err = instanceLabelQuery("")
+	assert.Error(t, err)
+}
+
+func TestPersistLocalAddressQuery(t *testing.T) {
+	q, err := persistLocalAddressQuery("ps-cluster2-mysql-0.ps-cluster2-mysql.default:3306")
+	assert.NoError(t, err)
+	assert.Equal(t, "SET PERSIST group_replication_local_address = 'ps-cluster2-mysql-0.ps-cluster2-mysql.default:3306'", q)
+
+	_, err = persistLocalAddressQuery("x' OR '1'='1")
+	assert.Error(t, err)
+
+	_, err = persistLocalAddressQuery("ps-cluster2-mysql-0")
+	assert.Error(t, err)
+
+	_, err = persistLocalAddressQuery("")
 	assert.Error(t, err)
 }

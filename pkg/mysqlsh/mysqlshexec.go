@@ -233,12 +233,88 @@ try {
 func (m *MysqlshExec) CreateReplicaClusterWithExec(
 	ctx context.Context,
 	clusterName, recoveryMethod, endpoint string, port int32) error {
-	cmd := fmt.Sprintf("dba.getCluster().getClusterSet().createReplicaCluster('%s:%d','%s',{recoveryMethod: '%s',manualStartOnBoot: true})", endpoint, port, clusterName, recoveryMethod)
+	cmd := createReplicaClusterCmd(m.uri, endpoint, port, clusterName, recoveryMethod)
 	if err := m.runWithExec(ctx, cmd); err != nil {
 		return errors.Wrap(err, "create replica cluster")
 	}
 	return nil
 }
+
+// createReplicaClusterCmd builds the mysqlsh script that adds the instance at
+// endpoint:port to the ClusterSet as a new replica cluster. uri is the
+// session's URI; its credentials are reused to connect to the new instance.
+func createReplicaClusterCmd(uri, endpoint string, port int32, clusterName, recoveryMethod string) string {
+	target := fmt.Sprintf("%s:%d", endpoint, port)
+	targetURI := target
+	if i := strings.LastIndex(uri, "@"); i >= 0 {
+		targetURI = uri[:i+1] + target
+	}
+
+	return fmt.Sprintf(createReplicaClusterScript, target, clusterName, targetURI, recoveryMethod)
+}
+
+// createReplicaClusterScript is the mysqlsh JavaScript run by
+// createReplicaClusterCmd.
+// Arguments:
+// 1 target (host:port)
+// 2 replica cluster name
+// 3 target URI
+// 4 recovery method.
+const createReplicaClusterScript = `
+// Disable MySQL Shell's connectivity checks for createReplicaCluster.
+// The pre-flight check in createReplicaCluster connects the new replica to the
+// primary cluster's primary, and back, at report_host and also at the
+// Group Replication localAddress whenever the two differ. With
+// spec.mysql.expose.advertiseExternalAddress, report_host is the pod's
+// LoadBalancer address but localAddress must stay the internal name,
+// because Group Replication only accepts a localAddress that is also a
+// local IP. The internal name can't be resolved from the other site,
+// so the check always fails across sites, even though ClusterSet only
+// ever uses report_host between clusters (I don't know why). 
+// The option is set for this mysqlsh session only.
+shell.options['dba.connectivityChecks'] = false;
+
+// createReplicaCluster creates the replica's Group Replication group
+// and, without localAddress, defaults it to report_host. When the
+// replica advertises its LoadBalancer address, Group Replication
+// refuses to start with that ("There is no local IP address matching
+// the one configured for the local node"). The replica's bootstrap
+// persists its internal address in group_replication_local_address, so
+// read it from the instance and pass it on. Instances that don't
+// advertise an external address leave it empty, and the call is
+// unchanged for them.
+var target = mysql.getClassicSession('%[3]s');
+
+// The replica accepts connections before its bootstrap has persisted
+// the local address, so when it advertises an external address, wait
+// for the value instead of reading it once. The operator's internal
+// report_host is always <pod hostname>.<service>.<namespace>; an
+// advertised address (an IP or a LoadBalancer hostname) never starts
+// with the pod's hostname.
+var hosts = target.runSql('SELECT @@hostname, @@report_host').fetchOne();
+var hostname = hosts[0], reportHost = hosts[1];
+var advertises = !!reportHost && reportHost !== hostname && reportHost.indexOf(hostname + '.') !== 0;
+
+var localAddress = '';
+for (var i = 0; i < 120; i++) {
+	localAddress = target.runSql("SELECT COALESCE(@@global.group_replication_local_address, '')").fetchOne()[0];
+	if (localAddress || !advertises) {
+		break;
+	}
+	os.sleep(1);
+}
+target.close();
+
+if (advertises && !localAddress) {
+	throw new Error('%[1]s advertises ' + reportHost + ' but has not set group_replication_local_address yet');
+}
+
+var opts = {recoveryMethod: '%[4]s', manualStartOnBoot: true};
+if (localAddress) {
+	opts.localAddress = localAddress;
+}
+dba.getCluster().getClusterSet().createReplicaCluster('%[1]s', '%[2]s', opts);
+`
 
 func (m *MysqlshExec) RemoveReplicaClusterWithExec(ctx context.Context, clusterName string, force bool) error {
 	cmd := fmt.Sprintf("dba.getCluster().getClusterSet().removeCluster('%s', {'force': %t})", clusterName, force)

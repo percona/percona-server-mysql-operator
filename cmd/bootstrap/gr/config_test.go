@@ -28,6 +28,18 @@ func TestCreateOptionsString(t *testing.T) {
 	}
 	assert.Equal(t, `{"force": true, "multiPrimary": true, "paxosSingleLeader": false, "communicationStack": "XCOM"}`, opts.String())
 
+	opts = &createClusterOpts{
+		paxosSingleLeader:  true,
+		communicationStack: "MYSQL",
+		localAddress:       "cluster1-mysql-0.cluster1-mysql.ns:3306",
+	}
+	assert.Equal(t, `{"force": false, "multiPrimary": false, "paxosSingleLeader": true, "communicationStack": "MYSQL", "localAddress": "cluster1-mysql-0.cluster1-mysql.ns:3306"}`, opts.String())
+}
+
+func TestGRLocalAddress(t *testing.T) {
+	assert.Equal(t, "h:3306", grLocalAddress("h", "MYSQL"))
+	assert.Equal(t, "h:3306", grLocalAddress("h", "mysql"))
+	assert.Equal(t, "h:33061", grLocalAddress("h", "XCOM"))
 }
 
 func TestGetCreateOptions(t *testing.T) {
