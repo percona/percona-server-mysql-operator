@@ -35,6 +35,7 @@ var (
 	errRebootClusterFromCompleteOutage   = errors.New("run dba.rebootClusterFromCompleteOutage() to reboot the cluster from complete outage")
 	errEmptyGTIDSet                      = errors.New("The target instance has an empty GTID set so it cannot be safely rejoined to the cluster. Please remove it and add it back to the cluster.")
 	errInstanceMissingPurgedTransactions = errors.New("The instance is missing transactions that were purged from all cluster members.")
+	errClusterUnreachable                = errors.New("no reachable InnoDB cluster")
 )
 
 var sensitiveRegexp = regexp.MustCompile(":.*@")
@@ -485,7 +486,17 @@ func Bootstrap(ctx context.Context) error {
 		// So we upgrade the metadata on the primary and let the local instance catch up later using addInstance.
 		log.Printf("InnoDB Cluster metadata is older than mysql-shell %s requires, upgrading it on the primary", mysqlshVer)
 		if err := upgradeClusterMetadata(ctx, mysqlshVer); err != nil {
-			return errors.Wrap(err, "upgrade cluster metadata")
+			if !errors.Is(err, errClusterUnreachable) {
+				return errors.Wrap(err, "upgrade cluster metadata")
+			}
+
+			// Cluster is not reachable, there is no way to upgrade metadata.
+			// Trigger a full cluster crash recovery.
+			log.Printf("No reachable InnoDB cluster, starting full cluster crash recovery")
+			if err := handleFullClusterCrash(ctx, mysqlshVer); err != nil {
+				return errors.Wrap(err, "handle full cluster crash")
+			}
+			os.Exit(1)
 		}
 		log.Printf("Metadata upgraded on the primary, skipping configureInstance for %s", localShell.host)
 
@@ -705,7 +716,8 @@ func upgradeClusterMetadata(ctx context.Context, version *v.Version) error {
 
 	shell, err := connectToCluster(ctx, peers, version)
 	if err != nil {
-		return errors.Wrap(err, "connect to cluster")
+		log.Printf("Failed to connect to the cluster: %v", err)
+		return errClusterUnreachable
 	}
 
 	status, err := shell.clusterStatus(ctx)
