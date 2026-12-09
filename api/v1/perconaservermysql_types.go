@@ -1154,11 +1154,15 @@ const (
 	ConditionAwaitingExternalBootstrap   string = "AwaitingExternalBootstrap"
 	ConditionMySQLConfigSynced                  = "MySQLConfigSynced"
 	ConditionClusterTypeSwitchInProgress string = "ClusterTypeSwitchInProgress"
-	ConditionAsyncFailoverBlocked        string = "AsyncFailoverBlocked"
+	ConditionPrimaryWritable             string = "PrimaryWritable"
+	ConditionFailoverInProgress          string = "FailoverInProgress"
 	ConditionReplicationLagging          string = "ReplicationLagging"
 
 	// Deprecated, preserved only for backward compatibility
 	ConditionClusterSetReplicationRunning string = "ClusterSetReplicationRunning"
+	// Deprecated: replaced by ConditionPrimaryWritable and
+	// ConditionFailoverInProgress, kept to remove it from existing clusters.
+	ConditionAsyncFailoverBlocked string = "AsyncFailoverBlocked"
 )
 
 const (

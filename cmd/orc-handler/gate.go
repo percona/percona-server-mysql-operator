@@ -215,34 +215,48 @@ func (g *gate) markAge(dir, source string) (time.Duration, bool, error) {
 // makes rather than a single attempt: the attempts that leave a cluster stuck
 // are the ones that fail in under a second, over and over.
 func (g *gate) firstSeen(source string) (time.Time, bool, error) {
-	age, ok, err := g.markAge(seenDir, source)
-	if err != nil || !ok {
+	first, ok, stale, err := g.readSeen(source)
+	if err != nil {
 		return time.Time{}, false, err
+	}
+	if stale {
+		return time.Time{}, false, g.clearSeen(source)
+	}
+
+	return first, ok, nil
+}
+
+// readSeen reads the mark without changing it. A mark gone idle or not written
+// by this binary is reported as stale.
+func (g *gate) readSeen(source string) (first time.Time, ok, stale bool, err error) {
+	age, exists, err := g.markAge(seenDir, source)
+	if err != nil || !exists {
+		return time.Time{}, false, false, err
 	}
 
 	// The mark's mtime is the last attempt, its content the first one.
 	if age > g.idle {
-		return time.Time{}, false, g.clearSeen(source)
+		return time.Time{}, false, true, nil
 	}
 
 	path, err := g.markPath(seenDir, source)
 	if err != nil {
-		return time.Time{}, false, err
+		return time.Time{}, false, false, err
 	}
 
 	content, err := os.ReadFile(path)
 	if err != nil {
-		return time.Time{}, false, errors.Wrapf(err, "read %s", path)
+		return time.Time{}, false, false, errors.Wrapf(err, "read %s", path)
 	}
 
-	first, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(string(content)))
+	first, err = time.Parse(time.RFC3339Nano, strings.TrimSpace(string(content)))
 	if err != nil {
 		// Not a mark this binary wrote. Starting over beats timing a failure
 		// from garbage.
-		return time.Time{}, false, g.clearSeen(source)
+		return time.Time{}, false, true, nil
 	}
 
-	return first, true, nil
+	return first, true, false, nil
 }
 
 // markSeen records an attempt at this source and returns when the first one

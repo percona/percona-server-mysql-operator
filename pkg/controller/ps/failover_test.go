@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -44,6 +45,134 @@ func TestHasWritablePrimary(t *testing.T) {
 			assert.Equal(t, tt.writable, hasWritablePrimary(&tt.primary))
 		})
 	}
+}
+
+func TestSetFailoverConditions(t *testing.T) {
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	writable := &orchestrator.Instance{Alias: "cluster1-mysql-0", IsLastCheckValid: true}
+	dead := &orchestrator.Instance{Key: orchestrator.InstanceKey{Hostname: "cluster1-mysql-0"}, Alias: "cluster1-mysql-0"}
+	switchover := &orchestrator.Instance{
+		Alias: "cluster1-mysql-0", IsLastCheckValid: true, ReadOnly: true,
+		IsDowntimed: true, DowntimeReason: orchestrator.DowntimeReasonSwitchover,
+	}
+	recovering := metav1.Condition{Type: apiv1.ConditionFailoverInProgress, Status: metav1.ConditionTrue, Reason: reasonRecovering}
+	blocked := metav1.Condition{Type: apiv1.ConditionAsyncFailoverBlocked, Status: metav1.ConditionTrue, Reason: "NoWritablePrimary"}
+
+	type want struct {
+		writable   metav1.ConditionStatus
+		reason     string
+		inProgress bool
+	}
+
+	tests := map[string]struct {
+		existing  []metav1.Condition
+		obs       failoverObservation
+		onTimeout apiv1.FailoverPolicy
+		want      want
+	}{
+		"writable primary": {
+			obs:  failoverObservation{primary: writable, seenKnown: true},
+			want: want{writable: metav1.ConditionTrue, reason: reasonPrimaryWritable},
+		},
+		"writable primary ends the failover": {
+			existing: []metav1.Condition{recovering},
+			obs:      failoverObservation{primary: writable, firstSeen: now.Add(-time.Minute), seenKnown: true},
+			want:     want{writable: metav1.ConditionTrue, reason: reasonPrimaryWritable},
+		},
+		"orchestrator cannot tell the primary": {
+			existing: []metav1.Condition{recovering},
+			want:     want{writable: metav1.ConditionUnknown, reason: reasonOrchestratorUnavailable},
+		},
+		"primary without an alias": {
+			obs:  failoverObservation{primary: &orchestrator.Instance{}},
+			want: want{writable: metav1.ConditionUnknown, reason: reasonOrchestratorUnavailable},
+		},
+		"switchover": {
+			obs:  failoverObservation{primary: switchover},
+			want: want{writable: metav1.ConditionFalse, reason: reasonSwitchover},
+		},
+		"switchover with the old primary writable again": {
+			obs:  failoverObservation{primary: &orchestrator.Instance{Alias: "cluster1-mysql-0", IsLastCheckValid: true, IsDowntimed: true, DowntimeReason: orchestrator.DowntimeReasonSwitchover}},
+			want: want{writable: metav1.ConditionTrue, reason: reasonPrimaryWritable},
+		},
+		"within the timeout": {
+			obs:  failoverObservation{primary: dead, firstSeen: now.Add(-59 * time.Minute), seenKnown: true},
+			want: want{writable: metav1.ConditionFalse, reason: reasonRecovering, inProgress: true},
+		},
+		"past the timeout": {
+			existing: []metav1.Condition{recovering},
+			obs:      failoverObservation{primary: dead, firstSeen: now.Add(-time.Hour), seenKnown: true},
+			want:     want{writable: metav1.ConditionFalse, reason: reasonFailoverAborted},
+		},
+		"past the timeout with a policy that promotes anyway": {
+			obs:       failoverObservation{primary: dead, firstSeen: now.Add(-2 * time.Hour), seenKnown: true},
+			onTimeout: apiv1.FailoverPolicyForce,
+			want:      want{writable: metav1.ConditionFalse, reason: reasonRecovering, inProgress: true},
+		},
+		"nothing timing a failover": {
+			obs:  failoverObservation{primary: dead, seenKnown: true},
+			want: want{writable: metav1.ConditionFalse, reason: reasonFailoverAborted},
+		},
+		"unreadable timing keeps a running failover": {
+			existing: []metav1.Condition{recovering},
+			obs:      failoverObservation{primary: dead},
+			want:     want{writable: metav1.ConditionFalse, reason: reasonRecovering, inProgress: true},
+		},
+		"unreadable timing does not start one": {
+			obs:  failoverObservation{primary: dead},
+			want: want{writable: metav1.ConditionFalse, reason: reasonFailoverAborted},
+		},
+		"drops the condition it replaces": {
+			existing: []metav1.Condition{blocked},
+			obs:      failoverObservation{primary: writable, seenKnown: true},
+			want:     want{writable: metav1.ConditionTrue, reason: reasonPrimaryWritable},
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			spec := &apiv1.FailoverSpec{OnTimeout: tt.onTimeout}
+			spec.SetDefaults()
+			conds := append([]metav1.Condition(nil), tt.existing...)
+
+			setFailoverConditions(&conds, 3, spec, tt.obs, now)
+
+			pw := meta.FindStatusCondition(conds, apiv1.ConditionPrimaryWritable)
+			require.NotNil(t, pw)
+			assert.Equal(t, tt.want.writable, pw.Status)
+			assert.Equal(t, tt.want.reason, pw.Reason)
+			assert.Equal(t, int64(3), pw.ObservedGeneration)
+
+			fip := meta.FindStatusCondition(conds, apiv1.ConditionFailoverInProgress)
+			if tt.want.inProgress {
+				require.NotNil(t, fip)
+				assert.Equal(t, metav1.ConditionTrue, fip.Status)
+				assert.Equal(t, reasonRecovering, fip.Reason)
+			} else {
+				assert.Nil(t, fip)
+			}
+
+			assert.Nil(t, meta.FindStatusCondition(conds, apiv1.ConditionAsyncFailoverBlocked))
+		})
+	}
+}
+
+func TestSetFailoverConditionsNamesTheDeadline(t *testing.T) {
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	spec := &apiv1.FailoverSpec{}
+	spec.SetDefaults()
+	var conds []metav1.Condition
+
+	setFailoverConditions(&conds, 1, spec, failoverObservation{
+		primary:   &orchestrator.Instance{Key: orchestrator.InstanceKey{Hostname: "cluster1-mysql-0"}, Alias: "cluster1-mysql-0"},
+		firstSeen: now.Add(-10 * time.Minute),
+		seenKnown: true,
+	}, now)
+
+	fip := meta.FindStatusCondition(conds, apiv1.ConditionFailoverInProgress)
+	require.NotNil(t, fip)
+	assert.Equal(t, "Recovering the transactions stranded on cluster1-mysql-0 before a replica is promoted."+
+		" The cluster has no writable primary until that is done or until 2026-12-09T12:50:00Z, when the Abort policy applies.", fip.Message)
 }
 
 // A forced takeover leaves the old primary writing and never re-points it, so
@@ -472,13 +601,19 @@ func TestReconcileAsyncFailoverAcksStaleRecoveryOfRenamedCluster(t *testing.T) {
 		},
 	}}
 	r := &PerconaServerMySQLReconciler{
-		Client:    fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(cr, orcPod).Build(),
+		Client:    fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(cr, orcPod).WithStatusSubresource(cr).Build(),
 		ClientCmd: fc,
 		Recorder:  record.NewFakeRecorder(10),
 	}
 
 	require.NoError(t, r.reconcileAsyncFailover(t.Context(), cr))
 	assert.Equal(t, len(fc.scripts), fc.execCount)
+
+	got := new(apiv1.PerconaServerMySQL)
+	require.NoError(t, r.Client.Get(t.Context(), client.ObjectKeyFromObject(cr), got))
+	pw := meta.FindStatusCondition(got.Status.Conditions, apiv1.ConditionPrimaryWritable)
+	require.NotNil(t, pw)
+	assert.Equal(t, metav1.ConditionUnknown, pw.Status)
 }
 
 func TestStaleRecoveries(t *testing.T) {

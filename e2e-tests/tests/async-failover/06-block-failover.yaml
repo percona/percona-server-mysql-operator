@@ -47,8 +47,8 @@ commands:
       wait_cluster_consistency_async "${cluster}" 3 3
 
       primary_before=$(get_primary_from_label)
-      echo "${primary_before}" > "${TEMP_DIR}/dead-primary"
-      run_mysql "SELECT @@server_id" "-h ${primary_before}.${cluster}-mysql" > "${TEMP_DIR}/dead-primary-server-id"
+      echo "${primary_before}" >"${TEMP_DIR}/dead-primary"
+      run_mysql "SELECT @@server_id" "-h ${primary_before}.${cluster}-mysql" >"${TEMP_DIR}/dead-primary-server-id"
 
       # A quota of zero pods leaves the running ones alone and refuses every new
       # one, so the StatefulSet cannot bring the primary back: this is a node
@@ -75,6 +75,23 @@ commands:
 
       kubectl -n "${NAMESPACE}" delete pod "${primary_before}" --force --grace-period=0
 
+      # Within the 1m budget the failover is reported as running, not aborted.
+      retry=0
+      until [[ $(get_cluster_condition "${cluster}" FailoverInProgress) == "True" ]]; do
+          if [[ ${retry} -ge 30 ]]; then
+              echo "FailoverInProgress never became True within the timeout"
+              kubectl -n "${NAMESPACE}" get ps "${cluster}" -o jsonpath='{.status.conditions}'
+              exit 1
+          fi
+          sleep 2
+          retry=$((retry + 1))
+      done
+      reason=$(get_cluster_condition_reason "${cluster}" PrimaryWritable)
+      if [[ ${reason} != "Recovering" ]]; then
+          echo "PrimaryWritable reason is '${reason}' while the failover is running, expected Recovering"
+          exit 1
+      fi
+
       # The hook waits the whole budget for the pod to come back, then the
       # next attempt finds the budget spent and aborts.
       retry=0
@@ -91,9 +108,9 @@ commands:
       done
 
       retry=0
-      until [[ $(get_cluster_condition "${cluster}" AsyncFailoverBlocked) == "True" ]]; do
+      until [[ $(get_cluster_condition_reason "${cluster}" PrimaryWritable) == "FailoverAborted" ]]; do
           if [[ ${retry} -ge 24 ]]; then
-              echo "AsyncFailoverBlocked never became True"
+              echo "PrimaryWritable never became False/FailoverAborted"
               kubectl -n "${NAMESPACE}" get ps "${cluster}" -o jsonpath='{.status.conditions}'
               exit 1
           fi

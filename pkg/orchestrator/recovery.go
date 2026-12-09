@@ -108,3 +108,38 @@ func parseClaims(out string) []string {
 
 	return uids
 }
+
+// Failovers returns when the failure of each source whose failover timeout is
+// still running on the orchestrator in pod was first seen.
+func Failovers(ctx context.Context, cliCmd clientcmd.Client, pod *corev1.Pod) (map[string]time.Time, error) {
+	var outb, errb bytes.Buffer
+	c := []string{handlerBinary, "failovers"}
+	if err := cliCmd.Exec(ctx, pod, AppName, c, nil, &outb, &errb, false); err != nil {
+		return nil, errors.Wrapf(err, "run %s, stdout: %s, stderr: %s", c, outb.String(), errb.String())
+	}
+
+	return parseFailovers(outb.String())
+}
+
+func parseFailovers(out string) (map[string]time.Time, error) {
+	seen := make(map[string]time.Time)
+	for line := range strings.SplitSeq(out, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+
+		source, value, ok := strings.Cut(line, " ")
+		if !ok {
+			return nil, errors.Errorf("unexpected line %q", line)
+		}
+
+		first, err := time.Parse(time.RFC3339Nano, value)
+		if err != nil {
+			return nil, errors.Wrapf(err, "parse first seen of %s", source)
+		}
+		seen[source] = first
+	}
+
+	return seen, nil
+}

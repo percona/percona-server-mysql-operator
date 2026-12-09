@@ -174,21 +174,23 @@ Orchestrator's `ReasonableMaintenanceReplicationLagSeconds` controls both sides 
 
 The operator doesn't drive a failover. It reports the outcome, gives users a way out of a blocked failover, and cleans up state orchestrator can leave behind. All of this runs in `reconcileAsyncFailover`, only for async clusters with orchestrator enabled.
 
-### `AsyncFailoverBlocked` condition
+### `PrimaryWritable` and `FailoverInProgress` conditions
 
-A failover that aborts leaves every pod read-only. To make that visible in the cluster status, the operator sets the `AsyncFailoverBlocked` condition from the primary orchestrator reports:
+A failover that aborts leaves every pod read-only, and so does one that is still recovering the old primary's transactions. To tell the two apart in the cluster status, the operator sets two conditions from the primary orchestrator reports and from the pre-failover hook's timing.
+
+`PrimaryWritable` is always set:
 
 | Status | Reason | When |
 |---|---|---|
-| `True` | `NoWritablePrimary` | The primary is read-only, or orchestrator's last check of it failed (`!IsLastCheckValid`). The message points at the cluster's events and at the `percona.com/force-promote-with-possible-data-loss` annotation. |
-| `False` | `PrimaryWritable` | The primary is writable and orchestrator's last check of it succeeded. |
+| `True` | `PrimaryWritable` | The primary is writable and orchestrator's last check of it succeeded. |
+| `False` | `Switchover` | The primary is downtimed for a graceful switchover (`DowntimeReasonSwitchover`) and read-only while the candidate catches up. |
+| `False` | `Recovering` | A failover is within its timeout, see `FailoverInProgress`. |
+| `False` | `FailoverAborted` | No writable primary and no failover within its timeout. The message points at the cluster's events and at the `percona.com/force-promote-with-possible-data-loss` annotation. |
+| `Unknown` | `OrchestratorUnavailable` | No orchestrator pod is ready, or orchestrator can't resolve the cluster or its primary. |
 
-The condition is left untouched when:
-- the cluster has a single MySQL pod, since there's no replica to fail over to;
-- no orchestrator pod is ready, or orchestrator can't resolve the cluster or its primary, so the operator has nothing to judge by;
-- the primary is downtimed for a graceful switchover (`DowntimeReasonSwitchover`). The switchover itself makes it read-only for a while, which isn't a blocked failover.
+`FailoverInProgress` is `True` with reason `Recovering` while a failover runs, and absent otherwise. The hook times a failover from the moment the source's failure is first seen, across every retry orchestrator makes, and keeps that moment in a per-source mark (`seen/<source>` in the hook's state dir). Each retry is a new recovery that releases its claim when it fails, so recoveries and claims alone can't tell a failover between retries from one that gave up. The operator reads the marks with `orc-handler failovers` on every running orchestrator pod and takes the latest one for the primary: a new raft leader restarts the clock. The failover is in progress while that mark is younger than `spec.orchestrator.failover.timeout`, or for as long as there is a mark when `onTimeout` is `ForceWithPossibleDataLoss`, since that timeout ends in a promotion. The message names the deadline. If the marks can't be read, the condition keeps its last value.
 
-The status is only written when the condition's status or message changes.
+Both conditions are removed when the cluster isn't async, orchestrator is disabled, or the cluster has a single MySQL pod. `AsyncFailoverBlocked`, which these replace from 1.4.0 on, is removed from the status of existing clusters. The status is only written when the conditions change.
 
 ### `percona.com/force-promote-with-possible-data-loss` annotation
 
