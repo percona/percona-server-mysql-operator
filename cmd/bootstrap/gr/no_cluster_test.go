@@ -153,7 +153,7 @@ func TestHandleNoCluster(t *testing.T) {
 			metadataPresent: true,
 			want:            want{outcome: outcomeRestart, markCrash: 1},
 		},
-		"peers, no metadata, no marker on mysql-0 (empty PVC after crash): full cluster crash, never create": {
+		"peers, no metadata, no marker on mysql-0 (re-initialized datadir): full cluster crash, never create": {
 			fake:  fakeNoCluster{host: mysql0},
 			peers: 3,
 			want:  want{outcome: outcomeRestart, restored: 1, markCrash: 1},

@@ -114,9 +114,9 @@ func (d noClusterDeps) singlePeer(ctx context.Context) (noClusterOutcome, error)
 // That is a full cluster crash, unless a restore job dropped the metadata.
 func (d noClusterDeps) multiplePeers(ctx context.Context) (noClusterOutcome, error) {
 	// Only a restore job may tell us that missing metadata is expected.
-	// Anything else (e.g. an empty PVC after a full crash) must go through
-	// full cluster crash recovery, otherwise we could create an empty
-	// cluster and clone it over members that still have the data.
+	// Anything else (e.g. a datadir re-initialized after its PVC was lost)
+	// must go through full cluster crash recovery. This pod can't see whether
+	// its peers have data; if it created a cluster, they would be cloned over.
 	restored := false
 	if !d.metadataPresent {
 		var err error
