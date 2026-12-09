@@ -36,18 +36,15 @@ var (
 	errRebootClusterFromCompleteOutage   = errors.New("run dba.rebootClusterFromCompleteOutage() to reboot the cluster from complete outage")
 	errEmptyGTIDSet                      = errors.New("The target instance has an empty GTID set so it cannot be safely rejoined to the cluster. Please remove it and add it back to the cluster.")
 	errInstanceMissingPurgedTransactions = errors.New("The instance is missing transactions that were purged from all cluster members.")
+	errIncompatibleMetadata              = errors.New("installed InnoDB Cluster metadata is incompatible with this mysqlsh (MYSQLSH 51107)")
 )
 
-// mysqlsh 26.10 configureInstance requires metadata 2.4.0 and rejects any older
-// installed schema. Missing metadata is allowed. Older shells still accept 2.2.0.
-func metadataTooOldForShell(shellVer, metadataVer *v.Version) bool {
-	if shellVer == nil || metadataVer == nil {
-		return false
-	}
-	if shellVer.Compare(v.Must(v.NewVersion("26.10.0"))) < 0 {
-		return false
-	}
-	return metadataVer.Compare(v.Must(v.NewVersion("2.4.0"))) < 0
+// incompatibleMetadataRegexp matches the mysqlsh error code for "Incompatible
+// Metadata version". The code is stable across releases, the message is not.
+var incompatibleMetadataRegexp = regexp.MustCompile(`\bMYSQLSH 51107\b`)
+
+func isIncompatibleMetadata(stderr string) bool {
+	return incompatibleMetadataRegexp.MatchString(stderr)
 }
 
 var sensitiveRegexp = regexp.MustCompile(":.*@")
@@ -260,7 +257,11 @@ func (m *mysqlsh) configureInstance(ctx context.Context, opts *configureInstance
 		cmd = fmt.Sprintf("dba.configureLocalInstance('%s', {'clearReadOnly': true})", m.getURI())
 	}
 
-	if _, _, err := m.run(ctx, cmd); err != nil {
+	_, stderr, err := m.run(ctx, cmd)
+	if err != nil {
+		if isIncompatibleMetadata(stderr.String()) {
+			return errIncompatibleMetadata
+		}
 		return errors.Wrap(err, "configure instance")
 	}
 
@@ -268,13 +269,21 @@ func (m *mysqlsh) configureInstance(ctx context.Context, opts *configureInstance
 }
 
 // upgradeMetadata runs dba.upgradeMetadata() against an online cluster member.
-// mysqlsh 26.10+ rejects configureInstance when installed metadata is older
-// than the shell (for example 2.2.0 kept across a rolling upgrade).
+// A newer mysqlsh may reject configureInstance when the installed metadata is
+// older than it supports (for example 2.2.0 kept across a rolling upgrade).
 func (m *mysqlsh) upgradeMetadata(ctx context.Context) error {
 	if _, _, err := m.run(ctx, "dba.upgradeMetadata()"); err != nil {
 		return errors.Wrap(err, "upgrade metadata")
 	}
 	return nil
+}
+
+func (m *mysqlsh) hostname() string {
+	return m.host
+}
+
+func (m *mysqlsh) grConfigured(ctx context.Context) (bool, error) {
+	return isGRConfigured(ctx, m)
 }
 
 func podOrdinal(host string) (int, bool) {
@@ -307,25 +316,6 @@ func (m *mysqlsh) metadataPresent(ctx context.Context) (bool, error) {
 		return false, errors.Wrap(err, "check metadata schema")
 	}
 	return len(result.Rows) > 0, nil
-}
-
-func (m *mysqlsh) installedMetadataVersion(ctx context.Context) (*v.Version, error) {
-	result, err := m.runSQL(ctx, "SELECT CONCAT(major, '.', minor, '.', patch) AS ver FROM mysql_innodb_cluster_metadata.schema_version")
-	if err != nil {
-		return nil, errors.Wrap(err, "read metadata schema version")
-	}
-	if len(result.Rows) == 0 {
-		return nil, nil
-	}
-	raw, ok := result.Rows[0]["ver"].(string)
-	if !ok {
-		return nil, errors.Errorf("unexpected metadata version type %T", result.Rows[0]["ver"])
-	}
-	ver, err := v.NewVersion(raw)
-	if err != nil {
-		return nil, errors.Wrap(err, "parse metadata schema version")
-	}
-	return ver, nil
 }
 
 func (m *mysqlsh) createCluster(ctx context.Context, opts *createClusterOpts) error {
@@ -540,9 +530,6 @@ func Bootstrap(ctx context.Context) error {
 	}
 	log.Printf("peers: %v", sets.List(peers))
 
-	// mysqlsh 26.10 configureInstance rejects an installed schema older than 2.4.0.
-	// A missing schema is allowed. rejoin and reboot still accept metadata >= 2.0.0.
-	metadataUpgradePending := false
 	present, err := localShell.metadataPresent(ctx)
 	if err != nil {
 		return err
@@ -556,20 +543,15 @@ func Bootstrap(ctx context.Context) error {
 				log.Printf("WARNING: failed to remove %s: %v", utils.RestoredMarkerFile, err)
 			}
 		}
+	}
 
-		mdVer, err := localShell.installedMetadataVersion(ctx)
-		if err != nil {
-			return err
-		}
-		if metadataTooOldForShell(mysqlshVer, mdVer) {
-			log.Printf("Installed InnoDB Cluster metadata %s is older than mysqlsh %s supports; skipping configureInstance", mdVer, mysqlshVer)
-			metadataUpgradePending = true
-		}
+	// A newer mysqlsh may reject the installed metadata (MYSQLSH 51107) while
+	// rejoin and reboot still accept it. Upgrade it once the member is online.
+	metadataUpgradePending, err := configureLocal(ctx, localShell, configureOpts)
+	if err != nil {
+		return err
 	}
 	if !metadataUpgradePending {
-		if err := localShell.configureInstance(ctx, configureOpts); err != nil {
-			return err
-		}
 		log.Printf("Instance (%s) configured to join to the InnoDB cluster", localShell.host)
 	}
 
@@ -577,107 +559,35 @@ func Bootstrap(ctx context.Context) error {
 	if err != nil {
 		log.Printf("Failed to connect to the cluster: %v", err)
 
-		if peers.Len() == 1 {
-			if os.Getenv("BOOTSTRAP_MODE") == string(apiv1.BootstrapModeManual) {
-				grConfigured, err := isGRConfigured(ctx, localShell)
-				if err != nil {
-					log.Printf("WARNING: failed to check if GR is configured: %v", err)
-				}
-				if grConfigured {
-					log.Printf("GR was previously configured (group_replication_group_name is non-empty), triggering full cluster crash recovery")
-					if err := handleFullClusterCrash(ctx, mysqlshVer); err != nil {
-						return errors.Wrap(err, "handle full cluster crash")
-					}
-					os.Exit(1)
-				}
+		outcome, err := handleNoCluster(ctx, noClusterDeps{
+			local:           localShell,
+			peerCount:       peers.Len(),
+			manualMode:      os.Getenv("BOOTSTRAP_MODE") == string(apiv1.BootstrapModeManual),
+			metadataPresent: present,
+			createOpts: func() (*createClusterOpts, error) {
+				return getCreateClusterOpts(myCnf)
+			},
+			restoredWithoutMetadata: utils.RestoredWithoutMetadata,
+			removeRestoredMarker:    utils.RemoveRestoredMarker,
+			markFullClusterCrash: func(ctx context.Context) error {
+				return handleFullClusterCrash(ctx, mysqlshVer)
+			},
+		})
+		if err != nil {
+			return err
+		}
 
-				log.Printf("Manual bootstrap mode: skipping cluster creation")
-				return nil
-			}
+		switch outcome {
+		case outcomeRestart:
+			// force restart container
+			os.Exit(1)
+		case outcomeSkip:
+			return nil
+		}
 
-			createOpts, err := getCreateClusterOpts(myCnf)
-			if err != nil {
-				return errors.Wrap(err, "get createCluster options")
-			}
-
-			log.Printf("Creating InnoDB cluster: %s", localShell.clusterName)
-			err = localShell.createCluster(ctx, createOpts)
-			if err != nil {
-				if errors.Is(err, errRebootClusterFromCompleteOutage) {
-					log.Printf("Cluster already exists, we need to reboot")
-					if err := handleFullClusterCrash(ctx, mysqlshVer); err != nil {
-						return errors.Wrap(err, "handle full cluster crash")
-					}
-
-					// force restart container
-					os.Exit(1)
-				}
-				return err
-			}
-
-			shell, err = connectToCluster(ctx, peers, mysqlshVer)
-			if err != nil {
-				return errors.Wrap(err, "connect to the cluster")
-			}
-
-			if err := utils.RemoveRestoredMarker(); err != nil {
-				log.Printf("WARNING: failed to remove %s: %v", utils.RestoredMarkerFile, err)
-			}
-		} else {
-			// Only a restore job may tell us that missing metadata is expected.
-			// Anything else (e.g. an empty PVC after a full crash) must go through
-			// full cluster crash recovery, otherwise we could create an empty
-			// cluster and clone it over members that still have the data.
-			restored := false
-			if !present {
-				restored, err = utils.RestoredWithoutMetadata()
-				if err != nil {
-					return errors.Wrap(err, "check restore marker")
-				}
-			}
-
-			if !restored {
-				log.Printf("Can't connect to any of the peers, we need to reboot")
-
-				if err := handleFullClusterCrash(ctx, mysqlshVer); err != nil {
-					return errors.Wrap(err, "handle full cluster crash")
-				}
-
-				// force restart container
-				os.Exit(1)
-			}
-
-			if os.Getenv("BOOTSTRAP_MODE") == string(apiv1.BootstrapModeManual) {
-				log.Printf("Manual bootstrap mode: restored datadir has no InnoDB Cluster metadata, skipping cluster creation")
-				return nil
-			}
-
-			// The restore controller keeps only the mysql-0 PVC, so only mysql-0
-			// has the restored data. Never create the cluster anywhere else.
-			if !isFirstOrdinal(localShell.host) {
-				log.Printf("Restored datadir on %s is not mysql-0; waiting for mysql-0 to create the cluster", localShell.host)
-				os.Exit(1)
-			}
-
-			log.Printf("Restored datadir has no InnoDB Cluster metadata; creating cluster %s", localShell.clusterName)
-			createOpts, err := getCreateClusterOpts(myCnf)
-			if err != nil {
-				return errors.Wrap(err, "get createCluster options")
-			}
-			if err := localShell.createCluster(ctx, createOpts); err != nil {
-				if errors.Is(err, errRebootClusterFromCompleteOutage) {
-					return errors.Wrap(err, "create cluster on restored datadir")
-				}
-				return err
-			}
-			if err := utils.RemoveRestoredMarker(); err != nil {
-				log.Printf("WARNING: failed to remove %s: %v", utils.RestoredMarkerFile, err)
-			}
-
-			shell, err = connectToCluster(ctx, peers, mysqlshVer)
-			if err != nil {
-				return errors.Wrap(err, "connect to the cluster")
-			}
+		shell, err = connectToCluster(ctx, peers, mysqlshVer)
+		if err != nil {
+			return errors.Wrap(err, "connect to the cluster")
 		}
 	}
 
