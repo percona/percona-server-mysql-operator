@@ -30,6 +30,8 @@ fi
 log "starting recovery"
 /opt/percona/pitr
 
-drop_cluster_metadata
+if [[ ${DROP_CLUSTER_METADATA} == "true" ]]; then
+	drop_cluster_metadata
+fi
 
 stop_mysqld

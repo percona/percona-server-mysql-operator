@@ -154,6 +154,11 @@ func prepareContainer(
 		})
 	}
 
+	// In case of cross-cluster replication, the restored metadata needs to be consistent
+	// with the primary cluster, else the replica does not come up.
+	// But if PITR is enabled, the PITR job will handle dropping the metadata.
+	dropClusterMetadata := restore.Spec.PITR == nil && cluster.BootstrapMode() != apiv1.BootstrapModeManual
+
 	return corev1.Container{
 		Name:            "prepare",
 		Image:           cluster.Spec.MySQL.Image,
@@ -164,8 +169,8 @@ func prepareContainer(
 				Value: fmt.Sprintf("%s/keyring_vault.cnf", vaultSecretMountPath),
 			},
 			{
-				Name:  "PITR_ENABLED",
-				Value: strconv.FormatBool(restore.Spec.PITR != nil),
+				Name:  "DROP_CLUSTER_METADATA",
+				Value: strconv.FormatBool(dropClusterMetadata),
 			},
 		},
 		VolumeMounts:             volumeMounts,
