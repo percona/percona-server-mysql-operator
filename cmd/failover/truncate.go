@@ -233,6 +233,11 @@ func lastRelayedTx(path string) (tx *relayedTx, settled bool, body int64, err er
 	}
 	defer f.Close() //nolint:errcheck
 
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, false, 0, err
+	}
+
 	if _, err := f.Seek(binlogStartPos, io.SeekStart); err != nil {
 		return nil, false, 0, err
 	}
@@ -252,7 +257,8 @@ func lastRelayedTx(path string) (tx *relayedTx, settled bool, body int64, err er
 		}
 
 		eventSize := int64(binary.LittleEndian.Uint32(header[9:13]))
-		if eventSize < eventHeaderLen {
+		// a crash between writing the header and the body tears the last event
+		if eventSize < eventHeaderLen || at+eventSize > fi.Size() {
 			break
 		}
 

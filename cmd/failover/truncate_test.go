@@ -560,6 +560,40 @@ func TestTrailingIncompleteTx(t *testing.T) {
 		assert.Nil(t, incomplete)
 	})
 
+	// a crash leaves no Rotate behind, and mysqld opens a new relay log on restart
+	crashedRelayLogs := func(t *testing.T, content string) relayIndex {
+		dir := t.TempDir()
+
+		return relayIndex{
+			writeFile(t, dir, "relay-bin.000001", []byte(content)),
+			writeFile(t, dir, "relay-bin.000002", []byte(magic)),
+		}
+	}
+
+	t.Run("a crash tore the last event of a transaction", func(t *testing.T) {
+		b := realBinlogs[1]
+		content := b.read(t)
+		lastAt := lastEventAt(content, b)
+		relayLogs := crashedRelayLogs(t, content[:b.largeTxAt+b.largeTxLen-3])
+
+		incomplete, err := trailingIncompleteTx(relayLogs, relayLogs[0], uint64(lastAt))
+
+		require.NoError(t, err)
+		require.NotNil(t, incomplete)
+		assert.Equal(t, int64(lastAt-b.largeTxAt), incomplete.received)
+	})
+
+	t.Run("a crash tore the GTID event", func(t *testing.T) {
+		b := realBinlogs[1]
+		content := b.read(t)
+		relayLogs := crashedRelayLogs(t, content[:eventEnd(content, b.largeTxAt)-3])
+
+		incomplete, err := trailingIncompleteTx(relayLogs, relayLogs[0], uint64(b.largeTxAt))
+
+		require.NoError(t, err)
+		assert.Nil(t, incomplete)
+	})
+
 	t.Run("a source log past 4GiB", func(t *testing.T) {
 		b := realBinlogs[1]
 		content := b.read(t)
