@@ -1161,7 +1161,7 @@ const (
 	// Deprecated, preserved only for backward compatibility
 	ConditionClusterSetReplicationRunning string = "ClusterSetReplicationRunning"
 	// Deprecated: replaced by ConditionPrimaryWritable and
-	// ConditionFailoverInProgress, kept to remove it from existing clusters.
+	// ConditionFailoverInProgress from crVersion 1.4.0, still set before it.
 	ConditionAsyncFailoverBlocked string = "AsyncFailoverBlocked"
 )
 

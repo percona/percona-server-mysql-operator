@@ -21,6 +21,21 @@ import (
 // recovery as over.
 const RecoveryClaimIdle = 5 * time.Minute
 
+const (
+	// SourcePodWait is how long the pre-failover hook waits for a deleted
+	// primary's pod to be rescheduled before it starts fetching the binary logs.
+	SourcePodWait = 2 * time.Minute
+	// ProbeTimeout bounds the hook's look at the source before it promotes.
+	ProbeTimeout = time.Minute
+)
+
+// FailoverOverrun is how long past its timeout a failover may still succeed:
+// an attempt started just before the timeout waits for the source pod first,
+// fetches the binary logs for the rest of the timeout, then probes the source.
+func FailoverOverrun(timeout time.Duration) time.Duration {
+	return min(SourcePodWait, timeout) + ProbeTimeout
+}
+
 // Recovery is an entry of orchestrator's recovery audit.
 type Recovery struct {
 	UID      string `json:"UID"`

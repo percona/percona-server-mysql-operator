@@ -27,11 +27,6 @@ const (
 	execSlack      = 10 * time.Second
 	defaultTimeout = time.Hour
 
-	// probeTimeout bounds the worker's look at the source before a forced promotion
-	probeTimeout = time.Minute
-
-	// sourcePodWait is how long the splice waits for a deleted primary's pod to be rescheduled
-	sourcePodWait = 2 * time.Minute
 	sourcePodPoll = 2 * time.Second
 )
 
@@ -101,11 +96,13 @@ func runFailover(ctx context.Context, args []string) error {
 			}
 		}
 
+		stopSeen := g.keepSeen(ctx, *source)
 		if remaining <= 0 {
 			err = timedOut(ctx, g, *source, *target, *timeout, policy)
 		} else {
 			err = failover(ctx, *source, *target, remaining)
 		}
+		stopSeen()
 
 		switch {
 		case isSourceRecovered(err):
@@ -175,7 +172,7 @@ const (
 // budget itself is enforced through what the worker is given, not through
 // this deadline.
 func hookTimeout(timeout time.Duration) time.Duration {
-	return timeout + sourcePodWait + probeTimeout + ackWait + execSlack
+	return timeout + orchestrator.SourcePodWait + orchestrator.ProbeTimeout + ackWait + execSlack
 }
 
 // ackRecovery acknowledges the recovery running the hook, which lifts the
@@ -357,7 +354,7 @@ func failover(ctx context.Context, source, target string, timeout time.Duration)
 		return nil
 	}
 
-	if err := waitForSourcePod(ctx, c, source, min(sourcePodWait, timeout)); err != nil {
+	if err := waitForSourcePod(ctx, c, source, min(orchestrator.SourcePodWait, timeout)); err != nil {
 		return err
 	}
 
@@ -424,7 +421,7 @@ func startReceivers(ctx context.Context, c *cluster, source string) {
 func probeSource(ctx context.Context, c *cluster, source, candidate string) error {
 	err := waitForSourcePod(ctx, c, source, 0)
 	if err == nil {
-		err = runWorker(ctx, c, source, candidate, "-probe", "-timeout", probeTimeout.String())
+		err = runWorker(ctx, c, source, candidate, "-probe", "-timeout", orchestrator.ProbeTimeout.String())
 	}
 	if errors.Is(err, errNoSourcePod) {
 		log.Info("Source pod is gone, nothing to probe", "source", source)

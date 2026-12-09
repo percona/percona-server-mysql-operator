@@ -128,6 +128,27 @@ func (g *gate) holder(source string) (string, time.Duration, bool, error) {
 // which also waits for the last beat to land. The hook keeps its claim for as
 // long as it runs, so only a claim whose hook has exited can go idle.
 func (g *gate) keepClaim(ctx context.Context, source string) (stop func()) {
+	return g.keep(ctx, func() {
+		if err := g.touch(claimDir, source); err != nil {
+			log.Error(err, "failed to keep the claim", "source", source)
+		}
+	})
+}
+
+// keepSeen keeps the first-seen mark of source from going idle while an
+// attempt runs, which may take longer than the idle bound. Only call it once
+// the attempt has its own mark: a stale one must not be revived.
+func (g *gate) keepSeen(ctx context.Context, source string) (stop func()) {
+	return g.keep(ctx, func() {
+		if err := g.refreshSeen(source); err != nil {
+			log.Error(err, "failed to keep the failover timeout", "source", source)
+		}
+	})
+}
+
+// keep calls beat every g.beat until the returned func is called, which also
+// waits for the last beat to land.
+func (g *gate) keep(ctx context.Context, beat func()) (stop func()) {
 	ctx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 
@@ -142,9 +163,7 @@ func (g *gate) keepClaim(ctx context.Context, source string) (stop func()) {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				if err := g.touch(claimDir, source); err != nil {
-					log.Error(err, "failed to keep the claim", "source", source)
-				}
+				beat()
 			}
 		}
 	}()
@@ -245,6 +264,10 @@ func (g *gate) readSeen(source string) (first time.Time, ok, stale bool, err err
 	}
 
 	content, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		// cleared since the stat
+		return time.Time{}, false, false, nil
+	}
 	if err != nil {
 		return time.Time{}, false, false, errors.Wrapf(err, "read %s", path)
 	}

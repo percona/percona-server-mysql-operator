@@ -107,9 +107,11 @@ commands:
           retry=$((retry + 1))
       done
 
+      # The operator gives the last attempt the time it may still take past
+      # the timeout before it reports the abort.
       retry=0
       until [[ $(get_cluster_condition_reason "${cluster}" PrimaryWritable) == "FailoverAborted" ]]; do
-          if [[ ${retry} -ge 24 ]]; then
+          if [[ ${retry} -ge 60 ]]; then
               echo "PrimaryWritable never became False/FailoverAborted"
               kubectl -n "${NAMESPACE}" get ps "${cluster}" -o jsonpath='{.status.conditions}'
               exit 1

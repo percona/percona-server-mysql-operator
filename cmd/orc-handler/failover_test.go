@@ -16,6 +16,7 @@ import (
 	apiv1 "github.com/percona/percona-server-mysql-operator/api/v1"
 	failoverlock "github.com/percona/percona-server-mysql-operator/cmd/internal/failover"
 	"github.com/percona/percona-server-mysql-operator/pkg/naming"
+	"github.com/percona/percona-server-mysql-operator/pkg/orchestrator"
 )
 
 func TestPodName(t *testing.T) {
@@ -259,7 +260,7 @@ func TestTimedOutAborts(t *testing.T) {
 func TestHookTimeoutOutlastsTheBudget(t *testing.T) {
 	timeout := time.Hour
 
-	assert.GreaterOrEqual(t, hookTimeout(timeout), timeout+sourcePodWait+probeTimeout+ackWait)
+	assert.GreaterOrEqual(t, hookTimeout(timeout), timeout+orchestrator.SourcePodWait+orchestrator.ProbeTimeout+ackWait)
 }
 
 func TestIsSourceRecovered(t *testing.T) {
