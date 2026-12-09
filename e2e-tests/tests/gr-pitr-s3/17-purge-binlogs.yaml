@@ -1,7 +1,7 @@
 apiVersion: kuttl.dev/v1beta1
 kind: TestStep
 commands:
-  - timeout: 600
+  - timeout: 900
     script: |-
       set -o errexit
       set -o pipefail
@@ -12,12 +12,27 @@ commands:
       cluster_name=$(get_cluster_name)
       host="-h $(get_router_service "${cluster_name}")"
 
-      # Rotate binary logs a few times, so there are several binlogs to purge.
-      for i in 1 2 3; do
-          run_mysql "INSERT myDB.myTable (id) VALUES (30050${i})" "${host}"
-          run_mysql "FLUSH BINARY LOGS" "${host}"
+      # The binlog server writes its own binary logs and rotates them only when
+      # they reach rewriteFileSize (128M by default), FLUSH BINARY LOGS on MySQL
+      # doesn't rotate them. Use small files to get several binlogs to purge.
+      binlog_server_uid=$(kubectl -n "${NAMESPACE}" get pod "${cluster_name}-binlog-server-0" -o jsonpath='{.metadata.uid}')
+      kubectl -n "${NAMESPACE}" patch ps "${cluster_name}" --type merge \
+          -p '{"spec":{"backup":{"pitr":{"binlogServer":{"rewriteFileSize":"16K"}}}}}'
+
+      retry=0
+      until [[ $(kubectl -n "${NAMESPACE}" get pod "${cluster_name}-binlog-server-0" -o jsonpath='{.metadata.uid}' 2>/dev/null) != "${binlog_server_uid}" ]] \
+          && kubectl -n "${NAMESPACE}" wait --for=condition=Ready "pod/${cluster_name}-binlog-server-0" --timeout=10s; do
+          sleep 5
+          retry=$((retry + 1))
+          if [[ ${retry} -ge 60 ]]; then
+              echo "binlog server was not restarted with the new rewriteFileSize"
+              exit 1
+          fi
       done
-      run_mysql "INSERT myDB.myTable (id) VALUES (300504)" "${host}"
+
+      # ~160K of writes rolls several 16K binlog files.
+      fill_binlog "${host}"
+      fill_binlog "${host}"
 
       retry=0
       until [[ $(get_binlog_server_index "${cluster_name}" | wc -l) -ge 3 ]]; do

@@ -15,7 +15,6 @@ commands:
       last=$(get_binlog_server_index "${cluster_name}" | tail -1)
       kubectl -n "${NAMESPACE}" create configmap 18-binlogs-after-purge --from-literal=last="${last}"
 
-      run_mysql "INSERT myDB.myTable (id) VALUES (300505)" "${host}"
-      run_mysql "FLUSH BINARY LOGS" "${host}"
-      run_mysql "INSERT myDB.myTable (id) VALUES (300506)" "${host}"
+      # The binlog server rotates its binlogs by size (rewriteFileSize=16K, set in step 17).
+      fill_binlog "${host}"
 
