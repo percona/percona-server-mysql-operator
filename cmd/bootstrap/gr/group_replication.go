@@ -293,20 +293,12 @@ func podOrdinal(host string) (int, bool) {
 	return n, true
 }
 
-// isLowestOrdinal reports whether host should create the cluster. After a
-// restore every pod can see the others, and only mysql-0 still has the data.
-func isLowestOrdinal(host string, peers sets.Set[string]) bool {
-	local, ok := podOrdinal(host)
-	if !ok {
-		return false
-	}
-	for _, peer := range peers.UnsortedList() {
-		n, ok := podOrdinal(peer)
-		if ok && n < local {
-			return false
-		}
-	}
-	return true
+// isFirstOrdinal reports whether host is the StatefulSet pod with ordinal 0.
+// After a restore only mysql-0 keeps its PVC, so only it may create the cluster.
+// This must not depend on which peers DNS currently returns.
+func isFirstOrdinal(host string) bool {
+	n, ok := podOrdinal(host)
+	return ok && n == 0
 }
 
 func (m *mysqlsh) metadataPresent(ctx context.Context) (bool, error) {
@@ -618,39 +610,65 @@ func Bootstrap(ctx context.Context) error {
 			if err != nil {
 				return errors.Wrap(err, "connect to the cluster")
 			}
-		} else if present, err := localShell.metadataPresent(ctx); err != nil {
-			return err
-		} else if !present {
-			// The restore job drops the donor schema. rebootClusterFromCompleteOutage
-			// cannot run without it. mysql-0 still has the data; the other pods wait.
-			if !isLowestOrdinal(localShell.host, peers) {
-				log.Printf("No InnoDB Cluster metadata; waiting for the lowest ordinal to create the cluster")
+
+			if err := utils.RemoveRestoredMarker(); err != nil {
+				log.Printf("WARNING: failed to remove %s: %v", utils.RestoredMarkerFile, err)
+			}
+		} else {
+			// Only a restore job may tell us that missing metadata is expected.
+			// Anything else (e.g. an empty PVC after a full crash) must go through
+			// full cluster crash recovery, otherwise we could create an empty
+			// cluster and clone it over members that still have the data.
+			restored := false
+			if !present {
+				restored, err = utils.RestoredWithoutMetadata()
+				if err != nil {
+					return errors.Wrap(err, "check restore marker")
+				}
+			}
+
+			if !restored {
+				log.Printf("Can't connect to any of the peers, we need to reboot")
+
+				if err := handleFullClusterCrash(ctx, mysqlshVer); err != nil {
+					return errors.Wrap(err, "handle full cluster crash")
+				}
+
+				// force restart container
 				os.Exit(1)
 			}
-			log.Printf("No InnoDB Cluster metadata; creating a cluster instead of rebooting")
+
+			if os.Getenv("BOOTSTRAP_MODE") == string(apiv1.BootstrapModeManual) {
+				log.Printf("Manual bootstrap mode: restored datadir has no InnoDB Cluster metadata, skipping cluster creation")
+				return nil
+			}
+
+			// The restore controller keeps only the mysql-0 PVC, so only mysql-0
+			// has the restored data. Never create the cluster anywhere else.
+			if !isFirstOrdinal(localShell.host) {
+				log.Printf("Restored datadir on %s is not mysql-0; waiting for mysql-0 to create the cluster", localShell.host)
+				os.Exit(1)
+			}
+
+			log.Printf("Restored datadir has no InnoDB Cluster metadata; creating cluster %s", localShell.clusterName)
 			createOpts, err := getCreateClusterOpts(myCnf)
 			if err != nil {
 				return errors.Wrap(err, "get createCluster options")
 			}
 			if err := localShell.createCluster(ctx, createOpts); err != nil {
 				if errors.Is(err, errRebootClusterFromCompleteOutage) {
-					return errors.Wrap(err, "create cluster without metadata")
+					return errors.Wrap(err, "create cluster on restored datadir")
 				}
 				return err
 			}
+			if err := utils.RemoveRestoredMarker(); err != nil {
+				log.Printf("WARNING: failed to remove %s: %v", utils.RestoredMarkerFile, err)
+			}
+
 			shell, err = connectToCluster(ctx, peers, mysqlshVer)
 			if err != nil {
 				return errors.Wrap(err, "connect to the cluster")
 			}
-		} else {
-			log.Printf("Can't connect to any of the peers, we need to reboot")
-
-			if err := handleFullClusterCrash(ctx, mysqlshVer); err != nil {
-				return errors.Wrap(err, "handle full cluster crash")
-			}
-
-			// force restart container
-			os.Exit(1)
 		}
 	}
 

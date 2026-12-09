@@ -207,6 +207,20 @@ func LockExists(lockName string) (bool, error) {
 	return fileExists(fmt.Sprintf("/var/lib/mysql/%s.lock", lockName))
 }
 
+// RestoredMarkerFile is written by the restore prepare/PITR jobs after they drop
+// the donor InnoDB Cluster metadata. Must match RESTORED_MARKER_FILE in build/lib/util.sh.
+const RestoredMarkerFile = "/var/lib/mysql/restored-without-innodb-metadata"
+
+// RestoredWithoutMetadata reports whether this datadir was restored from a
+// backup and its InnoDB Cluster metadata was dropped by the restore job.
+func RestoredWithoutMetadata() (bool, error) {
+	return fileExists(RestoredMarkerFile)
+}
+
+func RemoveRestoredMarker() error {
+	return removeFile(RestoredMarkerFile)
+}
+
 func removeFile(name string) error {
 	if err := os.Remove(name); err != nil {
 		if os.IsNotExist(err) {

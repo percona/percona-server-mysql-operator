@@ -4,7 +4,6 @@ import (
 	"testing"
 
 	v "github.com/hashicorp/go-version"
-	"k8s.io/apimachinery/pkg/util/sets"
 )
 
 func TestMetadataTooOldForShell(t *testing.T) {
@@ -29,21 +28,23 @@ func TestMetadataTooOldForShell(t *testing.T) {
 	}
 }
 
-func TestIsLowestOrdinal(t *testing.T) {
+func TestIsFirstOrdinal(t *testing.T) {
 	t.Parallel()
 
-	peers := sets.New[string](
-		"gr-big-data-mysql-0.gr-big-data-mysql.ns",
-		"gr-big-data-mysql-1.gr-big-data-mysql.ns",
-		"gr-big-data-mysql-2.gr-big-data-mysql.ns",
-	)
-	if !isLowestOrdinal("gr-big-data-mysql-0.gr-big-data-mysql.ns", peers) {
+	if !isFirstOrdinal("gr-big-data-mysql-0.gr-big-data-mysql.ns") {
 		t.Fatal("mysql-0 should create the restored cluster")
 	}
-	if isLowestOrdinal("gr-big-data-mysql-1.gr-big-data-mysql.ns", peers) {
+	if isFirstOrdinal("gr-big-data-mysql-1.gr-big-data-mysql.ns") {
 		t.Fatal("mysql-1 should wait for mysql-0")
 	}
-	if isLowestOrdinal("not-a-pod", peers) {
+	// mysql-0 missing from DNS must not promote mysql-1.
+	if isFirstOrdinal("gr-big-data-mysql-1") {
+		t.Fatal("mysql-1 must never create the restored cluster")
+	}
+	if isFirstOrdinal("gr-big-data-mysql-10.gr-big-data-mysql.ns") {
+		t.Fatal("mysql-10 is not ordinal 0")
+	}
+	if isFirstOrdinal("not-a-pod") {
 		t.Fatal("unparseable host must not create a cluster")
 	}
 }

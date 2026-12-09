@@ -151,6 +151,11 @@ stop_mysqld() {
 	mysqladmin_exec shutdown 2>/dev/null
 }
 
+# Bootstrap creates a new InnoDB Cluster only when this marker is present and
+# the metadata schema is gone. Without the marker, missing metadata is handled
+# as a full cluster crash. Must match cmd/bootstrap/utils.RestoredMarkerFile.
+RESTORED_MARKER_FILE="${DATADIR}/restored-without-innodb-metadata"
+
 # A restored datadir keeps the donor InnoDB Cluster metadata and a persisted
 # group_replication_group_name, but the pod gets a new server_uuid. Bootstrap
 # cannot reboot that cluster. Drop the schema here, while mysqld is offline to
@@ -158,13 +163,14 @@ stop_mysqld() {
 drop_restored_innodb_metadata() {
 	local schemas
 	schemas=$(mysql_exec "SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name = 'mysql_innodb_cluster_metadata';")
-	mysql_exec "SET GLOBAL super_read_only = OFF;"
-	mysql_exec "SET GLOBAL read_only = OFF;"
 	if [ "${schemas}" != "0" ]; then
 		log "Dropping restored InnoDB Cluster metadata so bootstrap can create a new cluster"
-		mysql_exec "DROP DATABASE IF EXISTS mysql_innodb_cluster_metadata;"
+		# Keep the drop out of the binlog: it must not get a GTID, reach the
+		# binlog server or replicate downstream.
+		mysql_exec "SET GLOBAL super_read_only = OFF; SET GLOBAL read_only = OFF; SET SESSION sql_log_bin = 0; DROP DATABASE IF EXISTS mysql_innodb_cluster_metadata;"
 	fi
 	# Ignore failure when the Group Replication plugin is not loaded.
 	mysql_exec "RESET PERSIST IF EXISTS group_replication_group_name;" \
 		|| log "WARNING: could not reset persisted group_replication_group_name"
+	touch "${RESTORED_MARKER_FILE}"
 }
