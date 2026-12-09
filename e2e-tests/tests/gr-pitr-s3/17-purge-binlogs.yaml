@@ -1,0 +1,53 @@
+apiVersion: kuttl.dev/v1beta1
+kind: TestStep
+commands:
+  - timeout: 600
+    script: |-
+      set -o errexit
+      set -o pipefail
+      set -o xtrace
+
+      source ../../functions
+
+      cluster_name=$(get_cluster_name)
+      host="-h $(get_router_service "${cluster_name}")"
+
+      # Rotate binary logs a few times, so there are several binlogs to purge.
+      for i in 1 2 3; do
+          run_mysql "INSERT myDB.myTable (id) VALUES (30050${i})" "${host}"
+          run_mysql "FLUSH BINARY LOGS" "${host}"
+      done
+      run_mysql "INSERT myDB.myTable (id) VALUES (300504)" "${host}"
+
+      retry=0
+      until [[ $(get_binlog_server_index "${cluster_name}" | wc -l) -ge 3 ]]; do
+          sleep 10
+          retry=$((retry + 1))
+          if [[ ${retry} -ge 30 ]]; then
+              echo "binlog server did not upload at least 3 binary logs"
+              get_binlog_server_index "${cluster_name}"
+              exit 1
+          fi
+      done
+
+      index=$(get_binlog_server_index "${cluster_name}")
+      echo "${index}"
+
+      # The latest binary log can't be purged. Keep the last two binary logs,
+      # so the target stays valid even if the binlog server rotates once more
+      # before it is stopped.
+      count=$(echo "${index}" | wc -l)
+      up_to=$(echo "${index}" | sed -n "$((count - 2))p")
+      next=$(echo "${index}" | sed -n "$((count - 1))p")
+      first=$(echo "${index}" | head -1)
+      purged_count=$((count - 2))
+
+      kubectl -n "${NAMESPACE}" create configmap 17-purge-binlogs \
+          --from-literal=first="${first}" \
+          --from-literal=upTo="${up_to}" \
+          --from-literal=next="${next}" \
+          --from-literal=purgedCount="${purged_count}"
+
+      kubectl -n "${NAMESPACE}" annotate ps "${cluster_name}" "percona.com/purge-binlogs-up-to=${up_to}"
+
+

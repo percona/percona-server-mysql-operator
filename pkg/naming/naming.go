@@ -57,6 +57,12 @@ const (
 	// value is a MySQL pod name, or "true" to let the operator pick one. It is
 	// refused while the cluster has a writable primary.
 	AnnotationForcePromote AnnotationKey = perconaPrefix + "force-promote-with-possible-data-loss"
+
+	// AnnotationPurgeBinlogsUpTo asks the operator to purge binary logs stored by
+	// the binlog server. Its value is the name of the last binary log (inclusive)
+	// to purge, e.g. "binlog.000003". The operator removes the annotation once
+	// the purge is finished and reports the result in .status.binlogPurge.
+	AnnotationPurgeBinlogsUpTo AnnotationKey = perconaPrefix + "purge-binlogs-up-to"
 )
 
 const (

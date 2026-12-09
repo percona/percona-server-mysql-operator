@@ -280,6 +280,13 @@ func (r *PerconaServerMySQLRestoreReconciler) Reconcile(ctx context.Context, req
 			return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
 		}
 
+		if cluster.BinlogPurgeInProgress() {
+			status.State = apiv1.RestoreNew
+			status.StateDesc = "Binlog purge is in progress"
+			log.Info("Binlog purge is in progress, waiting for it to finish")
+			return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
+		}
+
 		if err := r.validate(ctx, cr, cluster); err != nil {
 			status.State = apiv1.RestoreError
 			status.StateDesc = errors.Cause(err).Error()

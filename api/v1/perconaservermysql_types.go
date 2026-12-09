@@ -1157,6 +1157,11 @@ const (
 	ConditionAsyncFailoverBlocked        string = "AsyncFailoverBlocked"
 	ConditionReplicationLagging          string = "ReplicationLagging"
 
+	// ConditionBinlogsPurged reports the last binlog purge requested with the
+	// percona.com/purge-binlogs-up-to annotation. Unknown means the purge is
+	// in progress, True means it succeeded and False means it failed.
+	ConditionBinlogsPurged string = "BinlogsPurged"
+
 	// Deprecated, preserved only for backward compatibility
 	ConditionClusterSetReplicationRunning string = "ClusterSetReplicationRunning"
 )
@@ -1164,6 +1169,16 @@ const (
 const (
 	ClusterSetMemberReasonPrimary = "Primary"
 	ClusterSetMemberReasonReplica = "Replica"
+)
+
+// Reasons of the BinlogsPurged condition.
+const (
+	BinlogPurgeReasonStopping       = "StoppingBinlogServer"
+	BinlogPurgeReasonRunning        = "PurgeJobRunning"
+	BinlogPurgeReasonSucceeded      = "PurgeSucceeded"
+	BinlogPurgeReasonFailed         = "PurgeFailed"
+	BinlogPurgeReasonInvalidRequest = "InvalidRequest"
+	BinlogPurgeReasonCancelled      = "Cancelled"
 )
 
 // PerconaServerMySQL is the Schema for the perconaservermysqls API
@@ -2030,6 +2045,12 @@ func (cr *PerconaServerMySQL) PiTREnabled() bool {
 	return cr.Spec.Backup != nil &&
 		cr.Spec.Backup.PiTR.Enabled &&
 		cr.Spec.Backup.PiTR.BinlogServer != nil
+}
+
+// BinlogPurgeInProgress returns true if the binlog server is stopped
+// (or being stopped) by the operator to purge binary logs.
+func (cr *PerconaServerMySQL) BinlogPurgeInProgress() bool {
+	return meta.IsStatusConditionPresentAndEqual(cr.Status.Conditions, ConditionBinlogsPurged, metav1.ConditionUnknown)
 }
 
 func (cr *PerconaServerMySQL) AppliedClusterType() ClusterType {
