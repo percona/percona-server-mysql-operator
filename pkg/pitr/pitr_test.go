@@ -886,6 +886,53 @@ func TestRestoreJob(t *testing.T) {
 				assert.NotContains(t, envToMap(container.Env), "KEYRING_VAULT_PATH")
 			},
 		},
+		"drops cluster metadata in auto bootstrap mode": {
+			cluster: &apiv1.PerconaServerMySQL{
+				Name: "cluster", Namespace: "ns",
+				Spec: apiv1.PerconaServerMySQLSpec{
+					SecretsName:   "secrets",
+					SSLSecretName: "ssl",
+					Backup: &apiv1.BackupSpec{
+						PiTR: apiv1.PiTRSpec{
+							BinlogServer: &apiv1.BinlogServerSpec{},
+						},
+					},
+				},
+			},
+			restore: &apiv1.PerconaServerMySQLRestore{
+				Name: "restore", Namespace: "ns",
+			},
+			storage:   &apiv1.BackupStorageSpec{},
+			initImage: "init:latest",
+			verify: func(t *testing.T, job *batchv1.Job) {
+				assert.Equal(t, "true", envToMap(job.Spec.Template.Spec.Containers[0].Env)["DROP_CLUSTER_METADATA"])
+			},
+		},
+		"keeps cluster metadata in manual bootstrap mode": {
+			cluster: &apiv1.PerconaServerMySQL{
+				Name: "cluster", Namespace: "ns",
+				Spec: apiv1.PerconaServerMySQLSpec{
+					SecretsName:   "secrets",
+					SSLSecretName: "ssl",
+					Backup: &apiv1.BackupSpec{
+						PiTR: apiv1.PiTRSpec{
+							BinlogServer: &apiv1.BinlogServerSpec{},
+						},
+					},
+					MySQL: apiv1.MySQLSpec{
+						Bootstrap: apiv1.BootstrapConfig{Mode: new(apiv1.BootstrapModeManual)},
+					},
+				},
+			},
+			restore: &apiv1.PerconaServerMySQLRestore{
+				Name: "restore", Namespace: "ns",
+			},
+			storage:   &apiv1.BackupStorageSpec{},
+			initImage: "init:latest",
+			verify: func(t *testing.T, job *batchv1.Job) {
+				assert.Equal(t, "false", envToMap(job.Spec.Template.Spec.Containers[0].Env)["DROP_CLUSTER_METADATA"])
+			},
+		},
 	}
 
 	for name, tt := range tests {
