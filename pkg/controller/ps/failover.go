@@ -38,13 +38,6 @@ const (
 	reasonFailoverUnknown         = "FailoverUnknown"
 )
 
-// reportsFailoverProgress tells whether the cluster gets PrimaryWritable and
-// FailoverInProgress. Older crVersions keep AsyncFailoverBlocked: their
-// orc-handler can't tell the operator whether a failover is running.
-func reportsFailoverProgress(cr *apiv1.PerconaServerMySQL) bool {
-	return cr.CompareVersion("1.4.0") >= 0
-}
-
 // reconcileAsyncFailover keeps the cluster's failover state visible and serves
 // the break-glass annotation.
 func (r *PerconaServerMySQLReconciler) reconcileAsyncFailover(ctx context.Context, cr *apiv1.PerconaServerMySQL) error {
@@ -89,7 +82,7 @@ func (r *PerconaServerMySQLReconciler) reconcileAsyncFailover(ctx context.Contex
 	}
 
 	obs.primary = primary
-	if reportsFailoverProgress(cr) && primary.Alias != "" && !hasWritablePrimary(primary) && !isSwitchover(primary) {
+	if cr.CompareVersion("1.4.0") >= 0 && primary.Alias != "" && !hasWritablePrimary(primary) && !isSwitchover(primary) {
 		obs.failover, obs.seenKnown = r.failoverOf(ctx, cr, primary.Key.Hostname)
 	}
 
@@ -150,7 +143,8 @@ func (r *PerconaServerMySQLReconciler) failoverOf(ctx context.Context, cr *apiv1
 }
 
 func (r *PerconaServerMySQLReconciler) reconcileFailoverConditions(ctx context.Context, cr *apiv1.PerconaServerMySQL, obs failoverObservation) error {
-	if !reportsFailoverProgress(cr) {
+	// older orc-handlers can't tell whether a failover is running
+	if cr.CompareVersion("1.4.0") < 0 {
 		return r.reconcileAsyncFailoverBlocked(ctx, cr, obs.primary)
 	}
 
@@ -164,6 +158,9 @@ func (r *PerconaServerMySQLReconciler) reconcileFailoverConditions(ctx context.C
 	now := time.Now()
 
 	return r.updateFailoverConditions(ctx, cr, func(conds *[]metav1.Condition) {
+		// left behind by crVersion < 1.4.0, drop once it's unsupported
+		meta.RemoveStatusCondition(conds, apiv1.ConditionAsyncFailoverBlocked)
+
 		setFailoverConditions(conds, cr.Generation, spec, obs, now)
 	})
 }
@@ -184,7 +181,7 @@ func (r *PerconaServerMySQLReconciler) updateFailoverConditions(ctx context.Cont
 }
 
 func (r *PerconaServerMySQLReconciler) removeFailoverConditions(ctx context.Context, cr *apiv1.PerconaServerMySQL) error {
-	if !reportsFailoverProgress(cr) {
+	if cr.CompareVersion("1.4.0") < 0 {
 		return nil
 	}
 
@@ -235,8 +232,6 @@ func (r *PerconaServerMySQLReconciler) reconcileAsyncFailoverBlocked(
 // setFailoverConditions keeps PrimaryWritable up to date and sets
 // FailoverInProgress only while the hook is still within its timeout.
 func setFailoverConditions(conds *[]metav1.Condition, generation int64, spec *apiv1.FailoverSpec, obs failoverObservation, now time.Time) {
-	meta.RemoveStatusCondition(conds, apiv1.ConditionAsyncFailoverBlocked)
-
 	writable := metav1.Condition{
 		Type:               apiv1.ConditionPrimaryWritable,
 		ObservedGeneration: generation,

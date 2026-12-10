@@ -58,7 +58,6 @@ func TestSetFailoverConditions(t *testing.T) {
 	recovering := metav1.Condition{Type: apiv1.ConditionFailoverInProgress, Status: metav1.ConditionTrue, Reason: reasonRecovering}
 	aborted := metav1.Condition{Type: apiv1.ConditionPrimaryWritable, Status: metav1.ConditionFalse, Reason: reasonFailoverAborted}
 	unknown := metav1.Condition{Type: apiv1.ConditionFailoverInProgress, Status: metav1.ConditionUnknown, Reason: reasonFailoverUnknown}
-	blocked := metav1.Condition{Type: apiv1.ConditionAsyncFailoverBlocked, Status: metav1.ConditionTrue, Reason: "NoWritablePrimary"}
 
 	type want struct {
 		writable   metav1.ConditionStatus
@@ -148,11 +147,6 @@ func TestSetFailoverConditions(t *testing.T) {
 			obs:      failoverObservation{primary: dead, failover: orchestrator.Failover{FirstSeen: now.Add(-time.Minute)}, seenKnown: true},
 			want:     want{writable: metav1.ConditionFalse, reason: reasonRecovering, inProgress: metav1.ConditionTrue},
 		},
-		"drops the condition it replaces": {
-			existing: []metav1.Condition{blocked},
-			obs:      failoverObservation{primary: writable, seenKnown: true},
-			want:     want{writable: metav1.ConditionTrue, reason: reasonPrimaryWritable},
-		},
 	}
 
 	for name, tt := range tests {
@@ -176,8 +170,6 @@ func TestSetFailoverConditions(t *testing.T) {
 				require.NotNil(t, fip)
 				assert.Equal(t, tt.want.inProgress, fip.Status)
 			}
-
-			assert.Nil(t, meta.FindStatusCondition(conds, apiv1.ConditionAsyncFailoverBlocked))
 		})
 	}
 }
@@ -216,6 +208,29 @@ func TestSetFailoverConditionsNamesTheDeadline(t *testing.T) {
 			assert.Equal(t, tt.want, fip.Message)
 		})
 	}
+}
+
+func TestFailoverConditionsDropAsyncFailoverBlocked(t *testing.T) {
+	cr, err := readDefaultCR("async-failover", "upgraded")
+	require.NoError(t, err)
+	cr.Spec.CRVersion = "1.4.0"
+	cr.Spec.MySQL.Size = 3
+	cr.Status.Conditions = []metav1.Condition{{
+		Type: apiv1.ConditionAsyncFailoverBlocked, Status: metav1.ConditionTrue, Reason: reasonNoWritablePrimary,
+		LastTransitionTime: metav1.Now(),
+	}}
+
+	r := &PerconaServerMySQLReconciler{
+		Client: fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(cr).WithStatusSubresource(cr).Build(),
+	}
+
+	writable := &orchestrator.Instance{Alias: "upgraded-mysql-0", IsLastCheckValid: true}
+	require.NoError(t, r.reconcileFailoverConditions(t.Context(), cr, failoverObservation{primary: writable, seenKnown: true}))
+
+	got := new(apiv1.PerconaServerMySQL)
+	require.NoError(t, r.Client.Get(t.Context(), client.ObjectKeyFromObject(cr), got))
+	assert.Nil(t, meta.FindStatusCondition(got.Status.Conditions, apiv1.ConditionAsyncFailoverBlocked))
+	assert.NotNil(t, meta.FindStatusCondition(got.Status.Conditions, apiv1.ConditionPrimaryWritable))
 }
 
 func TestFailoverConditionsBefore140(t *testing.T) {
@@ -257,7 +272,7 @@ func TestFailoverConditionsSinglePod(t *testing.T) {
 		Type: apiv1.ConditionPrimaryWritable, Status: metav1.ConditionFalse, Reason: reasonNoWritablePrimary,
 		LastTransitionTime: metav1.Now(),
 	}}
-	require.True(t, reportsFailoverProgress(cr))
+	require.True(t, cr.CompareVersion("1.4.0") >= 0)
 
 	r := &PerconaServerMySQLReconciler{
 		Client: fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(cr).WithStatusSubresource(cr).Build(),
