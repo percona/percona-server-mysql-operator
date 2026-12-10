@@ -86,6 +86,14 @@ func (r *PerconaServerMySQLReconciler) reconcileFullClusterCrash(ctx context.Con
 		log.Info("Attempting to reboot cluster from complete outage", "pod", pod.Name, "host", podFQDN)
 		err = mysh.RebootClusterFromCompleteOutageWithExec(ctx, cr.InnoDBClusterName())
 		if err == nil {
+			// The metadata may be older than the mysql-shell in the pod supports, e.g.
+			// after the cluster was restarted with a newer image. The rebooted pod is
+			// not bootstrapped again, so upgrade it here. On failure, the bootstrap of
+			// a member joining later upgrades it.
+			// This is no-op if the metadata version is up-to-date.
+			if err := mysh.UpgradeMetadataWithExec(ctx); err != nil {
+				log.Error(err, "failed to upgrade metadata after reboot", "pod", pod.Name, "host", podFQDN)
+			}
 			r.finishFullClusterCrashRecovery(ctx, cr, &pod, podFQDN)
 			break
 		}

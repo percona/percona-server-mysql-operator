@@ -1050,6 +1050,38 @@ get_operator_pod() {
 		-o 'jsonpath={.items[].metadata.name}'
 }
 
+# Waits until the leader election Lease is held by a live operator pod. After
+# the operator is redeployed, the Lease can still name the old pod until it
+# expires, and until the new pod takes it over nothing is reconciled.
+wait_for_operator_lease() {
+	local timeout=${1:-180}
+	local ns=${OPERATOR_NS:-$NAMESPACE}
+	local lease
+	lease=$(kubectl get deployment percona-server-mysql-operator -n "${ns}" \
+		-o 'jsonpath={.spec.template.spec.containers[0].env[?(@.name=="PSO_LEADER_ELECTION_LEASE_NAME")].value}')
+	lease=${lease:-08db2feb.percona.com}
+
+	local elapsed=0
+	local holder pod
+	while :; do
+		# holderIdentity is "<pod name>_<uuid>"
+		holder=$(kubectl get lease "${lease}" -n "${ns}" -o 'jsonpath={.spec.holderIdentity}' 2>/dev/null || true)
+		pod=${holder%%_*}
+		if [[ -n ${pod} ]] \
+			&& kubectl get pod "${pod}" -n "${ns}" >/dev/null 2>&1 \
+			&& [[ -z $(kubectl get pod "${pod}" -n "${ns}" -o 'jsonpath={.metadata.deletionTimestamp}') ]]; then
+			echo "lease ${lease} is held by ${pod}"
+			return 0
+		fi
+		if ((elapsed >= timeout)); then
+			echo "Timeout (${timeout}s) exceeded while waiting for a live operator pod to hold lease ${lease} (holder: '${holder}')"
+			return 1
+		fi
+		sleep 5
+		elapsed=$((elapsed + 5))
+	done
+}
+
 get_operator_image() {
 	kubectl get pods -n "${OPERATOR_NS:-$NAMESPACE}" \
 		--selector=app.kubernetes.io/name=percona-server-mysql-operator \
