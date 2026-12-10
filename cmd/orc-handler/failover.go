@@ -23,8 +23,6 @@ import (
 const failoverBinary = "/opt/percona/failover"
 
 const (
-	// execSlack is the margin on top of everything the hook is known to wait for
-	execSlack      = 10 * time.Second
 	defaultTimeout = time.Hour
 
 	sourcePodPoll = 2 * time.Second
@@ -161,7 +159,7 @@ const (
 // budget itself is enforced through what the worker is given, not through
 // this deadline.
 func hookTimeout(timeout time.Duration) time.Duration {
-	return timeout + orchestrator.SourcePodWait + orchestrator.ProbeTimeout + ackWait + execSlack
+	return timeout + orchestrator.SourcePodWait + orchestrator.ProbeTimeout + ackWait + orchestrator.HookExecSlack
 }
 
 // ackRecovery acknowledges the recovery running the hook, which lifts the
@@ -346,9 +344,8 @@ func failover(ctx context.Context, g *gate, source, target string, timeout time.
 		return nil
 	}
 
-	// The first attempt to get this far is when the wait becomes visible, and
-	// it should not be a surprise at its end. A later attempt that picks
-	// another replica reports it too.
+	// the first attempt to get this far makes the wait visible, so it is no
+	// surprise at its end; a later attempt that picks another replica says so
 	picked, err := g.recordCandidate(source, candidate.Hostname)
 	if err != nil {
 		log.Error(err, "failed to record the promotion candidate", "source", source)

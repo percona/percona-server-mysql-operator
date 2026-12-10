@@ -115,17 +115,59 @@ func TestRecordCandidate(t *testing.T) {
 		assert.True(t, first.Equal(at), "the candidate must not move the clock: want %s, got %s", first, at)
 	})
 
-	t.Run("does not revive a cleared mark", func(t *testing.T) {
+	t.Run("does not report a candidate it failed to store", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root writes to read-only directories")
+		}
+		g := testGate(t)
+		markSeen(t, g, source)
+		dir := filepath.Join(g.dir, candidateDir)
+		require.NoError(t, os.MkdirAll(dir, 0o555))
+		t.Cleanup(func() { os.Chmod(dir, 0o755) }) //nolint:errcheck
+
+		changed, err := g.recordCandidate(source, "cluster1-mysql-1")
+
+		require.ErrorContains(t, err, "permission denied")
+		assert.False(t, changed)
+	})
+
+	t.Run("never touches the clock", func(t *testing.T) {
 		g := testGate(t)
 		markSeen(t, g, source)
 		require.NoError(t, g.clearSeen(source))
 
-		changed, err := g.recordCandidate(source, "cluster1-mysql-1")
+		_, err := g.recordCandidate(source, "cluster1-mysql-1")
 
 		require.NoError(t, err)
-		assert.False(t, changed)
 		_, err = os.Stat(filepath.Join(g.dir, seenDir, source))
 		assert.True(t, os.IsNotExist(err), "want no mark, got %v", err)
+	})
+
+	t.Run("a new clock starts without a candidate", func(t *testing.T) {
+		g := testGate(t)
+		markSeen(t, g, source)
+		_, err := g.recordCandidate(source, "cluster1-mysql-1")
+		require.NoError(t, err)
+		require.NoError(t, g.clearSeen(source))
+
+		markSeen(t, g, source)
+
+		got, err := g.candidate(source)
+		require.NoError(t, err)
+		assert.Empty(t, got)
+	})
+
+	t.Run("clearing every mark clears the candidates", func(t *testing.T) {
+		g := testGate(t)
+		markSeen(t, g, source)
+		_, err := g.recordCandidate(source, "cluster1-mysql-1")
+		require.NoError(t, err)
+
+		require.NoError(t, g.clearAllSeen())
+
+		got, err := g.candidate(source)
+		require.NoError(t, err)
+		assert.Empty(t, got)
 	})
 
 	t.Run("leaves no temporary files behind", func(t *testing.T) {

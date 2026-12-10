@@ -102,12 +102,12 @@ func TestSetFailoverConditions(t *testing.T) {
 			want: want{writable: metav1.ConditionFalse, reason: reasonRecovering, inProgress: metav1.ConditionTrue},
 		},
 		"past the timeout while the last attempt may still succeed": {
-			obs:  failoverObservation{primary: dead, failover: orchestrator.Failover{FirstSeen: now.Add(-time.Hour - 2*time.Minute)}, seenKnown: true},
+			obs:  failoverObservation{primary: dead, failover: orchestrator.Failover{FirstSeen: now.Add(-time.Hour - 3*time.Minute - 30*time.Second)}, seenKnown: true},
 			want: want{writable: metav1.ConditionFalse, reason: reasonRecovering, inProgress: metav1.ConditionTrue},
 		},
 		"past the timeout and the last attempt": {
 			existing: []metav1.Condition{recovering},
-			obs:      failoverObservation{primary: dead, failover: orchestrator.Failover{FirstSeen: now.Add(-time.Hour - 3*time.Minute)}, seenKnown: true},
+			obs:      failoverObservation{primary: dead, failover: orchestrator.Failover{FirstSeen: now.Add(-time.Hour - 4*time.Minute)}, seenKnown: true},
 			want:     want{writable: metav1.ConditionFalse, reason: reasonFailoverAborted},
 		},
 		"past the timeout with a policy that promotes anyway": {
@@ -129,10 +129,19 @@ func TestSetFailoverConditions(t *testing.T) {
 			obs:      failoverObservation{primary: dead},
 			want:     want{writable: metav1.ConditionFalse, reason: reasonFailoverUnknown, inProgress: metav1.ConditionUnknown},
 		},
-		"unreadable timing is not an abort": {
+		"unreadable timing keeps an abort": {
 			existing: []metav1.Condition{aborted},
 			obs:      failoverObservation{primary: dead},
-			want:     want{writable: metav1.ConditionFalse, reason: reasonFailoverUnknown, inProgress: metav1.ConditionUnknown},
+			want:     want{writable: metav1.ConditionFalse, reason: reasonFailoverAborted},
+		},
+		"orchestrator that cannot tell the primary keeps an abort": {
+			existing: []metav1.Condition{aborted},
+			want:     want{writable: metav1.ConditionFalse, reason: reasonFailoverAborted},
+		},
+		"a writable primary ends an abort": {
+			existing: []metav1.Condition{aborted},
+			obs:      failoverObservation{primary: writable},
+			want:     want{writable: metav1.ConditionTrue, reason: reasonPrimaryWritable},
 		},
 		"readable timing replaces unknown": {
 			existing: []metav1.Condition{unknown},
@@ -238,6 +247,31 @@ func TestFailoverConditionsBefore140(t *testing.T) {
 
 // A forced takeover leaves the old primary writing and never re-points it, so
 // with a writable primary it splits the cluster instead of unblocking it.
+// a single-pod cluster reaches the conditions only through the force-promote
+// annotation; reporting them there would make them come and go with it
+func TestFailoverConditionsSinglePod(t *testing.T) {
+	cr, err := readDefaultCR("async-failover", "single")
+	require.NoError(t, err)
+	cr.Spec.MySQL.Size = 1
+	cr.Status.Conditions = []metav1.Condition{{
+		Type: apiv1.ConditionPrimaryWritable, Status: metav1.ConditionFalse, Reason: reasonNoWritablePrimary,
+		LastTransitionTime: metav1.Now(),
+	}}
+	require.True(t, reportsFailoverProgress(cr))
+
+	r := &PerconaServerMySQLReconciler{
+		Client: fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(cr).WithStatusSubresource(cr).Build(),
+	}
+
+	dead := &orchestrator.Instance{Alias: "single-mysql-0", ReadOnly: true}
+	require.NoError(t, r.reconcileFailoverConditions(t.Context(), cr, failoverObservation{primary: dead, seenKnown: true}))
+
+	got := new(apiv1.PerconaServerMySQL)
+	require.NoError(t, r.Client.Get(t.Context(), client.ObjectKeyFromObject(cr), got))
+	assert.Nil(t, meta.FindStatusCondition(got.Status.Conditions, apiv1.ConditionPrimaryWritable))
+	assert.Nil(t, meta.FindStatusCondition(got.Status.Conditions, apiv1.ConditionFailoverInProgress))
+}
+
 func TestReconcileForcePromoteRefusesWritablePrimary(t *testing.T) {
 	cr, err := readDefaultCR("async-failover", "force-promote")
 	require.NoError(t, err)

@@ -17,15 +17,15 @@ import (
 // attempt picked one, the replica it promotes. The operator reads it to tell a
 // failover that is still within its timeout from one that gave up.
 func runFailovers(_ context.Context, _ []string) error {
-	seen, err := newGate().failovers()
+	timed, err := newGate().failovers()
 	if err != nil {
 		return err
 	}
 
-	for _, source := range slices.Sorted(maps.Keys(seen)) {
-		line := source + " " + seen[source].first.Format(time.RFC3339Nano)
-		if seen[source].candidate != "" {
-			line += " " + seen[source].candidate
+	for _, source := range slices.Sorted(maps.Keys(timed)) {
+		line := source + " " + timed[source].first.Format(time.RFC3339Nano)
+		if timed[source].candidate != "" {
+			line += " " + timed[source].candidate
 		}
 		fmt.Println(line)
 	}
@@ -33,9 +33,15 @@ func runFailovers(_ context.Context, _ []string) error {
 	return nil
 }
 
-// failovers returns the mark of each source being timed. It runs beside the
-// hook, so it leaves stale marks for the hook to clear.
-func (g *gate) failovers() (map[string]seenMark, error) {
+// timedFailover is what the hook keeps about a source it is timing
+type timedFailover struct {
+	first     time.Time
+	candidate string
+}
+
+// failovers returns every source being timed. It runs beside the hook, so it
+// leaves stale marks for the hook to clear.
+func (g *gate) failovers() (map[string]timedFailover, error) {
 	dir := filepath.Join(g.dir, seenDir)
 
 	entries, err := os.ReadDir(dir)
@@ -46,16 +52,22 @@ func (g *gate) failovers() (map[string]seenMark, error) {
 		return nil, errors.Wrapf(err, "read %s", dir)
 	}
 
-	seen := make(map[string]seenMark, len(entries))
+	timed := make(map[string]timedFailover, len(entries))
 	for _, e := range entries {
-		mark, ok, _, err := g.readSeen(e.Name())
+		first, ok, _, err := g.readSeen(e.Name())
 		if err != nil {
 			return nil, err
 		}
-		if ok {
-			seen[e.Name()] = mark
+		if !ok {
+			continue
 		}
+
+		candidate, err := g.candidate(e.Name())
+		if err != nil {
+			return nil, err
+		}
+		timed[e.Name()] = timedFailover{first: first, candidate: candidate}
 	}
 
-	return seen, nil
+	return timed, nil
 }

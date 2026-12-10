@@ -89,7 +89,7 @@ func (r *PerconaServerMySQLReconciler) reconcileAsyncFailover(ctx context.Contex
 	}
 
 	obs.primary = primary
-	if reportsFailoverProgress(cr) && !hasWritablePrimary(primary) && !isSwitchover(primary) {
+	if reportsFailoverProgress(cr) && primary.Alias != "" && !hasWritablePrimary(primary) && !isSwitchover(primary) {
 		obs.failover, obs.seenKnown = r.failoverOf(ctx, cr, primary.Key.Hostname)
 	}
 
@@ -152,6 +152,12 @@ func (r *PerconaServerMySQLReconciler) failoverOf(ctx context.Context, cr *apiv1
 func (r *PerconaServerMySQLReconciler) reconcileFailoverConditions(ctx context.Context, cr *apiv1.PerconaServerMySQL, obs failoverObservation) error {
 	if !reportsFailoverProgress(cr) {
 		return r.reconcileAsyncFailoverBlocked(ctx, cr, obs.primary)
+	}
+
+	// a single-pod cluster gets here only to serve the force-promote
+	// annotation, and has nothing to fail over to
+	if cr.MySQLSpec().Size <= 1 {
+		return r.removeFailoverConditions(ctx, cr)
 	}
 
 	spec := cr.FailoverSpec()
@@ -236,9 +242,19 @@ func setFailoverConditions(conds *[]metav1.Condition, generation int64, spec *ap
 		ObservedGeneration: generation,
 	}
 
+	// an abort stays reported until a primary is writable again: a read that
+	// fails says nothing about it, and the mark it was judged by may be gone
+	pw := meta.FindStatusCondition(*conds, apiv1.ConditionPrimaryWritable)
+	aborted := pw != nil && pw.Reason == reasonFailoverAborted
+
 	primary := obs.primary
 	switch {
 	case primary == nil || primary.Alias == "":
+		if aborted {
+			writable.Status = metav1.ConditionFalse
+			setFailoverAborted(conds, writable)
+			return
+		}
 		writable.Status = metav1.ConditionUnknown
 		writable.Reason = reasonOrchestratorUnavailable
 		writable.Message = "Orchestrator could not tell the cluster's primary"
@@ -261,6 +277,10 @@ func setFailoverConditions(conds *[]metav1.Condition, generation int64, spec *ap
 	writable.Status = metav1.ConditionFalse
 
 	if !obs.seenKnown {
+		if aborted {
+			setFailoverAborted(conds, writable)
+			return
+		}
 		writable.Reason = reasonFailoverUnknown
 		writable.Message = "The cluster has no writable primary and the operator could not tell whether a failover" +
 			" is running, see the " + apiv1.ConditionFailoverInProgress + " condition"
@@ -276,9 +296,8 @@ func setFailoverConditions(conds *[]metav1.Condition, generation int64, spec *ap
 	}
 
 	if obs.failover.FirstSeen.IsZero() {
-		// orchestrator has yet to run the hook, or runs no hook that waits; an
-		// abort seen before stays one until a primary is writable again
-		if pw := meta.FindStatusCondition(*conds, apiv1.ConditionPrimaryWritable); pw != nil && pw.Reason == reasonFailoverAborted {
+		// orchestrator has yet to run the hook, or runs no hook that waits
+		if aborted {
 			setFailoverAborted(conds, writable)
 			return
 		}

@@ -18,6 +18,8 @@ const (
 	claimDir = "claim"
 	seenDir  = "seen"
 
+	candidateDir = "candidate"
+
 	// claimIdle is how long a claim outlives its last heartbeat. The hook beats
 	// while it runs, so a claim nobody touched for this long belongs to a
 	// recovery whose post hook never came: orchestrator lost it, to a crash or
@@ -234,7 +236,7 @@ func (g *gate) markAge(dir, source string) (time.Duration, bool, error) {
 // makes rather than a single attempt: the attempts that leave a cluster stuck
 // are the ones that fail in under a second, over and over.
 func (g *gate) firstSeen(source string) (time.Time, bool, error) {
-	mark, ok, stale, err := g.readSeen(source)
+	first, ok, stale, err := g.readSeen(source)
 	if err != nil {
 		return time.Time{}, false, err
 	}
@@ -242,63 +244,44 @@ func (g *gate) firstSeen(source string) (time.Time, bool, error) {
 		return time.Time{}, false, g.clearSeen(source)
 	}
 
-	return mark.first, ok, nil
-}
-
-// seenMark is what a first-seen mark holds: when the failure was first seen,
-// and the replica the latest attempt picked to promote, if it got that far.
-type seenMark struct {
-	first     time.Time
-	candidate string
-}
-
-func (m seenMark) content() []byte {
-	content := m.first.Format(time.RFC3339Nano)
-	if m.candidate != "" {
-		content += "\n" + m.candidate
-	}
-
-	return []byte(content)
+	return first, ok, nil
 }
 
 // readSeen reads the mark without changing it. A mark gone idle or not written
 // by this binary is reported as stale.
-func (g *gate) readSeen(source string) (mark seenMark, ok, stale bool, err error) {
+func (g *gate) readSeen(source string) (first time.Time, ok, stale bool, err error) {
 	age, exists, err := g.markAge(seenDir, source)
 	if err != nil || !exists {
-		return seenMark{}, false, false, err
+		return time.Time{}, false, false, err
 	}
 
 	// The mark's mtime is the last attempt, its content the first one.
 	if age > g.idle {
-		return seenMark{}, false, true, nil
+		return time.Time{}, false, true, nil
 	}
 
 	path, err := g.markPath(seenDir, source)
 	if err != nil {
-		return seenMark{}, false, false, err
+		return time.Time{}, false, false, err
 	}
 
 	content, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
 		// cleared since the stat
-		return seenMark{}, false, false, nil
+		return time.Time{}, false, false, nil
 	}
 	if err != nil {
-		return seenMark{}, false, false, errors.Wrapf(err, "read %s", path)
+		return time.Time{}, false, false, errors.Wrapf(err, "read %s", path)
 	}
 
-	first, candidate, _ := strings.Cut(strings.TrimSpace(string(content)), "\n")
-
-	mark.first, err = time.Parse(time.RFC3339Nano, first)
+	first, err = time.Parse(time.RFC3339Nano, strings.TrimSpace(string(content)))
 	if err != nil {
 		// Not a mark this binary wrote. Starting over beats timing a failure
 		// from garbage.
-		return seenMark{}, false, true, nil
+		return time.Time{}, false, true, nil
 	}
-	mark.candidate = strings.TrimSpace(candidate)
 
-	return mark, true, false, nil
+	return first, true, false, nil
 }
 
 // markSeen records an attempt at this source and returns when the first one
@@ -314,24 +297,59 @@ func (g *gate) markSeen(source string) (time.Time, bool, error) {
 		return first, false, g.touch(seenDir, source)
 	}
 
+	// a new clock is a new failover, which has picked no candidate yet
+	if err := g.clearCandidate(source); err != nil {
+		return time.Time{}, false, err
+	}
+
 	now := time.Now()
 
-	return now, true, g.write(seenDir, source, seenMark{first: now}.content())
+	return now, true, g.write(seenDir, source, []byte(now.Format(time.RFC3339Nano)))
 }
 
-// recordCandidate stores the replica an attempt picked to promote in the
-// source's mark, and reports whether it differs from the one stored before.
-// The attempt has marked the source already, so a missing mark means it was
-// cleared since and there is nothing left to record it in.
+// recordCandidate stores the replica an attempt picked to promote and reports
+// whether it differs from the one stored before. it is kept apart from the
+// first-seen mark, which nothing but markSeen writes, so a clear racing it
+// can never bring an old clock back
 func (g *gate) recordCandidate(source, candidate string) (bool, error) {
-	mark, ok, _, err := g.readSeen(source)
-	if err != nil || !ok || mark.candidate == candidate {
+	prev, err := g.candidate(source)
+	if err != nil || prev == candidate {
 		return false, err
 	}
 
-	mark.candidate = candidate
+	if err := g.write(candidateDir, source, []byte(candidate)); err != nil {
+		return false, err
+	}
 
-	return true, g.write(seenDir, source, mark.content())
+	return true, nil
+}
+
+// candidate returns the replica the latest attempt at source picked, empty
+// when none did
+func (g *gate) candidate(source string) (string, error) {
+	path, err := g.markPath(candidateDir, source)
+	if err != nil {
+		return "", err
+	}
+
+	content, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return "", nil
+	}
+	if err != nil {
+		return "", errors.Wrapf(err, "read %s", path)
+	}
+
+	return strings.TrimSpace(string(content)), nil
+}
+
+func (g *gate) clearCandidate(source string) error {
+	path, err := g.markPath(candidateDir, source)
+	if err != nil {
+		return err
+	}
+
+	return errors.Wrapf(ignoreNotExist(os.Remove(path)), "remove %s", path)
 }
 
 // refreshSeen keeps an existing mark from going idle. An attempt may itself
@@ -354,15 +372,24 @@ func (g *gate) clearSeen(source string) error {
 		return err
 	}
 
-	return errors.Wrapf(ignoreNotExist(os.Remove(path)), "remove %s", path)
+	if err := ignoreNotExist(os.Remove(path)); err != nil {
+		return errors.Wrapf(err, "remove %s", path)
+	}
+
+	return g.clearCandidate(source)
 }
 
 // clearAllSeen drops every first-seen mark. A promotion means the cluster has a
 // primary again, so nothing that came before it is still being timed.
 func (g *gate) clearAllSeen() error {
-	path := filepath.Join(g.dir, seenDir)
+	for _, dir := range []string{seenDir, candidateDir} {
+		path := filepath.Join(g.dir, dir)
+		if err := ignoreNotExist(os.RemoveAll(path)); err != nil {
+			return errors.Wrapf(err, "remove %s", path)
+		}
+	}
 
-	return errors.Wrapf(ignoreNotExist(os.RemoveAll(path)), "remove %s", path)
+	return nil
 }
 
 // notifyOnce reports whether the caller should record an event of this reason
@@ -436,8 +463,8 @@ func ignoreNotExist(err error) error {
 }
 
 // replace swaps the file at path for one holding content in a single rename,
-// so readers that do not take the gate lock never see it half written. The
-// temporary file goes outside the mark directories, which readers list.
+// so readers that do not take the gate lock never see it half written. the
+// temporary file goes outside the mark directories, which readers list
 func (g *gate) replace(path string, content []byte) error {
 	f, err := os.CreateTemp(g.dir, ".mark-*")
 	if err != nil {
