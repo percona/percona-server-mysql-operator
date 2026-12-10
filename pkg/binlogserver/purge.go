@@ -103,7 +103,8 @@ func PurgeJob(cr *apiv1.PerconaServerMySQL, spec *apiv1.BinlogServerSpec, initIm
 	}
 
 	var initContainers []corev1.Container
-	if s := spec.Storage.S3; s != nil && s.CABundle != nil && cr.CompareVersion("1.3.0") >= 0 {
+	// Binlog purge requires crVersion >= 1.4.0, which always supports S3 CA bundles.
+	if s := spec.Storage.S3; s != nil && s.CABundle != nil {
 		initContainer := k8s.InitContainer(
 			cr,
 			PurgeAppName,

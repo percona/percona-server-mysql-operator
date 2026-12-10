@@ -18,8 +18,8 @@ commands:
       cr=$(kubectl -n "${NAMESPACE}" get ps "${cluster_name}" -o json)
 
       # An invalid request is rejected and the annotation is consumed.
-      echo "${cr}" | jq -e '.status.conditions[] | select(.type == "BinlogsPurged") | select(.status == "False" and .reason == "InvalidRequest")'
-      echo "${cr}" | jq -e '.metadata.annotations["percona.com/purge-binlogs-up-to"] == null'
+      printf '%s\n' "${cr}" | jq -e '.status.conditions[] | select(.type == "BinlogsPurged") | select(.status == "False" and .reason == "InvalidRequest")'
+      printf '%s\n' "${cr}" | jq -e '.metadata.annotations["percona.com/purge-binlogs-up-to"] == null'
 
       # The binlog server is not stopped for an invalid request.
       uid=$(kubectl -n "${NAMESPACE}" get configmap 19-binlog-server -o jsonpath='{.data.uid}')

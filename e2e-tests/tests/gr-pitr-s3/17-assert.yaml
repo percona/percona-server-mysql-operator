@@ -24,24 +24,26 @@ commands:
       next=$(kubectl -n "${NAMESPACE}" get configmap 17-purge-binlogs -o jsonpath='{.data.next}')
       purged_count=$(kubectl -n "${NAMESPACE}" get configmap 17-purge-binlogs -o jsonpath='{.data.purgedCount}')
 
+      # JSON is piped with printf, not echo: kuttl runs scripts with sh, and some
+      # sh implementations (e.g. macOS) expand escape sequences like \n in echo.
       cr=$(kubectl -n "${NAMESPACE}" get ps "${cluster_name}" -o json)
 
       # The purge succeeded and is reported in the BinlogsPurged condition.
-      echo "${cr}" | jq -e '.status.conditions[] | select(.type == "BinlogsPurged") | select(.status == "True" and .reason == "PurgeSucceeded")'
-      message=$(echo "${cr}" | jq -r '.status.conditions[] | select(.type == "BinlogsPurged") | .message')
-      echo "${message}" | grep -F "${up_to}"
+      printf '%s\n' "${cr}" | jq -e '.status.conditions[] | select(.type == "BinlogsPurged") | select(.status == "True" and .reason == "PurgeSucceeded")'
+      message=$(printf '%s\n' "${cr}" | jq -r '.status.conditions[] | select(.type == "BinlogsPurged") | .message')
+      printf '%s\n' "${message}" | grep -F "${up_to}"
 
       # The annotation is consumed.
-      echo "${cr}" | jq -e '.metadata.annotations["percona.com/purge-binlogs-up-to"] == null'
+      printf '%s\n' "${cr}" | jq -e '.metadata.annotations["percona.com/purge-binlogs-up-to"] == null'
 
       # The purge Job is kept with its output.
       job=$(kubectl -n "${NAMESPACE}" get job "${cluster_name}-binlog-purger" -o json)
-      echo "${job}" | jq -e '.status.succeeded == 1'
-      echo "${job}" | jq -e --arg upTo "${up_to}" '.metadata.annotations["percona.com/purge-binlogs-up-to"] == $upTo'
+      printf '%s\n' "${job}" | jq -e '.status.succeeded == 1'
+      printf '%s\n' "${job}" | jq -e --arg upTo "${up_to}" '.metadata.annotations["percona.com/purge-binlogs-up-to"] == $upTo'
       output=$(kubectl -n "${NAMESPACE}" logs "job/${cluster_name}-binlog-purger" -c binlog-purger | grep '^{' | tail -1)
-      echo "${output}" | jq -e '.status == "success"'
-      echo "${output}" | jq -e --argjson n "${purged_count}" '.result | length == $n'
-      echo "${output}" | jq -e --arg first "${first}" --arg upTo "${up_to}" '.result[0].name == $first and .result[-1].name == $upTo'
+      printf '%s\n' "${output}" | jq -e '.status == "success"'
+      printf '%s\n' "${output}" | jq -e --argjson n "${purged_count}" '.result | length == $n'
+      printf '%s\n' "${output}" | jq -e --arg first "${first}" --arg upTo "${up_to}" '.result[0].name == $first and .result[-1].name == $upTo'
 
       # The purger config secret is removed.
       if kubectl -n "${NAMESPACE}" get secret "${cluster_name}-binlog-purger-config" >/dev/null 2>&1; then

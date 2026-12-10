@@ -223,6 +223,9 @@ func (r *PerconaServerMySQLReconciler) finishBinlogPurge(
 }
 
 func validateBinlogPurgeRequest(cr *apiv1.PerconaServerMySQL, upTo string) error {
+	if cr.CompareVersion("1.4.0") < 0 {
+		return errors.Errorf("binlog purge requires crVersion 1.4.0 or newer, current crVersion is %s", cr.Spec.CRVersion)
+	}
 	if upTo == "" {
 		return errors.Errorf("annotation %s must contain the name of a binary log", naming.AnnotationPurgeBinlogsUpTo)
 	}
