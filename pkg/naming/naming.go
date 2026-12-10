@@ -63,6 +63,12 @@ const (
 	// to purge, e.g. "binlog.000003". The operator removes the annotation once
 	// the purge is finished and reports the result in .status.binlogPurge.
 	AnnotationPurgeBinlogsUpTo AnnotationKey = perconaPrefix + "purge-binlogs-up-to"
+
+	// AnnotationPurgeBinlogsBefore asks the operator to purge binary logs stored by
+	// the binlog server that contain only events older than the given timestamp,
+	// in RFC3339 or "2006-01-02 15:04:05" (UTC) format. The latest binary log is
+	// never purged. It can't be combined with AnnotationPurgeBinlogsUpTo.
+	AnnotationPurgeBinlogsBefore AnnotationKey = perconaPrefix + "purge-binlogs-before"
 )
 
 const (

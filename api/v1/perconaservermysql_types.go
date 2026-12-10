@@ -1158,8 +1158,8 @@ const (
 	ConditionReplicationLagging          string = "ReplicationLagging"
 
 	// ConditionBinlogsPurged reports the last binlog purge requested with the
-	// percona.com/purge-binlogs-up-to annotation. Unknown means the purge is
-	// in progress, True means it succeeded and False means it failed.
+	// percona.com/purge-binlogs-up-to or percona.com/purge-binlogs-before annotation.
+	// Unknown means the purge is in progress, True means it succeeded and False means it failed.
 	ConditionBinlogsPurged string = "BinlogsPurged"
 
 	// Deprecated, preserved only for backward compatibility
@@ -1176,9 +1176,13 @@ const (
 	BinlogPurgeReasonStopping       = "StoppingBinlogServer"
 	BinlogPurgeReasonRunning        = "PurgeJobRunning"
 	BinlogPurgeReasonSucceeded      = "PurgeSucceeded"
+	BinlogPurgeReasonNothingToPurge = "NothingToPurge"
 	BinlogPurgeReasonFailed         = "PurgeFailed"
-	BinlogPurgeReasonInvalidRequest = "InvalidRequest"
-	BinlogPurgeReasonCancelled      = "Cancelled"
+	// BinlogPurgeReasonPartiallyFailed means that binlog_server failed to delete
+	// some of the binary logs. Deleted binary logs can't be restored.
+	BinlogPurgeReasonPartiallyFailed = "PurgePartiallyFailed"
+	BinlogPurgeReasonInvalidRequest  = "InvalidRequest"
+	BinlogPurgeReasonCancelled       = "Cancelled"
 )
 
 // PerconaServerMySQL is the Schema for the perconaservermysqls API

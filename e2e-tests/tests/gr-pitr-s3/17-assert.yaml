@@ -40,10 +40,11 @@ commands:
       job=$(kubectl -n "${NAMESPACE}" get job "${cluster_name}-binlog-purger" -o json)
       printf '%s\n' "${job}" | jq -e '.status.succeeded == 1'
       printf '%s\n' "${job}" | jq -e --arg upTo "${up_to}" '.metadata.annotations["percona.com/purge-binlogs-up-to"] == $upTo'
+      # The last line of the output is the result reported by the purge helper.
       output=$(kubectl -n "${NAMESPACE}" logs "job/${cluster_name}-binlog-purger" -c binlog-purger | grep '^{' | tail -1)
       printf '%s\n' "${output}" | jq -e '.status == "success"'
-      printf '%s\n' "${output}" | jq -e --argjson n "${purged_count}" '.result | length == $n'
-      printf '%s\n' "${output}" | jq -e --arg first "${first}" --arg upTo "${up_to}" '.result[0].name == $first and .result[-1].name == $upTo'
+      printf '%s\n' "${output}" | jq -e --argjson n "${purged_count}" '.purged == $n'
+      printf '%s\n' "${output}" | jq -e --arg first "${first}" --arg upTo "${up_to}" '.first == $first and .up_to == $upTo'
 
       # The purger config secret is removed.
       if kubectl -n "${NAMESPACE}" get secret "${cluster_name}-binlog-purger-config" >/dev/null 2>&1; then
