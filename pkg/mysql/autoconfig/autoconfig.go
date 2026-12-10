@@ -5,14 +5,14 @@ import (
 
 	"github.com/pkg/errors"
 
-	mysqlcalc "github.com/Tusamarco/mysqloperatorcalculator/src/mysqloperatorcalculator"
+	mysqlcalc "github.com/Tusamarco/mysqloperatorcalculator/v2/calculator"
 )
 
 // DB replication topologies accepted by Request.DBType.
 const (
-	DBTypeGroupReplication = mysqlcalc.DbTypeGroupReplication
-	DBTypeAsync            = mysqlcalc.DbTypeAsync
-	DBTypePXC              = mysqlcalc.DbTypePXC
+	DBTypeGroupReplication = mysqlcalc.DBTypeGroupReplication
+	DBTypeAsync            = mysqlcalc.DBTypeAsync
+	DBTypePXC              = mysqlcalc.DBTypePXC
 )
 
 // Workload read/write profiles accepted by Request.LoadType.
@@ -110,7 +110,7 @@ type Result struct {
 	// monitor), for callers that need groups beyond mysqld.
 	Families map[string]mysqlcalc.Family
 
-	calc *mysqlcalc.MysqlOperatorCalculator
+	calc *mysqlcalc.MySQLOperatorCalculator
 	req  mysqlcalc.ConfigurationRequest
 }
 
@@ -136,14 +136,14 @@ func Calculate(req Request) (*Result, error) {
 
 	moReq := mysqlcalc.ConfigurationRequest{
 		DBType:          req.DBType,
-		LoadType:        mysqlcalc.LoadType{Id: req.LoadType},
+		LoadType:        mysqlcalc.LoadType{ID: req.LoadType},
 		Connections:     req.Connections,
-		Output:          mysqlcalc.ResultOutputFormatJson,
-		Mysqlversion:    mysqlcalc.Version{Major: req.Version.Major, Minor: req.Version.Minor, Patch: req.Version.Patch},
+		Output:          mysqlcalc.ResultOutputFormatJSON,
+		MySQLVersion:    mysqlcalc.Version{Major: req.Version.Major, Minor: req.Version.Minor, Patch: req.Version.Patch},
 		ProviderCostPct: req.ProviderCostPct,
 		MySQLDedicated:  !req.SharedResources,
 		Dimension: mysqlcalc.Dimension{
-			Id:     mysqlcalc.DimensionOpen,
+			ID:     mysqlcalc.DimensionOpen,
 			Cpu:    req.CPU,
 			Memory: req.Memory,
 		},
@@ -162,7 +162,7 @@ func Calculate(req Request) (*Result, error) {
 	var conf mysqlcalc.Configuration
 	conf.Init()
 
-	moc := &mysqlcalc.MysqlOperatorCalculator{}
+	moc := &mysqlcalc.MySQLOperatorCalculator{}
 	effectiveReq := moc.Init(moReq, conf)
 
 	calcErr, msg, families := moc.GetCalculate()
@@ -180,7 +180,7 @@ func Calculate(req Request) (*Result, error) {
 
 // MySQLdConfig returns the tuned mysqld parameters as an INI section.
 func (r *Result) MySQLdConfig() (string, error) {
-	family, err := r.calc.GetFamily(mysqlcalc.FamilyTypeMysql)
+	family, err := r.calc.GetFamily(mysqlcalc.FamilyTypeMySQL)
 	if err != nil {
 		return "", errors.Wrap(err, "get mysql family")
 	}
@@ -193,7 +193,7 @@ func (r *Result) MySQLdConfig() (string, error) {
 
 // MySQLdParams returns the tuned mysqld parameters as a name/value map.
 func (r *Result) MySQLdParams() (map[string]string, error) {
-	family, err := r.calc.GetFamily(mysqlcalc.FamilyTypeMysql)
+	family, err := r.calc.GetFamily(mysqlcalc.FamilyTypeMySQL)
 	if err != nil {
 		return nil, errors.Wrap(err, "get mysql family")
 	}
