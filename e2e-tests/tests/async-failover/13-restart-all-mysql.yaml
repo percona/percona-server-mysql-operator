@@ -1,0 +1,26 @@
+apiVersion: kuttl.dev/v1beta1
+kind: TestStep
+commands:
+  - script: |-
+      set -o errexit
+      set -o xtrace
+
+      source ../../functions
+
+      for pod in $(get_mysql_pods); do
+          kubectl -n "${NAMESPACE}" get pod "${pod}" \
+              -o jsonpath='{.status.containerStatuses[?(@.name=="mysql")].restartCount}' \
+              > "${TEMP_DIR}/restart-all-${pod}-restarts"
+          kubectl -n "${NAMESPACE}" exec "${pod}" -c mysql -- sh -c 'cat /var/lib/mysql/bootstrap.log 2>/dev/null | wc -c' \
+              > "${TEMP_DIR}/restart-all-${pod}-log-size"
+      done
+
+      pids=()
+      for pod in $(get_mysql_pods); do
+          kubectl -n "${NAMESPACE}" exec "${pod}" -c mysql -- pkill -TERM -x mysqld &
+          pids+=($!)
+      done
+      for pid in "${pids[@]}"; do
+          wait "${pid}"
+      done
+    timeout: 120
