@@ -370,10 +370,6 @@ func readTopology(ctx context.Context, fqdn string, peers sets.Set[string], conn
 		}
 	}
 
-	if len(unreachable) == peers.Len() {
-		return "", nil, errors.Wrapf(errIncompleteTopology, "no peer is reachable: %v", unreachable)
-	}
-
 	if len(unreachable) > 0 && primary == "" && writable == "" {
 		return "", nil, errors.Wrapf(errIncompleteTopology, "no reachable peer names the primary and %v are unreachable", unreachable)
 	}
