@@ -250,6 +250,12 @@ create_default_cnf() {
 			) >>$CFG
 		fi
 	done
+
+	# The GR plugin is loaded later (load_group_replication_plugin), so bare
+	# group_replication_* keys are unknown during "mysqld --initialize" and
+	# would make initialization fail. Rewrite them to loose_ so mysqld
+	# silently ignores them when the plugin is absent.
+	sed -i -E 's/^([[:space:]]*)group_replication_/\1loose_group_replication_/' $CFG
 }
 
 load_group_replication_plugin() {
@@ -321,7 +327,7 @@ system_user_grants() {
 
 	CLUSTERSET_PASSWORD="${CLUSTERSET_PASSWORD:-$(pwmake 128)}"
 	clusterset_dynamic_privs="BACKUP_ADMIN, CLONE_ADMIN, CONNECTION_ADMIN, GROUP_REPLICATION_ADMIN, REPLICATION_SLAVE_ADMIN, REPLICATION_APPLIER, PERSIST_RO_VARIABLES_ADMIN, ROLE_ADMIN, SESSION_VARIABLES_ADMIN, SYSTEM_VARIABLES_ADMIN"
-	if [ "$MYSQL_VERSION" == '9.7' ]; then
+	if [ "$MYSQL_VERSION" == '8.4' ] || [ "$MYSQL_VERSION" == '9.7' ]; then
 		clusterset_dynamic_privs="${clusterset_dynamic_privs}, TRANSACTION_GTID_TAG"
 	fi
 	cat <<-EOSQL

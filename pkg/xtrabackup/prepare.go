@@ -2,6 +2,7 @@ package xtrabackup
 
 import (
 	"fmt"
+	"strconv"
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -69,7 +70,7 @@ func PrepareJob(
 						),
 					},
 					Containers: []corev1.Container{
-						prepareContainer(cluster, storage),
+						prepareContainer(cluster, restore, storage),
 					},
 					Affinity:                  storage.Affinity,
 					TopologySpreadConstraints: storage.TopologySpreadConstraints,
@@ -125,6 +126,7 @@ func PrepareJob(
 
 func prepareContainer(
 	cluster *apiv1.PerconaServerMySQL,
+	restore *apiv1.PerconaServerMySQLRestore,
 	storage *apiv1.BackupStorageSpec,
 ) corev1.Container {
 	volumeMounts := []corev1.VolumeMount{
@@ -152,6 +154,11 @@ func prepareContainer(
 		})
 	}
 
+	// In case of cross-cluster replication, the restored metadata needs to be consistent
+	// with the primary cluster, else the replica does not come up.
+	// But if PITR is enabled, the PITR job will handle dropping the metadata.
+	dropClusterMetadata := restore.Spec.PITR == nil && cluster.BootstrapMode() != apiv1.BootstrapModeManual
+
 	return corev1.Container{
 		Name:            "prepare",
 		Image:           cluster.Spec.MySQL.Image,
@@ -160,6 +167,10 @@ func prepareContainer(
 			{
 				Name:  "KEYRING_VAULT_PATH",
 				Value: fmt.Sprintf("%s/keyring_vault.cnf", vaultSecretMountPath),
+			},
+			{
+				Name:  "DROP_CLUSTER_METADATA",
+				Value: strconv.FormatBool(dropClusterMetadata),
 			},
 		},
 		VolumeMounts:             volumeMounts,
