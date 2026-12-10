@@ -216,7 +216,7 @@ func TestFailoverConditionsDropAsyncFailoverBlocked(t *testing.T) {
 	cr.Spec.CRVersion = "1.4.0"
 	cr.Spec.MySQL.Size = 3
 	cr.Status.Conditions = []metav1.Condition{{
-		Type: apiv1.ConditionAsyncFailoverBlocked, Status: metav1.ConditionTrue, Reason: reasonNoWritablePrimary,
+		Type: apiv1.ConditionAsyncFailoverBlocked, Status: metav1.ConditionTrue, Reason: reasonNoWritablePrimary, //nolint:staticcheck
 		LastTransitionTime: metav1.Now(),
 	}}
 
@@ -228,8 +228,8 @@ func TestFailoverConditionsDropAsyncFailoverBlocked(t *testing.T) {
 	require.NoError(t, r.reconcileFailoverConditions(t.Context(), cr, failoverObservation{primary: writable, seenKnown: true}))
 
 	got := new(apiv1.PerconaServerMySQL)
-	require.NoError(t, r.Client.Get(t.Context(), client.ObjectKeyFromObject(cr), got))
-	assert.Nil(t, meta.FindStatusCondition(got.Status.Conditions, apiv1.ConditionAsyncFailoverBlocked))
+	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(cr), got))
+	assert.Nil(t, meta.FindStatusCondition(got.Status.Conditions, apiv1.ConditionAsyncFailoverBlocked)) //nolint:staticcheck
 	assert.NotNil(t, meta.FindStatusCondition(got.Status.Conditions, apiv1.ConditionPrimaryWritable))
 }
 
@@ -247,8 +247,8 @@ func TestFailoverConditionsBefore140(t *testing.T) {
 	require.NoError(t, r.reconcileFailoverConditions(t.Context(), cr, failoverObservation{primary: dead}))
 
 	got := new(apiv1.PerconaServerMySQL)
-	require.NoError(t, r.Client.Get(t.Context(), client.ObjectKeyFromObject(cr), got))
-	blocked := meta.FindStatusCondition(got.Status.Conditions, apiv1.ConditionAsyncFailoverBlocked)
+	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(cr), got))
+	blocked := meta.FindStatusCondition(got.Status.Conditions, apiv1.ConditionAsyncFailoverBlocked) //nolint:staticcheck
 	require.NotNil(t, blocked)
 	assert.Equal(t, metav1.ConditionTrue, blocked.Status)
 	assert.Equal(t, reasonNoWritablePrimary, blocked.Reason)
@@ -256,8 +256,8 @@ func TestFailoverConditionsBefore140(t *testing.T) {
 	assert.Nil(t, meta.FindStatusCondition(got.Status.Conditions, apiv1.ConditionFailoverInProgress))
 
 	require.NoError(t, r.removeFailoverConditions(t.Context(), got))
-	require.NoError(t, r.Client.Get(t.Context(), client.ObjectKeyFromObject(cr), got))
-	assert.NotNil(t, meta.FindStatusCondition(got.Status.Conditions, apiv1.ConditionAsyncFailoverBlocked))
+	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(cr), got))
+	assert.NotNil(t, meta.FindStatusCondition(got.Status.Conditions, apiv1.ConditionAsyncFailoverBlocked)) //nolint:staticcheck
 }
 
 // A forced takeover leaves the old primary writing and never re-points it, so
@@ -282,7 +282,7 @@ func TestFailoverConditionsSinglePod(t *testing.T) {
 	require.NoError(t, r.reconcileFailoverConditions(t.Context(), cr, failoverObservation{primary: dead, seenKnown: true}))
 
 	got := new(apiv1.PerconaServerMySQL)
-	require.NoError(t, r.Client.Get(t.Context(), client.ObjectKeyFromObject(cr), got))
+	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(cr), got))
 	assert.Nil(t, meta.FindStatusCondition(got.Status.Conditions, apiv1.ConditionPrimaryWritable))
 	assert.Nil(t, meta.FindStatusCondition(got.Status.Conditions, apiv1.ConditionFailoverInProgress))
 }
@@ -720,7 +720,7 @@ func TestReconcileAsyncFailoverAcksStaleRecoveryOfRenamedCluster(t *testing.T) {
 	assert.Equal(t, len(fc.scripts), fc.execCount)
 
 	got := new(apiv1.PerconaServerMySQL)
-	require.NoError(t, r.Client.Get(t.Context(), client.ObjectKeyFromObject(cr), got))
+	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(cr), got))
 	pw := meta.FindStatusCondition(got.Status.Conditions, apiv1.ConditionPrimaryWritable)
 	require.NotNil(t, pw)
 	assert.Equal(t, metav1.ConditionUnknown, pw.Status)

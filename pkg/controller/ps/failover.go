@@ -159,7 +159,7 @@ func (r *PerconaServerMySQLReconciler) reconcileFailoverConditions(ctx context.C
 
 	return r.updateFailoverConditions(ctx, cr, func(conds *[]metav1.Condition) {
 		// left behind by crVersion < 1.4.0, drop once it's unsupported
-		meta.RemoveStatusCondition(conds, apiv1.ConditionAsyncFailoverBlocked)
+		meta.RemoveStatusCondition(conds, apiv1.ConditionAsyncFailoverBlocked) //nolint:staticcheck
 
 		setFailoverConditions(conds, cr.Generation, spec, obs, now)
 	})
@@ -186,7 +186,7 @@ func (r *PerconaServerMySQLReconciler) removeFailoverConditions(ctx context.Cont
 	}
 
 	return r.updateFailoverConditions(ctx, cr, func(conds *[]metav1.Condition) {
-		meta.RemoveStatusCondition(conds, apiv1.ConditionAsyncFailoverBlocked)
+		meta.RemoveStatusCondition(conds, apiv1.ConditionAsyncFailoverBlocked) //nolint:staticcheck
 		meta.RemoveStatusCondition(conds, apiv1.ConditionPrimaryWritable)
 		meta.RemoveStatusCondition(conds, apiv1.ConditionFailoverInProgress)
 	})
@@ -203,7 +203,7 @@ func (r *PerconaServerMySQLReconciler) reconcileAsyncFailoverBlocked(
 	}
 
 	condition := metav1.Condition{
-		Type:               apiv1.ConditionAsyncFailoverBlocked,
+		Type:               apiv1.ConditionAsyncFailoverBlocked, //nolint:staticcheck
 		Status:             metav1.ConditionFalse,
 		Reason:             reasonPrimaryWritable,
 		Message:            "The cluster has a writable primary",
@@ -218,7 +218,7 @@ func (r *PerconaServerMySQLReconciler) reconcileAsyncFailoverBlocked(
 			" Annotating the cluster with " + naming.AnnotationForcePromote.String() + " promotes a replica anyway."
 	}
 
-	existing := meta.FindStatusCondition(cr.Status.Conditions, apiv1.ConditionAsyncFailoverBlocked)
+	existing := meta.FindStatusCondition(cr.Status.Conditions, apiv1.ConditionAsyncFailoverBlocked) //nolint:staticcheck
 	if existing != nil && existing.Status == condition.Status && existing.Message == condition.Message {
 		return nil
 	}
