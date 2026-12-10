@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"path"
 	"path/filepath"
+	"strconv"
 
 	"github.com/pkg/errors"
 	batchv1 "k8s.io/api/batch/v1"
@@ -215,6 +216,10 @@ func restoreContainer(
 ) corev1.Container {
 	binlogServer := binlogserver.RestoreSpec(cluster, restore)
 
+	// In case of cross-cluster replication, the restored metadata needs to
+	// be consistent with the primary cluster, else the replica does not come up
+	dropClusterMetadata := cluster.BootstrapMode() != apiv1.BootstrapModeManual
+
 	envs := []corev1.EnvVar{
 		{
 			Name:  "RESTORE_NAME",
@@ -223,6 +228,10 @@ func restoreContainer(
 		{
 			Name:  "BINLOGS_PATH",
 			Value: path.Join(binlogsMountPath, binlogsFileName),
+		},
+		{
+			Name:  "DROP_CLUSTER_METADATA",
+			Value: strconv.FormatBool(dropClusterMetadata),
 		},
 	}
 
