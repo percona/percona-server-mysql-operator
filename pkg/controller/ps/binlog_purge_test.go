@@ -11,7 +11,7 @@ import (
 )
 
 func TestValidateBinlogPurgeRequest(t *testing.T) {
-	upTo := naming.AnnotationPurgeBinlogsUpTo
+	to := naming.AnnotationPurgeBinlogsTo
 	before := naming.AnnotationPurgeBinlogsBefore
 
 	tests := map[string]struct {
@@ -20,9 +20,9 @@ func TestValidateBinlogPurgeRequest(t *testing.T) {
 		expected    binlogPurgeRequest
 		expectedErr string
 	}{
-		"up to binlog": {
-			requested: map[naming.AnnotationKey]string{upTo: "binlog.000003"},
-			expected:  binlogPurgeRequest{upTo: "binlog.000003"},
+		"to binlog": {
+			requested: map[naming.AnnotationKey]string{to: "binlog.000003"},
+			expected:  binlogPurgeRequest{to: "binlog.000003"},
 		},
 		"before timestamp": {
 			requested: map[naming.AnnotationKey]string{before: "2026-09-09T13:00:00Z"},
@@ -33,15 +33,15 @@ func TestValidateBinlogPurgeRequest(t *testing.T) {
 			expected:  binlogPurgeRequest{before: "2026-09-09 13:00:00"},
 		},
 		"both annotations": {
-			requested:   map[naming.AnnotationKey]string{upTo: "binlog.000003", before: "2026-09-09T13:00:00Z"},
+			requested:   map[naming.AnnotationKey]string{to: "binlog.000003", before: "2026-09-09T13:00:00Z"},
 			expectedErr: "can't be used together",
 		},
 		"empty binlog name": {
-			requested:   map[naming.AnnotationKey]string{upTo: ""},
+			requested:   map[naming.AnnotationKey]string{to: ""},
 			expectedErr: "must contain the name of a binary log",
 		},
 		"invalid binlog name": {
-			requested:   map[naming.AnnotationKey]string{upTo: "../binlog.000003"},
+			requested:   map[naming.AnnotationKey]string{to: "../binlog.000003"},
 			expectedErr: "invalid binary log name",
 		},
 		"empty timestamp": {
@@ -63,9 +63,9 @@ func TestValidateBinlogPurgeRequest(t *testing.T) {
 			expectedErr: "binlogServer is not configured",
 		},
 		"binlog name doesn't require s3 storage": {
-			requested: map[naming.AnnotationKey]string{upTo: "binlog.000003"},
+			requested: map[naming.AnnotationKey]string{to: "binlog.000003"},
 			modify:    func(cr *apiv1.PerconaServerMySQL) { cr.Spec.Backup.PiTR.BinlogServer.Storage.S3 = nil },
-			expected:  binlogPurgeRequest{upTo: "binlog.000003"},
+			expected:  binlogPurgeRequest{to: "binlog.000003"},
 		},
 	}
 

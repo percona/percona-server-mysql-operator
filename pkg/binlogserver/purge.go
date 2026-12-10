@@ -50,10 +50,10 @@ func PurgeJobName(cr *apiv1.PerconaServerMySQL) string {
 }
 
 // PurgeJobRequest returns the purge request of the Job: either the name of the
-// last binary log to purge or the timestamp to purge binary logs before.
-func PurgeJobRequest(job *batchv1.Job) (upTo, before string) {
+// binary log to purge binary logs before or the timestamp to purge binary logs before.
+func PurgeJobRequest(job *batchv1.Job) (to, before string) {
 	a := job.GetAnnotations()
-	return a[naming.AnnotationPurgeBinlogsUpTo.String()], a[naming.AnnotationPurgeBinlogsBefore.String()]
+	return a[naming.AnnotationPurgeBinlogsTo.String()], a[naming.AnnotationPurgeBinlogsBefore.String()]
 }
 
 // PurgeJobLabels returns the labels set on purge Jobs and their pods.
@@ -64,26 +64,26 @@ func PurgeJobLabels(cr *apiv1.PerconaServerMySQL) map[string]string {
 	)
 }
 
-// PurgerArgs returns the arguments of the purge helper. Exactly one of upTo and before must be set.
-func PurgerArgs(upTo, before string) []string {
+// PurgerArgs returns the arguments of the purge helper. Exactly one of to and before must be set.
+func PurgerArgs(to, before string) []string {
 	args := []string{"--config", path.Join(ConfigMountPath, ConfigKey)}
 	if before != "" {
 		return append(args, "--before", before)
 	}
-	return append(args, "--up-to", upTo)
+	return append(args, "--to", to)
 }
 
 // PurgeJob returns a Job purging binary logs with the purge helper.
-// Exactly one of upTo (the name of the last binary log to purge) and
+// Exactly one of to (the binary log to purge binary logs before) and
 // before (a timestamp) must be set.
-func PurgeJob(cr *apiv1.PerconaServerMySQL, spec *apiv1.BinlogServerSpec, initImage, upTo, before string) *batchv1.Job {
+func PurgeJob(cr *apiv1.PerconaServerMySQL, spec *apiv1.BinlogServerSpec, initImage, to, before string) *batchv1.Job {
 	labels := PurgeJobLabels(cr)
 
 	request := make(map[string]string)
 	if before != "" {
 		request[naming.AnnotationPurgeBinlogsBefore.String()] = before
 	} else {
-		request[naming.AnnotationPurgeBinlogsUpTo.String()] = upTo
+		request[naming.AnnotationPurgeBinlogsTo.String()] = to
 	}
 	jobAnnotations := util.SSMapMerge(cr.GlobalAnnotations(), request)
 
@@ -104,7 +104,7 @@ func PurgeJob(cr *apiv1.PerconaServerMySQL, spec *apiv1.BinlogServerSpec, initIm
 		Image:           spec.Image,
 		ImagePullPolicy: spec.ImagePullPolicy,
 		Command:         []string{PurgerBinary},
-		Args:            PurgerArgs(upTo, before),
+		Args:            PurgerArgs(to, before),
 		Env:             spec.Env,
 		EnvFrom:         spec.EnvFrom,
 		VolumeMounts: []corev1.VolumeMount{
@@ -292,8 +292,29 @@ func parseLastJSON(output string, v any) error {
 	return errors.Errorf("no JSON response found in output: %s", output)
 }
 
-// ErrNothingToPurge is returned by LastBinlogBefore if no binary log can be purged.
+// ErrNothingToPurge is returned by LastBinlogBefore and BinlogBeforeName if no binary log can be purged.
 var ErrNothingToPurge = errors.New("no binary logs to purge")
+
+// ErrBinlogNotFound is returned by BinlogBeforeName if the binary log is not in the storage.
+var ErrBinlogNotFound = errors.New("binary log is not present in the storage")
+
+// BinlogBeforeName returns the name of the binary log preceding the given one,
+// so that purging up to it removes all binary logs before the given one, like
+// MySQL's PURGE BINARY LOGS TO. The binary logs must be in the order returned
+// by "binlog_server list". ErrNothingToPurge is returned if the given binary
+// log is the oldest one and ErrBinlogNotFound if it is not in the list.
+func BinlogBeforeName(binlogs []BinlogEntry, name string) (string, error) {
+	for i, binlog := range binlogs {
+		if binlog.Name != name {
+			continue
+		}
+		if i == 0 {
+			return "", ErrNothingToPurge
+		}
+		return binlogs[i-1].Name, nil
+	}
+	return "", errors.Wrapf(ErrBinlogNotFound, "binary log %s", name)
+}
 
 // ParsePurgeTimestamp parses a timestamp in RFC3339 or "2006-01-02 15:04:05" (UTC)
 // format. The result is truncated to seconds, the precision of binlog_server timestamps.
@@ -332,6 +353,20 @@ func LastBinlogBefore(binlogs []BinlogEntry, before time.Time) (string, error) {
 		return "", ErrNothingToPurge
 	}
 	return last, nil
+}
+
+// ResolvePurgeTarget returns the name of the last binary log to purge for a
+// request by binary log name (to) or by timestamp (before). Exactly one of them
+// must be set. See BinlogBeforeName and LastBinlogBefore.
+func ResolvePurgeTarget(binlogs []BinlogEntry, to, before string) (string, error) {
+	if before == "" {
+		return BinlogBeforeName(binlogs, to)
+	}
+	timestamp, err := ParsePurgeTimestamp(before)
+	if err != nil {
+		return "", err
+	}
+	return LastBinlogBefore(binlogs, timestamp)
 }
 
 // ListBinlogs runs "binlog_server list" in the running binlog server pod.

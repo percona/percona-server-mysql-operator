@@ -11,5 +11,5 @@ commands:
       binlog_server_uid=$(kubectl -n "${NAMESPACE}" get pod "${cluster_name}-binlog-server-0" -o jsonpath='{.metadata.uid}')
       kubectl -n "${NAMESPACE}" create configmap 19-binlog-server --from-literal=uid="${binlog_server_uid}"
 
-      kubectl -n "${NAMESPACE}" annotate ps "${cluster_name}" "percona.com/purge-binlogs-up-to=../binlog.000001"
+      kubectl -n "${NAMESPACE}" annotate ps "${cluster_name}" "percona.com/purge-binlogs-to=../binlog.000001"
 

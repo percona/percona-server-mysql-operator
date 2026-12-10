@@ -90,6 +90,55 @@ func TestParsePurgeTimestampInvalid(t *testing.T) {
 	}
 }
 
+func TestBinlogBeforeName(t *testing.T) {
+	tests := map[string]struct {
+		name     string
+		expected string
+		err      error
+	}{
+		"oldest binlog":   {name: "binlog.000001", err: ErrNothingToPurge},
+		"second binlog":   {name: "binlog.000002", expected: "binlog.000001"},
+		"latest binlog":   {name: "binlog.000004", expected: "binlog.000003"},
+		"missing binlog":  {name: "binlog.000009", err: ErrBinlogNotFound},
+		"partial name":    {name: "binlog.00000", err: ErrBinlogNotFound},
+		"different index": {name: "mysql-bin.000002", err: ErrBinlogNotFound},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			got, err := BinlogBeforeName(purgeEntries(), tt.name)
+			if tt.err != nil {
+				require.ErrorIs(t, err, tt.err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.expected, got)
+		})
+	}
+
+	t.Run("empty storage", func(t *testing.T) {
+		_, err := BinlogBeforeName(nil, "binlog.000001")
+		require.ErrorIs(t, err, ErrBinlogNotFound)
+		assert.ErrorContains(t, err, "binlog.000001")
+	})
+}
+
+func TestResolvePurgeTarget(t *testing.T) {
+	got, err := ResolvePurgeTarget(purgeEntries(), "binlog.000003", "")
+	require.NoError(t, err)
+	assert.Equal(t, "binlog.000002", got)
+
+	got, err = ResolvePurgeTarget(purgeEntries(), "", "2026-09-09T13:45:00Z")
+	require.NoError(t, err)
+	assert.Equal(t, "binlog.000003", got)
+
+	_, err = ResolvePurgeTarget(purgeEntries(), "binlog.000001", "")
+	require.ErrorIs(t, err, ErrNothingToPurge)
+
+	_, err = ResolvePurgeTarget(purgeEntries(), "", "yesterday")
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, ErrNothingToPurge)
+}
+
 func TestParseListResponse(t *testing.T) {
 	tests := map[string]string{
 		"compact": `{"status":"success","result":[{"name":"binlog.000001","max_timestamp":"2026-02-09T17:22:08"}]}`,
@@ -155,17 +204,17 @@ func TestParsePurgeResult(t *testing.T) {
 
 func TestPurgerArgs(t *testing.T) {
 	config := ConfigMountPath + "/" + ConfigKey
-	assert.Equal(t, []string{"--config", config, "--up-to", "binlog.000002"}, PurgerArgs("binlog.000002", ""))
+	assert.Equal(t, []string{"--config", config, "--to", "binlog.000002"}, PurgerArgs("binlog.000002", ""))
 	assert.Equal(t, []string{"--config", config, "--before", "2026-09-09 13:00:00"}, PurgerArgs("", "2026-09-09 13:00:00"))
 }
 
 func TestPurgeJob(t *testing.T) {
-	t.Run("up to binlog", func(t *testing.T) {
+	t.Run("to binlog", func(t *testing.T) {
 		cr := newTestCR("cluster", "ns")
 		job := PurgeJob(cr, cr.Spec.Backup.PiTR.BinlogServer, "init-image", "binlog.000003", "")
 
-		upTo, before := PurgeJobRequest(job)
-		assert.Equal(t, "binlog.000003", upTo)
+		to, before := PurgeJobRequest(job)
+		assert.Equal(t, "binlog.000003", to)
 		assert.Empty(t, before)
 
 		podSpec := job.Spec.Template.Spec
@@ -194,10 +243,10 @@ func TestPurgeJob(t *testing.T) {
 		cr := newTestCR("cluster", "ns")
 		job := PurgeJob(cr, cr.Spec.Backup.PiTR.BinlogServer, "init-image", "", "2026-09-09 13:00:00")
 
-		upTo, before := PurgeJobRequest(job)
-		assert.Empty(t, upTo)
+		to, before := PurgeJobRequest(job)
+		assert.Empty(t, to)
 		assert.Equal(t, "2026-09-09 13:00:00", before)
-		assert.NotContains(t, job.Annotations, naming.AnnotationPurgeBinlogsUpTo.String())
+		assert.NotContains(t, job.Annotations, naming.AnnotationPurgeBinlogsTo.String())
 		assert.Equal(t, PurgerArgs("", "2026-09-09 13:00:00"), job.Spec.Template.Spec.Containers[0].Args)
 	})
 

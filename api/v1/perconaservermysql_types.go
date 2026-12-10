@@ -1158,7 +1158,7 @@ const (
 	ConditionReplicationLagging          string = "ReplicationLagging"
 
 	// ConditionBinlogsPurged reports the last binlog purge requested with the
-	// percona.com/purge-binlogs-up-to or percona.com/purge-binlogs-before annotation.
+	// percona.com/purge-binlogs-to or percona.com/purge-binlogs-before annotation.
 	// Unknown means the purge is in progress (or waits for a restore to finish, reason WaitingForRestore),
 	// True means it succeeded and False means it failed.
 	ConditionBinlogsPurged string = "BinlogsPurged"

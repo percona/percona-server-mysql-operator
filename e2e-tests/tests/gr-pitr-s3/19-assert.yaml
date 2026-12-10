@@ -19,7 +19,7 @@ commands:
 
       # An invalid request is rejected and the annotation is consumed.
       printf '%s\n' "${cr}" | jq -e '.status.conditions[] | select(.type == "BinlogsPurged") | select(.status == "False" and .reason == "InvalidRequest")'
-      printf '%s\n' "${cr}" | jq -e '.metadata.annotations["percona.com/purge-binlogs-up-to"] == null'
+      printf '%s\n' "${cr}" | jq -e '.metadata.annotations["percona.com/purge-binlogs-to"] == null'
 
       # The binlog server is not stopped for an invalid request.
       uid=$(kubectl -n "${NAMESPACE}" get configmap 19-binlog-server -o jsonpath='{.data.uid}')

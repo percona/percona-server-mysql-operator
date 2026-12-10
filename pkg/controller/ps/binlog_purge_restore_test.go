@@ -31,7 +31,7 @@ func binlogPurgeTestCluster(t *testing.T) *apiv1.PerconaServerMySQL {
 			S3: &apiv1.BackupStorageS3Spec{Bucket: "bucket", CredentialsSecret: "s3-secret"},
 		},
 	}
-	cr.SetAnnotations(map[string]string{naming.AnnotationPurgeBinlogsUpTo.String(): "binlog.000003"})
+	cr.SetAnnotations(map[string]string{naming.AnnotationPurgeBinlogsTo.String(): "binlog.000003"})
 	return cr
 }
 
@@ -184,7 +184,7 @@ func TestReconcileBinlogPurgeRestoreLease(t *testing.T) {
 		assert.Contains(t, cond.Message, "restore1")
 		assert.False(t, cr.BinlogPurgeInProgress())
 		assert.True(t, binlogServerExists(t, cl, cr))
-		assert.Contains(t, cr.GetAnnotations(), naming.AnnotationPurgeBinlogsUpTo.String())
+		assert.Contains(t, cr.GetAnnotations(), naming.AnnotationPurgeBinlogsTo.String())
 	})
 
 	t.Run("ignores a lease left by a deleted restore", func(t *testing.T) {

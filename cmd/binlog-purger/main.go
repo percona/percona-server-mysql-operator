@@ -1,11 +1,15 @@
 // binlog-purger purges binary logs stored by the binlog server. It runs in the
 // purge Job created by the operator, while the binlog server is stopped.
 //
-// The purge is requested either by the name of the last binary log to purge
-// (--up-to) or by a timestamp (--before). In the latter case, the binary logs
-// are listed with "binlog_server list" and the newest binary log containing only
-// events older than the timestamp is purged with all binary logs before it.
+// The purge is requested either by a binary log name (--to) or by a timestamp
+// (--before). The binary logs are listed with "binlog_server list" and the last
+// binary log to purge is resolved:
+//   - --to purges all binary logs before the given one, which is kept, like
+//     MySQL's PURGE BINARY LOGS TO;
+//   - --before purges the binary logs containing only events older than the
+//     timestamp. The latest binary log is never purged.
 //
+// Then "binlog_server purge_binlogs" is run up to the resolved binary log.
 // The result is printed as the last line of the output and written to the
 // termination message of the container, so the operator can report it.
 package main
@@ -36,7 +40,7 @@ type runFn func(ctx context.Context, args ...string) (string, error)
 
 func main() {
 	configPath := flag.String("config", "", "path to the binlog_server configuration file")
-	upTo := flag.String("up-to", "", "name of the last binary log to purge")
+	to := flag.String("to", "", "purge binary logs before this one, which is kept")
 	before := flag.String("before", "", "purge binary logs containing only events older than this timestamp")
 	terminationLog := flag.String("termination-log", "/dev/termination-log", "file to write the result to")
 	flag.Parse()
@@ -44,7 +48,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	result := purge(ctx, runBinlogServer, *configPath, *upTo, *before)
+	result := purge(ctx, runBinlogServer, *configPath, *to, *before)
 	if err := writeResult(result, *terminationLog); err != nil {
 		log.Printf("write result: %v", err)
 	}
@@ -65,11 +69,10 @@ func writeResult(result binlogserver.PurgeResult, terminationLog string) error {
 	return errors.Wrap(os.WriteFile(terminationLog, data, 0o644), "write termination log")
 }
 
-func purge(ctx context.Context, run runFn, configPath, upTo, before string) binlogserver.PurgeResult {
+func purge(ctx context.Context, run runFn, configPath, to, before string) binlogserver.PurgeResult {
 	fail := func(err error) binlogserver.PurgeResult {
 		return binlogserver.PurgeResult{
 			Status:  binlogserver.PurgeStatusError,
-			UpTo:    upTo,
 			Message: truncate(err.Error()),
 		}
 	}
@@ -77,23 +80,20 @@ func purge(ctx context.Context, run runFn, configPath, upTo, before string) binl
 	switch {
 	case configPath == "":
 		return fail(errors.New("--config is required"))
-	case (upTo == "") == (before == ""):
-		return fail(errors.New("exactly one of --up-to and --before is required"))
+	case (to == "") == (before == ""):
+		return fail(errors.New("exactly one of --to and --before is required"))
 	}
 
-	if before != "" {
-		var err error
-		upTo, err = resolveBefore(ctx, run, configPath, before)
-		if errors.Is(err, binlogserver.ErrNothingToPurge) {
-			return binlogserver.PurgeResult{
-				Status:  binlogserver.PurgeStatusNothingToPurge,
-				Message: fmt.Sprintf("no binary logs contain only events older than %s, except the latest one", before),
-			}
+	upTo, err := resolveUpTo(ctx, run, configPath, to, before)
+	if errors.Is(err, binlogserver.ErrNothingToPurge) {
+		msg := fmt.Sprintf("%s is the oldest binary log", to)
+		if before != "" {
+			msg = fmt.Sprintf("no binary logs contain only events older than %s, except the latest one", before)
 		}
-		if err != nil {
-			return fail(err)
-		}
-		log.Printf("binary logs before %s end with %s", before, upTo)
+		return binlogserver.PurgeResult{Status: binlogserver.PurgeStatusNothingToPurge, Message: msg}
+	}
+	if err != nil {
+		return fail(err)
 	}
 
 	log.Printf("purging binary logs up to %s", upTo)
@@ -101,9 +101,13 @@ func purge(ctx context.Context, run runFn, configPath, upTo, before string) binl
 	resp, err := binlogserver.ParsePurgeResponse(output)
 	if err != nil {
 		if runErr != nil {
-			return fail(errors.Wrapf(runErr, "binlog_server %s", binlogserver.PurgeCommand))
+			err = errors.Wrapf(runErr, "binlog_server %s", binlogserver.PurgeCommand)
+		} else {
+			err = errors.Wrapf(err, "parse binlog_server %s response", binlogserver.PurgeCommand)
 		}
-		return fail(errors.Wrapf(err, "parse binlog_server %s response", binlogserver.PurgeCommand))
+		result := fail(err)
+		result.UpTo = upTo
+		return result
 	}
 
 	result := binlogserver.PurgeResult{
@@ -129,26 +133,41 @@ func purge(ctx context.Context, run runFn, configPath, upTo, before string) binl
 	return result
 }
 
-// resolveBefore returns the name of the last binary log to purge for a purge by timestamp.
-func resolveBefore(ctx context.Context, run runFn, configPath, before string) (string, error) {
-	timestamp, err := binlogserver.ParsePurgeTimestamp(before)
+// resolveUpTo returns the name of the last binary log to purge.
+func resolveUpTo(ctx context.Context, run runFn, configPath, to, before string) (string, error) {
+	// Validate the timestamp before listing the binary logs.
+	if before != "" {
+		if _, err := binlogserver.ParsePurgeTimestamp(before); err != nil {
+			return "", err
+		}
+	}
+
+	binlogs, err := listBinlogs(ctx, run, configPath)
 	if err != nil {
 		return "", err
 	}
+	upTo, err := binlogserver.ResolvePurgeTarget(binlogs, to, before)
+	if err != nil {
+		return "", err
+	}
+	log.Printf("purging binary logs before %s%s: the last one to purge is %s", to, before, upTo)
+	return upTo, nil
+}
 
+// listBinlogs returns the binary logs in the storage with "binlog_server list".
+func listBinlogs(ctx context.Context, run runFn, configPath string) ([]binlogserver.BinlogEntry, error) {
 	output, runErr := run(ctx, binlogserver.ListCommand, configPath)
 	resp, err := binlogserver.ParseListResponse(output)
 	if err != nil {
 		if runErr != nil {
-			return "", errors.Wrapf(runErr, "binlog_server %s", binlogserver.ListCommand)
+			return nil, errors.Wrapf(runErr, "binlog_server %s", binlogserver.ListCommand)
 		}
-		return "", errors.Wrapf(err, "parse binlog_server %s response", binlogserver.ListCommand)
+		return nil, errors.Wrapf(err, "parse binlog_server %s response", binlogserver.ListCommand)
 	}
 	if resp.Status != binlogserver.ResponseStatusSuccess {
-		return "", errors.Errorf("binlog_server %s failed: %s", binlogserver.ListCommand, resp.Message)
+		return nil, errors.Errorf("binlog_server %s failed: %s", binlogserver.ListCommand, resp.Message)
 	}
-
-	return binlogserver.LastBinlogBefore(resp.Result, timestamp)
+	return resp.Result, nil
 }
 
 // runBinlogServer runs binlog_server, streaming its output to the container logs.

@@ -32,15 +32,17 @@ commands:
       printf '%s\n' "${cr}" | jq -e '.status.conditions[] | select(.type == "BinlogsPurged") | select(.status == "True" and .reason == "PurgeSucceeded")'
       message=$(printf '%s\n' "${cr}" | jq -r '.status.conditions[] | select(.type == "BinlogsPurged") | .message')
       printf '%s\n' "${message}" | grep -F "${up_to}"
+      printf '%s\n' "${message}" | grep -F "before ${next}"
 
       # The annotation is consumed.
-      printf '%s\n' "${cr}" | jq -e '.metadata.annotations["percona.com/purge-binlogs-up-to"] == null'
+      printf '%s\n' "${cr}" | jq -e '.metadata.annotations["percona.com/purge-binlogs-to"] == null'
 
       # The purge Job is kept with its output.
       job=$(kubectl -n "${NAMESPACE}" get job "${cluster_name}-binlog-purger" -o json)
       printf '%s\n' "${job}" | jq -e '.status.succeeded == 1'
-      printf '%s\n' "${job}" | jq -e --arg upTo "${up_to}" '.metadata.annotations["percona.com/purge-binlogs-up-to"] == $upTo'
+      printf '%s\n' "${job}" | jq -e --arg next "${next}" '.metadata.annotations["percona.com/purge-binlogs-to"] == $next'
       # The last line of the output is the result reported by the purge helper.
+      # The requested binary log is kept: the helper purges up to the one before it.
       output=$(kubectl -n "${NAMESPACE}" logs "job/${cluster_name}-binlog-purger" -c binlog-purger | grep '^{' | tail -1)
       printf '%s\n' "${output}" | jq -e '.status == "success"'
       printf '%s\n' "${output}" | jq -e --argjson n "${purged_count}" '.purged == $n'

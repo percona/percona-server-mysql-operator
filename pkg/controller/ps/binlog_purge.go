@@ -33,8 +33,8 @@ var binlogNameRegexp = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 
 // reconcileBinlogPurge purges binary logs from the binlog server storage
 // when the cluster is annotated with one of:
-//   - percona.com/purge-binlogs-up-to=<binlog name>: purges binary logs up to
-//     the given one (inclusive);
+//   - percona.com/purge-binlogs-to=<binlog name>: purges binary logs before the
+//     given one, which is kept, like MySQL's PURGE BINARY LOGS TO;
 //   - percona.com/purge-binlogs-before=<timestamp>: purges binary logs that contain
 //     only events older than the timestamp.
 //
@@ -49,8 +49,8 @@ var binlogNameRegexp = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 //     then the binlog server StatefulSet is deleted and the operator waits
 //     for its pod to terminate.
 //  3. A dedicated config secret (<cluster>-binlog-purger-config) and a Job running
-//     the binlog-purger helper are created. For a purge by timestamp, the helper
-//     resolves the timestamp with "binlog_server list". Then it runs
+//     the binlog-purger helper are created. The helper lists the binary logs with
+//     "binlog_server list" and resolves the last binary log to purge. Then it runs
 //     "binlog_server purge_binlogs" and writes the result to the termination
 //     message of the container.
 //  4. Once the Job finishes and all its pods are gone, the config secret and
@@ -103,10 +103,15 @@ func (r *PerconaServerMySQLReconciler) reconcileBinlogPurge(ctx context.Context,
 			return r.waitForRestore(ctx, cr, req, restore)
 		}
 
-		// Don't stop the binlog server if there is nothing to purge.
-		if req.before != "" && r.nothingToPurgeBefore(ctx, cr, req.before) {
+		// Don't stop the binlog server if there is nothing to purge
+		// or the requested binary log doesn't exist.
+		switch err := r.checkBinlogPurgeTarget(ctx, cr, req); {
+		case errors.Is(err, binlogserver.ErrNothingToPurge):
 			return r.finishBinlogPurge(ctx, cr, requested, metav1.ConditionTrue, apiv1.BinlogPurgeReasonNothingToPurge,
-				nothingToPurgeMessage(req.before))
+				nothingToPurgeMessage(req))
+		case errors.Is(err, binlogserver.ErrBinlogNotFound):
+			return r.finishBinlogPurge(ctx, cr, requested, metav1.ConditionFalse, apiv1.BinlogPurgeReasonInvalidRequest,
+				fmt.Sprintf("Invalid request to purge binary logs: %s", err))
 		}
 
 		// The Job of the previous purge must be gone before the purge starts,
@@ -214,16 +219,16 @@ func (r *PerconaServerMySQLReconciler) reconcileBinlogPurge(ctx context.Context,
 
 		// Creating an existing Job is a no-op, so it is safe to get here
 		// again if the cache doesn't contain the created Job yet.
-		if err := r.createBinlogPurgeJob(ctx, cr, req.upTo, req.before); err != nil {
+		if err := r.createBinlogPurgeJob(ctx, cr, req.to, req.before); err != nil {
 			return r.finishBinlogPurge(ctx, cr, requested, metav1.ConditionFalse, apiv1.BinlogPurgeReasonFailed,
 				fmt.Sprintf("Failed to create purge job: %s", err))
 		}
 		return nil
 	}
 
-	upTo, before := binlogserver.PurgeJobRequest(job)
-	req := binlogPurgeRequest{upTo: upTo, before: before}
-	jobRequest := map[naming.AnnotationKey]string{naming.AnnotationPurgeBinlogsUpTo: upTo}
+	to, before := binlogserver.PurgeJobRequest(job)
+	req := binlogPurgeRequest{to: to, before: before}
+	jobRequest := map[naming.AnnotationKey]string{naming.AnnotationPurgeBinlogsTo: to}
 	if before != "" {
 		jobRequest = map[naming.AnnotationKey]string{naming.AnnotationPurgeBinlogsBefore: before}
 	}
@@ -443,10 +448,7 @@ func binlogPurgeOutcome(req binlogPurgeRequest, jobName string, finished *batchv
 		return metav1.ConditionFalse, apiv1.BinlogPurgeReasonFailed, purgeErrorMessage(output, jobName, finished.Message)
 	}
 
-	requestedMsg := ""
-	if req.before != "" {
-		requestedMsg = fmt.Sprintf(" (requested to purge binary logs before %s)", req.before)
-	}
+	requestedMsg := fmt.Sprintf(" (requested to purge binary logs %s)", req)
 
 	switch result.Status {
 	case binlogserver.PurgeStatusSuccess:
@@ -454,7 +456,7 @@ func binlogPurgeOutcome(req binlogPurgeRequest, jobName string, finished *batchv
 			fmt.Sprintf("Purged %d binary logs from %s up to %s%s. See logs of job %s for details",
 				result.Purged, result.First, result.UpTo, requestedMsg, jobName)
 	case binlogserver.PurgeStatusNothingToPurge:
-		return metav1.ConditionTrue, apiv1.BinlogPurgeReasonNothingToPurge, nothingToPurgeMessage(req.before)
+		return metav1.ConditionTrue, apiv1.BinlogPurgeReasonNothingToPurge, nothingToPurgeMessage(req)
 	case binlogserver.PurgeStatusWarning:
 		return metav1.ConditionFalse, apiv1.BinlogPurgeReasonPartiallyFailed,
 			fmt.Sprintf("Some of the %d binary logs from %s up to %s%s may not have been purged: %s. See logs of job %s for details",
@@ -468,39 +470,49 @@ func binlogPurgeOutcome(req binlogPurgeRequest, jobName string, finished *batchv
 	}
 }
 
-func nothingToPurgeMessage(before string) string {
-	return fmt.Sprintf("No binary logs to purge before %s: all binary logs except the latest one contain newer events", before)
+func nothingToPurgeMessage(req binlogPurgeRequest) string {
+	if req.before != "" {
+		return fmt.Sprintf("No binary logs to purge before %s: all binary logs except the latest one contain newer events", req.before)
+	}
+	return fmt.Sprintf("No binary logs to purge before %s: it is the oldest binary log", req.to)
 }
 
-// nothingToPurgeBefore reports whether the running binlog server has no binary
-// logs to purge before the timestamp. It is a best-effort check that avoids
-// stopping the binlog server needlessly: if the binary logs can't be listed,
-// false is returned and the purge Job resolves the timestamp itself.
-func (r *PerconaServerMySQLReconciler) nothingToPurgeBefore(ctx context.Context, cr *apiv1.PerconaServerMySQL, before string) bool {
+// checkBinlogPurgeTarget checks the request against the binary logs of the running
+// binlog server. It returns binlogserver.ErrNothingToPurge if there is nothing to
+// purge and binlogserver.ErrBinlogNotFound if the requested binary log doesn't
+// exist. It is a best-effort check that avoids stopping the binlog server
+// needlessly: if the binary logs can't be listed, nil is returned and the purge
+// Job resolves the request itself. The list mode is read-only, so it is safe
+// to run while the binlog server pulls binary logs.
+func (r *PerconaServerMySQLReconciler) checkBinlogPurgeTarget(ctx context.Context, cr *apiv1.PerconaServerMySQL, req binlogPurgeRequest) error {
 	log := logf.FromContext(ctx).WithName("BinlogPurge")
 
 	if r.ClientCmd == nil {
-		return false
-	}
-	timestamp, err := binlogserver.ParsePurgeTimestamp(before)
-	if err != nil {
-		return false
+		return nil
 	}
 
 	resp, err := binlogserver.ListBinlogs(ctx, r.Client, r.ClientCmd, cr)
 	if err != nil {
-		log.V(1).Info("Failed to list binary logs, the purge job will resolve the timestamp", "error", err.Error())
-		return false
+		log.V(1).Info("Failed to list binary logs, the purge job will resolve the request", "error", err.Error())
+		return nil
 	}
 
-	_, err = binlogserver.LastBinlogBefore(resp.Result, timestamp)
-	return errors.Is(err, binlogserver.ErrNothingToPurge)
+	// New binary logs are only appended while the binlog server runs, so the
+	// result can only change from "nothing to purge" to "something to purge"
+	// before the purge Job lists the binary logs again. Both cases are handled there.
+	_, err = binlogserver.ResolvePurgeTarget(resp.Result, req.to, req.before)
+	if errors.Is(err, binlogserver.ErrNothingToPurge) || errors.Is(err, binlogserver.ErrBinlogNotFound) {
+		return err
+	}
+	return nil
 }
 
 // binlogPurgeRequest is a validated request to purge binary logs.
 // Exactly one of the fields is set.
 type binlogPurgeRequest struct {
-	upTo   string
+	// to is the binary log to purge binary logs before, which is kept.
+	to string
+	// before is the timestamp to purge binary logs before.
 	before string
 }
 
@@ -508,13 +520,13 @@ func (r binlogPurgeRequest) String() string {
 	if r.before != "" {
 		return "before " + r.before
 	}
-	return "up to " + r.upTo
+	return "before " + r.to
 }
 
 // binlogPurgeAnnotations returns the purge annotations set on the cluster.
 func binlogPurgeAnnotations(cr *apiv1.PerconaServerMySQL) map[naming.AnnotationKey]string {
 	requested := make(map[naming.AnnotationKey]string)
-	for _, key := range []naming.AnnotationKey{naming.AnnotationPurgeBinlogsUpTo, naming.AnnotationPurgeBinlogsBefore} {
+	for _, key := range []naming.AnnotationKey{naming.AnnotationPurgeBinlogsTo, naming.AnnotationPurgeBinlogsBefore} {
 		if value, ok := cr.GetAnnotations()[key.String()]; ok {
 			requested[key] = strings.TrimSpace(value)
 		}
@@ -586,22 +598,22 @@ func validateBinlogPurgeRequest(cr *apiv1.PerconaServerMySQL, requested map[nami
 		return binlogPurgeRequest{}, errors.Errorf("binlog purge requires crVersion 1.4.0 or newer, current crVersion is %s", cr.Spec.CRVersion)
 	}
 
-	upTo, hasUpTo := requested[naming.AnnotationPurgeBinlogsUpTo]
+	to, hasTo := requested[naming.AnnotationPurgeBinlogsTo]
 	before, hasBefore := requested[naming.AnnotationPurgeBinlogsBefore]
 
 	var req binlogPurgeRequest
 	switch {
-	case hasUpTo && hasBefore:
+	case hasTo && hasBefore:
 		return req, errors.Errorf("annotations %s and %s can't be used together",
-			naming.AnnotationPurgeBinlogsUpTo, naming.AnnotationPurgeBinlogsBefore)
-	case hasUpTo:
-		if upTo == "" {
-			return req, errors.Errorf("annotation %s must contain the name of a binary log", naming.AnnotationPurgeBinlogsUpTo)
+			naming.AnnotationPurgeBinlogsTo, naming.AnnotationPurgeBinlogsBefore)
+	case hasTo:
+		if to == "" {
+			return req, errors.Errorf("annotation %s must contain the name of a binary log", naming.AnnotationPurgeBinlogsTo)
 		}
-		if len(upTo) > 255 || !binlogNameRegexp.MatchString(upTo) {
-			return req, errors.Errorf("invalid binary log name %q", upTo)
+		if len(to) > 255 || !binlogNameRegexp.MatchString(to) {
+			return req, errors.Errorf("invalid binary log name %q", to)
 		}
-		req.upTo = upTo
+		req.to = to
 	case hasBefore:
 		if before == "" {
 			return req, errors.Errorf("annotation %s must contain a timestamp", naming.AnnotationPurgeBinlogsBefore)
@@ -799,7 +811,7 @@ func (r *PerconaServerMySQLReconciler) stopBinlogServer(ctx context.Context, cr 
 	return false, nil
 }
 
-func (r *PerconaServerMySQLReconciler) createBinlogPurgeJob(ctx context.Context, cr *apiv1.PerconaServerMySQL, upTo, before string) error {
+func (r *PerconaServerMySQLReconciler) createBinlogPurgeJob(ctx context.Context, cr *apiv1.PerconaServerMySQL, to, before string) error {
 	if cr.Spec.Backup == nil || cr.Spec.Backup.PiTR.BinlogServer == nil {
 		return errors.New("spec.backup.pitr.binlogServer is not configured")
 	}
@@ -837,7 +849,7 @@ func (r *PerconaServerMySQLReconciler) createBinlogPurgeJob(ctx context.Context,
 		return errors.Wrap(err, "get init image")
 	}
 
-	job := binlogserver.PurgeJob(cr, spec, initImage, upTo, before)
+	job := binlogserver.PurgeJob(cr, spec, initImage, to, before)
 	if err := controllerutil.SetControllerReference(cr, job, r.Scheme); err != nil {
 		return errors.Wrapf(err, "set controller reference to job %s", job.Name)
 	}

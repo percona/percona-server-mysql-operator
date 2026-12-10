@@ -91,7 +91,7 @@ func newPurgeReconciler(t *testing.T, cr *apiv1.PerconaServerMySQL, objects ...c
 }
 
 func TestReconcileBinlogPurgePendingJob(t *testing.T) {
-	upToKey := naming.AnnotationPurgeBinlogsUpTo.String()
+	toKey := naming.AnnotationPurgeBinlogsTo.String()
 
 	t.Run("pending pod is reported with its reason", func(t *testing.T) {
 		cr := purgeClusterWithCondition(t, apiv1.BinlogPurgeReasonRunning)
@@ -191,7 +191,7 @@ func TestReconcileBinlogPurgePendingJob(t *testing.T) {
 		cond, annotations := purgeCondition(t, cl, cr)
 		require.NotNil(t, cond)
 		assert.Equal(t, apiv1.BinlogPurgeReasonRunning, cond.Reason)
-		assert.Contains(t, annotations, upToKey)
+		assert.Contains(t, annotations, toKey)
 
 		pod.Status.Phase = corev1.PodFailed
 		require.NoError(t, cl.Status().Update(t.Context(), pod))
@@ -201,7 +201,7 @@ func TestReconcileBinlogPurgePendingJob(t *testing.T) {
 		require.NotNil(t, cond)
 		assert.Equal(t, metav1.ConditionFalse, cond.Status)
 		assert.Equal(t, apiv1.BinlogPurgeReasonFailed, cond.Reason)
-		assert.NotContains(t, annotations, upToKey)
+		assert.NotContains(t, annotations, toKey)
 	})
 
 	t.Run("job deleted by the user cancels the purge once its pods are gone", func(t *testing.T) {

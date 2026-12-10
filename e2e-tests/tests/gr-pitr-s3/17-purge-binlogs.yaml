@@ -48,7 +48,8 @@ commands:
       index=$(get_binlog_server_index "${cluster_name}")
       echo "${index}"
 
-      # The latest binary log can't be purged. Keep the last two binary logs,
+      # The latest binary log can't be purged. Purge binary logs before the
+      # second to last one (it is kept, like with MySQL's PURGE BINARY LOGS TO),
       # so the target stays valid even if the binlog server rotates once more
       # before it is stopped.
       count=$(echo "${index}" | wc -l)
@@ -63,6 +64,6 @@ commands:
           --from-literal=next="${next}" \
           --from-literal=purgedCount="${purged_count}"
 
-      kubectl -n "${NAMESPACE}" annotate ps "${cluster_name}" "percona.com/purge-binlogs-up-to=${up_to}"
+      kubectl -n "${NAMESPACE}" annotate ps "${cluster_name}" "percona.com/purge-binlogs-to=${next}"
 
 
