@@ -260,6 +260,7 @@ func run(ctx context.Context, cfg failoverConfig) (err error) {
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			log.Printf("Not a replica, nothing to apply")
+			removeSpliceState(filepath.Join(cfg.logDir, spliceStateFile))
 			return nil
 		}
 
@@ -305,8 +306,8 @@ func run(ctx context.Context, cfg failoverConfig) (err error) {
 	if err != nil {
 		return fmt.Errorf("get replica positions: %w", err)
 	}
-	log.Printf("Replica positions: SourceHost=%s SourceLog=%s SourcePos=%d RelayLog=%s RelayLogPos=%d GTIDExecuted=%s",
-		positions.SourceHost, positions.SourceLog, positions.SourcePos, positions.RelayLog, positions.RelayPos, positions.GTIDExecuted)
+	log.Printf("Replica positions: SourceHost=%s SourceUUID=%s SourceLog=%s SourcePos=%d RelayLog=%s RelayLogPos=%d GTIDExecuted=%s",
+		positions.SourceHost, positions.SourceUUID, positions.SourceLog, positions.SourcePos, positions.RelayLog, positions.RelayPos, positions.GTIDExecuted)
 
 	relayLogBasename, relayLogIndex, err := d.RelayLogPaths(ctx)
 	if err != nil {
@@ -320,18 +321,57 @@ func run(ctx context.Context, cfg failoverConfig) (err error) {
 	}
 	log.Printf("Relay index lists %d relay log(s)", len(relayLogs))
 
-	// it only lets the wait cover the transaction the relay log ends inside, so
-	// failing to find it is no reason to give up the failover
-	carried, err := receivedPart(relayLogs, positions.RelayLog, positions.SourcePos)
+	statePath := filepath.Join(cfg.logDir, spliceStateFile)
+	state, err := loadSpliceState(statePath)
 	if err != nil {
-		log.Printf("WARNING: not waiting for a transaction the relay log may end inside: %v", err)
-	}
-	if carried != nil {
-		log.Printf("Relay log ends inside transaction %s after %d of its %d bytes", carried, carried.received, carried.txLen)
+		log.Printf("WARNING: ignoring the record of an earlier splice: %v", err)
 	}
 
-	sourceLogs, err := fetchLogsFromSource(ctx, stagingDir, cfg.sourceURL(host), password, positions.SourceLog, positions.SourcePos, cfg.stallTimeout)
+	// a stand-down leaves the receiver where the last splice found it, so an
+	// unchanged position means that splice is still in the relay logs
+	at := sourceCoord{File: positions.SourceLog, Pos: positions.SourcePos}
+	fetchFrom := at
+	resumed := false
+	switch {
+	case state == nil:
+	case !state.resumes(positions.SourceHost, positions.SourceUUID, at):
+		log.Printf("Dropping the record of a splice from %s (%s) at %s: the receiver has moved or the source changed since",
+			state.SourceHost, state.SourceUUID, state.Start)
+		removeSpliceState(statePath)
+	case !state.delivered(relayLogs, positions.GTIDExecuted):
+		log.Printf("Dropping the record of a splice from %s at %s: %s is gone and %q is not all applied",
+			state.SourceHost, state.Start, state.RelayLog, state.GTIDs)
+		removeSpliceState(statePath)
+	default:
+		resumed = true
+		log.Printf("Resuming after the splice of an earlier attempt: %s -> %s", state.Start, state.End)
+		fetchFrom = state.End
+	}
+
+	// the recorded end is a transaction boundary, so an orphan there means the
+	// record is wrong and nothing may be dropped
+	var incomplete *incompleteTx
+	var dropOrphan bool
+	if !resumed {
+		// failing to find it fails the attempt only if the fetched logs start inside a transaction
+		incomplete, err = trailingIncompleteTx(relayLogs, positions.RelayLog, positions.SourcePos)
+		if err != nil {
+			log.Printf("WARNING: not waiting for a transaction the relay log may end inside: %v", err)
+		}
+		// without knowing what the relay logs end inside, a fetched head with no GTID
+		// event might be the only copy of that transaction's rest
+		dropOrphan = err == nil
+		if incomplete != nil {
+			log.Printf("Relay log ends inside transaction %s after %d of its %d bytes", incomplete, incomplete.received, incomplete.txLen)
+		}
+	}
+
+	sourceLogs, err := fetchLogsFromSource(ctx, stagingDir, cfg.sourceURL(host), password, fetchFrom.File, fetchFrom.Pos, cfg.stallTimeout)
 	if err != nil {
+		if resumed && errors.Is(err, errFetchRefused) {
+			// a wrong record would fail every retry the same way
+			removeSpliceState(statePath)
+		}
 		return fmt.Errorf("fetch logs from source: %w", err)
 	}
 	log.Printf("Fetched %d binary log(s) from source", len(sourceLogs))
@@ -339,19 +379,44 @@ func run(ctx context.Context, cfg failoverConfig) (err error) {
 	// with no closed relay log, updateRelayLogs refuses whatever the source sent,
 	// so leave the fetched logs as they came
 	var fetchedGTIDs string
+	var dropped int64
 	if _, err := relayLogs.lastClosed(); err != nil {
 		log.Printf("WARNING: not checking the fetched logs: %v", err)
 	} else {
-		fetchedGTIDs, err = trimSourceLogs(sourceLogs, carried)
+		fetchedGTIDs, dropped, err = trimSourceLogs(sourceLogs, incomplete, dropOrphan)
 		if err != nil {
+			if resumed && errors.Is(err, errOrphanTail) {
+				// a wrong record would fail every retry the same way
+				removeSpliceState(statePath)
+			}
 			return fmt.Errorf("check fetched logs: %w", err)
 		}
 		log.Printf("Fetched logs carry GTIDs %q", fetchedGTIDs)
 	}
 
-	relayLog, err := updateRelayLogs(sourceLogs, positions.RelayLog, relayLogs)
+	// the applier takes source coordinates from Rotate events, so without one the
+	// first segment would count on from whatever log it was on before
+	startAt := sourceCoord{File: fetchFrom.File, Pos: fetchFrom.Pos + uint64(dropped)}
+	var first *sourceCoord
+	if incomplete == nil && len(sourceLogs) > 0 {
+		if fi, err := os.Stat(sourceLogs[0]); err == nil && fi.Size() > 0 {
+			first = &startAt
+		}
+	}
+
+	relayLog, err := updateRelayLogs(sourceLogs, first, positions.RelayLog, relayLogs)
 	if err != nil {
 		return fmt.Errorf("update relay logs: %w", err)
+	}
+
+	// what the earlier splice relayed may not be applied yet
+	waitGTIDs := fetchedGTIDs
+	if resumed {
+		waitGTIDs = joinGTIDSets(state.GTIDs, fetchedGTIDs)
+	}
+
+	if n, err := pendingBytes(sourceLogs); err == nil && n > 0 {
+		recordSplice(statePath, spliceState{SourceHost: positions.SourceHost, SourceUUID: positions.SourceUUID, Start: at, GTIDs: waitGTIDs, RelayLog: filepath.Base(relayLog)}, startAt, sourceLogs)
 	}
 
 	applierStartAttempted = true
@@ -369,7 +434,7 @@ func run(ctx context.Context, cfg failoverConfig) (err error) {
 	watchCtx, stopWatch := context.WithCancel(ctx)
 	defer stopWatch()
 
-	if err := waitForRelayLogsApplied(ctx, d, watchSource(watchCtx, watch), fetchedGTIDs, cfg.applyPoll); err != nil {
+	if err := waitForRelayLogsApplied(ctx, d, watchSource(watchCtx, watch), waitGTIDs, cfg.applyPoll); err != nil {
 		if errors.Is(err, errSourceRecovered) {
 			removeStagingDir(stagingDir)
 			return watch.standDown(ctx)
@@ -382,6 +447,22 @@ func run(ctx context.Context, cfg failoverConfig) (err error) {
 	log.Println("DONE.")
 
 	return nil
+}
+
+// recordSplice saves where the splice ended; failing to only costs a retry the
+// refetch, so it is no reason to give up the failover
+func recordSplice(path string, s spliceState, startAt sourceCoord, sourceLogs []string) {
+	var err error
+	s.End, err = spliceEnd(sourceLogs, startAt)
+	if err == nil {
+		err = saveSpliceState(path, s)
+	}
+	if err != nil {
+		log.Printf("WARNING: not recording the splice in %s: %v", path, err)
+		return
+	}
+
+	log.Printf("Recorded the splice %s -> %s into %s", s.Start, s.End, s.RelayLog)
 }
 
 // restartApplier starts the applier a failed attempt stopped
@@ -519,6 +600,9 @@ func connectTo(ctx context.Context, host string) (*db.DB, error) {
 
 var errFetchStalled = errors.New("the source stopped sending")
 
+// errFetchRefused is the source saying it cannot stream from where it was asked to
+var errFetchRefused = errors.New("the source refused the requested position")
+
 // fetchLogsFromSource stages the binary logs the source streams into stagingDir
 // and returns their paths in the order they arrived, which is rotation order.
 // The fetch ends when the source goes silent for stall, whether it is the
@@ -541,7 +625,11 @@ func fetchLogsFromSource(ctx context.Context, stagingDir, sourceURL, password, b
 	}
 	defer resp.Body.Close() //nolint:errcheck
 
-	if resp.StatusCode != http.StatusOK {
+	switch resp.StatusCode {
+	case http.StatusOK:
+	case http.StatusBadRequest, http.StatusNotFound:
+		return nil, fmt.Errorf("%w: %s", errFetchRefused, resp.Status)
+	default:
 		return nil, fmt.Errorf("unexpected status: %s", resp.Status)
 	}
 
@@ -802,9 +890,20 @@ func pendingBytes(sourceLogs []string) (uint64, error) {
 	return total, nil
 }
 
+// sourceCoord is a position in one of the source's binary logs
+type sourceCoord struct {
+	File string `json:"file"`
+	Pos  uint64 `json:"pos"`
+}
+
+func (c sourceCoord) String() string {
+	return fmt.Sprintf("%s:%d", c.File, c.Pos)
+}
+
 // updateRelayLogs appends the binary logs fetched from the source to the newest
-// relay log mysqld has already closed.
-func updateRelayLogs(sourceLogs []string, relayLog string, relayLogs relayIndex) (string, error) {
+// relay log mysqld has already closed; first, if any, is where the first of them
+// starts in the source's binary log
+func updateRelayLogs(sourceLogs []string, first *sourceCoord, relayLog string, relayLogs relayIndex) (string, error) {
 	pending, err := pendingBytes(sourceLogs)
 	if err != nil {
 		return "", err
@@ -840,7 +939,7 @@ func updateRelayLogs(sourceLogs []string, relayLog string, relayLogs relayIndex)
 
 	log.Printf("updateRelayLogs sourceLogs=%d pending=%d relayLog=%s target=%s startPos=%d", len(sourceLogs), pending, relayLog, target, startPos)
 
-	if err := spliceInto(target, startPos, sourceLogs); err != nil {
+	if err := spliceInto(target, startPos, first, sourceLogs); err != nil {
 		return "", err
 	}
 
@@ -851,13 +950,22 @@ func updateRelayLogs(sourceLogs []string, relayLog string, relayLogs relayIndex)
 // it had before if any of them fails. mysqld reads a half-written append as a
 // corrupt event and the SQL thread never gets past it, so a failed splice must
 // leave nothing behind for the next attempt to trip over.
-func spliceInto(target string, startPos uint64, sourceLogs []string) error {
+func spliceInto(target string, startPos uint64, first *sourceCoord, sourceLogs []string) error {
 	relay, err := os.OpenFile(target, os.O_APPEND|os.O_WRONLY, 0)
 	if err != nil {
 		return fmt.Errorf("open %s: %w", target, err)
 	}
 
 	for i, sourceLog := range sourceLogs {
+		if i == 0 && first != nil {
+			if err := appendFirstRotate(relay, sourceLog, *first); err != nil {
+				return errors.Join(
+					fmt.Errorf("append Rotate event for %s: %w", first, err),
+					rollbackSplice(relay, target, startPos),
+				)
+			}
+		}
+
 		// A receiver precedes every source rotation with an artificial Rotate event
 		// naming the new file. Without it the applier keeps reporting the previous
 		// file's name while taking the new file's positions, so its source
@@ -884,6 +992,15 @@ func spliceInto(target string, startPos uint64, sourceLogs []string) error {
 		}
 
 		log.Printf("written %d bytes from %s into %s", w, filepath.Base(sourceLog), filepath.Base(target))
+	}
+
+	// the splice record is saved durably after this, and a retry trusts it
+	// without reading the relay log back
+	if err := relay.Sync(); err != nil {
+		return errors.Join(
+			fmt.Errorf("sync %s: %w", target, err),
+			rollbackSplice(relay, target, startPos),
+		)
 	}
 
 	return relay.Close()

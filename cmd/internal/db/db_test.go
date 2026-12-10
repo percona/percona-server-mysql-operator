@@ -288,9 +288,9 @@ func TestShowReplicaStatus(t *testing.T) {
 func TestGetSourceLogPos(t *testing.T) {
 	fullRow := func(readPos, relayPos string) *sqlmock.Rows {
 		return sqlmock.NewRows([]string{
-			"Source_Host", "Source_Log_File", "Read_Source_Log_Pos",
+			"Source_Host", "Source_UUID", "Source_Log_File", "Read_Source_Log_Pos",
 			"Relay_Log_File", "Relay_Log_Pos", "Executed_Gtid_Set",
-		}).AddRow("mysql-1.mysql", "binlog.000004", readPos, "relay-bin.000002", relayPos, "uuid:1-10")
+		}).AddRow("mysql-1.mysql", "ee61b2b7-c64f-11f1-b6f6-a8a159366a35", "binlog.000004", readPos, "relay-bin.000002", relayPos, "uuid:1-10")
 	}
 
 	tests := []struct {
@@ -304,6 +304,7 @@ func TestGetSourceLogPos(t *testing.T) {
 			rows: fullRow("157", "4711"),
 			expected: ReplicaPosition{
 				SourceHost:   "mysql-1.mysql",
+				SourceUUID:   "ee61b2b7-c64f-11f1-b6f6-a8a159366a35",
 				SourceLog:    "binlog.000004",
 				SourcePos:    157,
 				RelayLog:     "relay-bin.000002",
@@ -316,6 +317,7 @@ func TestGetSourceLogPos(t *testing.T) {
 			rows: fullRow("18446744073709551615", "4711"),
 			expected: ReplicaPosition{
 				SourceHost:   "mysql-1.mysql",
+				SourceUUID:   "ee61b2b7-c64f-11f1-b6f6-a8a159366a35",
 				SourceLog:    "binlog.000004",
 				SourcePos:    math.MaxUint64,
 				RelayLog:     "relay-bin.000002",
