@@ -24,6 +24,7 @@ import (
 	"github.com/percona/percona-server-mysql-operator/pkg/binlogserver"
 	"github.com/percona/percona-server-mysql-operator/pkg/k8s"
 	"github.com/percona/percona-server-mysql-operator/pkg/naming"
+	k8sutil "github.com/percona/percona-server-mysql-operator/pkg/util/k8s"
 )
 
 //+kubebuilder:rbac:groups=batch,resources=jobs,verbs=get;list;watch;create;update;patch;delete
@@ -40,8 +41,13 @@ var binlogNameRegexp = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 // Binlog and index operations are not atomic in the binlog server, so the
 // binlog server must not run while binary logs are purged. The purge goes
 // through the following steps:
+//  0. If a restore is active, the purge waits (Unknown/WaitingForRestore) with
+//     the binlog server running.
 //  1. The Job of the previous purge (if any) is deleted.
-//  2. The binlog server StatefulSet is deleted and the operator waits for its pod to terminate.
+//  2. The Stopping condition is set, the restore lease is re-checked in the
+//     API server (a restore started concurrently wins and the purge waits),
+//     then the binlog server StatefulSet is deleted and the operator waits
+//     for its pod to terminate.
 //  3. A dedicated config secret (<cluster>-binlog-purger-config) and a Job running
 //     the binlog-purger helper are created. For a purge by timestamp, the helper
 //     resolves the timestamp with "binlog_server list". Then it runs
@@ -60,6 +66,10 @@ func (r *PerconaServerMySQLReconciler) reconcileBinlogPurge(ctx context.Context,
 
 	if !cr.BinlogPurgeInProgress() {
 		if len(requested) == 0 {
+			if cr.BinlogPurgeWaitingForRestore() {
+				return r.finishBinlogPurge(ctx, cr, nil, metav1.ConditionFalse, apiv1.BinlogPurgeReasonCanceled,
+					"Binlog purge is canceled: the purge annotation was removed")
+			}
 			return nil
 		}
 
@@ -74,13 +84,13 @@ func (r *PerconaServerMySQLReconciler) reconcileBinlogPurge(ctx context.Context,
 				fmt.Sprintf("Invalid request to purge binary logs: %s", err))
 		}
 
-		restoreRunning, err := r.isRestoreRunning(ctx, cr)
+		restore, err := activeRestore(ctx, r.Client, cr)
 		if err != nil {
 			return errors.Wrap(err, "check running restore")
 		}
-		if restoreRunning {
-			log.Info("Restore is running, postponing binlog purge", "request", req)
-			return nil
+		if restore != "" {
+			log.Info("Restore is running, postponing binlog purge", "request", req, "restore", restore)
+			return r.waitForRestore(ctx, cr, req, restore)
 		}
 
 		// Don't stop the binlog server if there is nothing to purge.
@@ -121,9 +131,9 @@ func (r *PerconaServerMySQLReconciler) reconcileBinlogPurge(ctx context.Context,
 				return r.finishBinlogPurge(ctx, cr, nil, metav1.ConditionFalse, apiv1.BinlogPurgeReasonFailed,
 					fmt.Sprintf("Purge job %s was deleted before it finished", jobName))
 			}
-			// The purge Job is not created yet, so the purge can be safely cancelled.
-			return r.finishBinlogPurge(ctx, cr, nil, metav1.ConditionFalse, apiv1.BinlogPurgeReasonCancelled,
-				"Binlog purge is cancelled: the purge annotation was removed")
+			// The purge Job is not created yet, so the purge can be safely canceled.
+			return r.finishBinlogPurge(ctx, cr, nil, metav1.ConditionFalse, apiv1.BinlogPurgeReasonCanceled,
+				"Binlog purge is canceled: the purge annotation was removed")
 		}
 
 		// The annotation can be changed while the binlog server is stopping.
@@ -131,6 +141,23 @@ func (r *PerconaServerMySQLReconciler) reconcileBinlogPurge(ctx context.Context,
 		if err != nil {
 			return r.finishBinlogPurge(ctx, cr, requested, metav1.ConditionFalse, apiv1.BinlogPurgeReasonInvalidRequest,
 				fmt.Sprintf("Invalid request to purge binary logs: %s", err))
+		}
+
+		// The Stopping condition is persisted at this point. A restore checks the
+		// condition after acquiring the restore lease, so re-checking the lease
+		// directly in the API server guarantees that either the restore sees the
+		// purge and waits, or the purge sees the restore and backs off. Once the
+		// condition moves to Running (before the Job is created), the restore
+		// can't start anymore and the check is no longer needed.
+		if c := meta.FindStatusCondition(cr.Status.Conditions, apiv1.ConditionBinlogsPurged); c != nil && c.Reason == apiv1.BinlogPurgeReasonStopping {
+			restore, err := activeRestore(ctx, r.apiReader(), cr)
+			if err != nil {
+				return errors.Wrap(err, "check running restore")
+			}
+			if restore != "" {
+				log.Info("Restore started concurrently, postponing binlog purge", "request", req, "restore", restore)
+				return r.waitForRestore(ctx, cr, req, restore)
+			}
 		}
 
 		stopped, err := r.stopBinlogServer(ctx, cr)
@@ -142,14 +169,20 @@ func (r *PerconaServerMySQLReconciler) reconcileBinlogPurge(ctx context.Context,
 			return nil
 		}
 
+		// The condition is moved to Running before the Job is created, so the
+		// purge never backs off for a restore once the Job may exist.
+		if err := r.setBinlogPurgeCondition(ctx, cr, metav1.ConditionUnknown, apiv1.BinlogPurgeReasonRunning,
+			fmt.Sprintf("Purging binary logs %s in job %s", req, jobName)); err != nil {
+			return err
+		}
+
 		// Creating an existing Job is a no-op, so it is safe to get here
 		// again if the cache doesn't contain the created Job yet.
 		if err := r.createBinlogPurgeJob(ctx, cr, req.upTo, req.before); err != nil {
 			return r.finishBinlogPurge(ctx, cr, requested, metav1.ConditionFalse, apiv1.BinlogPurgeReasonFailed,
 				fmt.Sprintf("Failed to create purge job: %s", err))
 		}
-		return r.setBinlogPurgeCondition(ctx, cr, metav1.ConditionUnknown, apiv1.BinlogPurgeReasonRunning,
-			fmt.Sprintf("Purging binary logs %s in job %s", req, jobName))
+		return nil
 	}
 
 	upTo, before := binlogserver.PurgeJobRequest(job)
@@ -439,16 +472,45 @@ func (r *PerconaServerMySQLReconciler) setBinlogPurgeCondition(
 	return nil
 }
 
-// isRestoreRunning checks whether a restore holds the restore lease of the cluster.
-func (r *PerconaServerMySQLReconciler) isRestoreRunning(ctx context.Context, cr *apiv1.PerconaServerMySQL) (bool, error) {
-	lease, err := k8s.GetLease(ctx, r.Client, naming.RestoreLeaseName(cr.Name), cr.Namespace)
+// activeRestore returns the name of the restore holding the restore lease of
+// the cluster, or an empty string if there is none. A lease left behind by a
+// restore that is finished or deleted is ignored, as the restore controller
+// itself does when it acquires the lease.
+func activeRestore(ctx context.Context, cl client.Reader, cr *apiv1.PerconaServerMySQL) (string, error) {
+	lease, err := k8s.GetLease(ctx, cl, naming.RestoreLeaseName(cr.Name), cr.Namespace)
 	if err != nil {
 		if k8serrors.IsNotFound(err) {
-			return false, nil
+			return "", nil
 		}
-		return false, errors.Wrap(err, "get restore lease")
+		return "", errors.Wrap(err, "get restore lease")
 	}
-	return lease.Spec.HolderIdentity != nil && *lease.Spec.HolderIdentity != "", nil
+	if lease.Spec.HolderIdentity == nil || *lease.Spec.HolderIdentity == "" {
+		return "", nil
+	}
+
+	restoreName, _ := naming.ParseLeaseHolder(*lease.Spec.HolderIdentity)
+	active, err := k8sutil.IsRestoreActive(ctx, cl, restoreName, cr.Namespace)
+	if err != nil {
+		return "", errors.Wrapf(err, "check restore %s", restoreName)
+	}
+	if !active {
+		return "", nil
+	}
+	return restoreName, nil
+}
+
+// waitForRestore reports that the purge waits for a restore to finish.
+// The binlog server is (re)started by reconcileBinlogServer in this state.
+func (r *PerconaServerMySQLReconciler) waitForRestore(ctx context.Context, cr *apiv1.PerconaServerMySQL, req binlogPurgeRequest, restore string) error {
+	return r.setBinlogPurgeCondition(ctx, cr, metav1.ConditionUnknown, apiv1.BinlogPurgeReasonWaitingForRestore,
+		fmt.Sprintf("Waiting for restore %s to finish before purging binary logs %s", restore, req))
+}
+
+func (r *PerconaServerMySQLReconciler) apiReader() client.Reader {
+	if r.APIReader != nil {
+		return r.APIReader
+	}
+	return r.Client
 }
 
 // stopBinlogServer deletes the binlog server StatefulSet and reports

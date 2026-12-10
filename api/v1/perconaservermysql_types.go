@@ -1159,7 +1159,8 @@ const (
 
 	// ConditionBinlogsPurged reports the last binlog purge requested with the
 	// percona.com/purge-binlogs-up-to or percona.com/purge-binlogs-before annotation.
-	// Unknown means the purge is in progress, True means it succeeded and False means it failed.
+	// Unknown means the purge is in progress (or waits for a restore to finish, reason WaitingForRestore),
+	// True means it succeeded and False means it failed.
 	ConditionBinlogsPurged string = "BinlogsPurged"
 
 	// Deprecated, preserved only for backward compatibility
@@ -1173,16 +1174,19 @@ const (
 
 // Reasons of the BinlogsPurged condition.
 const (
-	BinlogPurgeReasonStopping       = "StoppingBinlogServer"
-	BinlogPurgeReasonRunning        = "PurgeJobRunning"
-	BinlogPurgeReasonSucceeded      = "PurgeSucceeded"
-	BinlogPurgeReasonNothingToPurge = "NothingToPurge"
-	BinlogPurgeReasonFailed         = "PurgeFailed"
+	// BinlogPurgeReasonWaitingForRestore means that the purge is requested but
+	// waits for a running restore to finish. The binlog server keeps running.
+	BinlogPurgeReasonWaitingForRestore = "WaitingForRestore"
+	BinlogPurgeReasonStopping          = "StoppingBinlogServer"
+	BinlogPurgeReasonRunning           = "PurgeJobRunning"
+	BinlogPurgeReasonSucceeded         = "PurgeSucceeded"
+	BinlogPurgeReasonNothingToPurge    = "NothingToPurge"
+	BinlogPurgeReasonFailed            = "PurgeFailed"
 	// BinlogPurgeReasonPartiallyFailed means that binlog_server failed to delete
 	// some of the binary logs. Deleted binary logs can't be restored.
 	BinlogPurgeReasonPartiallyFailed = "PurgePartiallyFailed"
 	BinlogPurgeReasonInvalidRequest  = "InvalidRequest"
-	BinlogPurgeReasonCancelled       = "Cancelled"
+	BinlogPurgeReasonCanceled        = "Canceled"
 )
 
 // PerconaServerMySQL is the Schema for the perconaservermysqls API
@@ -2052,9 +2056,17 @@ func (cr *PerconaServerMySQL) PiTREnabled() bool {
 }
 
 // BinlogPurgeInProgress returns true if the binlog server is stopped
-// (or being stopped) by the operator to purge binary logs.
+// (or being stopped) by the operator to purge binary logs. A purge waiting
+// for a restore to finish is not in progress: the binlog server keeps running.
 func (cr *PerconaServerMySQL) BinlogPurgeInProgress() bool {
-	return meta.IsStatusConditionPresentAndEqual(cr.Status.Conditions, ConditionBinlogsPurged, metav1.ConditionUnknown)
+	c := meta.FindStatusCondition(cr.Status.Conditions, ConditionBinlogsPurged)
+	return c != nil && c.Status == metav1.ConditionUnknown && c.Reason != BinlogPurgeReasonWaitingForRestore
+}
+
+// BinlogPurgeWaitingForRestore returns true if a requested purge waits for a restore to finish.
+func (cr *PerconaServerMySQL) BinlogPurgeWaitingForRestore() bool {
+	c := meta.FindStatusCondition(cr.Status.Conditions, ConditionBinlogsPurged)
+	return c != nil && c.Status == metav1.ConditionUnknown && c.Reason == BinlogPurgeReasonWaitingForRestore
 }
 
 func (cr *PerconaServerMySQL) AppliedClusterType() ClusterType {

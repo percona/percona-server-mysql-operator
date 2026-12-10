@@ -73,6 +73,9 @@ type PerconaServerMySQLReconciler struct {
 	Recorder      record.EventRecorder
 	ClientCmd     clientcmd.Client
 	Crons         CronRegistry
+	// APIReader reads directly from the API server, bypassing the cache.
+	// It is used where a stale read is unsafe. Defaults to Client if nil.
+	APIReader client.Reader
 
 	CertWaitPoll    time.Duration
 	CertWaitTimeout time.Duration

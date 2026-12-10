@@ -62,8 +62,28 @@ type PerconaServerMySQLRestoreReconciler struct {
 	ServerVersion    *platform.ServerVersion
 	ClientCmd        clientcmd.Client
 	NewStorageClient storage.NewClientFunc
+	// APIReader reads directly from the API server, bypassing the cache.
+	// It is used where a stale read is unsafe. Defaults to Client if nil.
+	APIReader client.Reader
 
 	sm sync.Map
+}
+
+func (r *PerconaServerMySQLRestoreReconciler) apiReader() client.Reader {
+	if r.APIReader != nil {
+		return r.APIReader
+	}
+	return r.Client
+}
+
+// binlogPurgeInProgress reports whether the binlog server of the cluster is
+// stopped for a binlog purge, reading the cluster directly from the API server.
+func (r *PerconaServerMySQLRestoreReconciler) binlogPurgeInProgress(ctx context.Context, cluster *apiv1.PerconaServerMySQL) (bool, error) {
+	actual := new(apiv1.PerconaServerMySQL)
+	if err := r.apiReader().Get(ctx, client.ObjectKeyFromObject(cluster), actual); err != nil {
+		return false, errors.Wrapf(err, "get cluster %s", cluster.Name)
+	}
+	return actual.BinlogPurgeInProgress(), nil
 }
 
 var ErrWaitingTermination error = errors.New("waiting for MySQL pods to terminate")
@@ -280,7 +300,15 @@ func (r *PerconaServerMySQLRestoreReconciler) Reconcile(ctx context.Context, req
 			return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
 		}
 
-		if cluster.BinlogPurgeInProgress() {
+		// The restore lease is held at this point. The cluster is read from the
+		// API server, not from the cache: the binlog purge sets its condition
+		// before it re-checks the restore lease, so either the purge sees this
+		// restore and backs off, or this restore sees the purge and waits.
+		purgeInProgress, err := r.binlogPurgeInProgress(ctx, cluster)
+		if err != nil {
+			return ctrl.Result{}, errors.Wrap(err, "check binlog purge")
+		}
+		if purgeInProgress {
 			status.State = apiv1.RestoreNew
 			status.StateDesc = "Binlog purge is in progress"
 			log.Info("Binlog purge is in progress, waiting for it to finish")
