@@ -30,7 +30,7 @@ fi
 log "starting recovery"
 /opt/percona/pitr
 
-if [[ ${DROP_CLUSTER_METADATA} == "true" ]]; then
+if [[ "${DROP_CLUSTER_METADATA:-}" == "true" ]]; then
 	drop_cluster_metadata
 fi
 
