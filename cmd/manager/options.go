@@ -2,7 +2,6 @@ package main
 
 import (
 	"strings"
-	"time"
 
 	"github.com/pkg/errors"
 	"k8s.io/apimachinery/pkg/util/validation"
@@ -25,7 +24,7 @@ type operatorOptions struct {
 	env     util.EnvConfig
 }
 
-func configureOptions(metricsAddr, probeAddr string, enableLeaderElection bool) (ctrl.Options, util.EnvConfig, error) {
+func configureOptions(metricsAddr, probeAddr string, enableLeaderElection bool) (ctrl.Options, error) {
 	opts := operatorOptions{
 		options: ctrl.Options{
 			Scheme: scheme,
@@ -42,31 +41,19 @@ func configureOptions(metricsAddr, probeAddr string, enableLeaderElection bool) 
 	var err error
 	opts.env, err = util.GetEnvConfig()
 	if err != nil {
-		return opts.options, opts.env, errors.Wrap(err, "failed to parse env vars")
+		return opts.options, errors.Wrap(err, "failed to parse env vars")
 	}
 	if err := opts.configureNamespaces(); err != nil {
-		return opts.options, opts.env, errors.Wrap(err, "failed to configure namespaces")
+		return opts.options, errors.Wrap(err, "failed to configure namespaces")
 	}
 	if err := opts.configureLeaderElection(enableLeaderElection); err != nil {
-		return opts.options, opts.env, errors.Wrap(err, "failed to configure leader election")
+		return opts.options, errors.Wrap(err, "failed to configure leader election")
 	}
 	if err := opts.configureGroupKindConcurrency(); err != nil {
-		return opts.options, opts.env, errors.Wrap(err, "failed to configure group kind concurrency")
-	}
-	if err := opts.validateBinlogPurgeTimeout(); err != nil {
-		return opts.options, opts.env, err
+		return opts.options, errors.Wrap(err, "failed to configure group kind concurrency")
 	}
 
-	return opts.options, opts.env, nil
-}
-
-// validateBinlogPurgeTimeout checks PSO_BINLOG_PURGE_TIMEOUT. It becomes the
-// activeDeadlineSeconds of the purge Job, so it must be at least one second.
-func (o *operatorOptions) validateBinlogPurgeTimeout() error {
-	if o.env.BinlogPurgeTimeout < time.Second {
-		return errors.Errorf("PSO_BINLOG_PURGE_TIMEOUT must be at least 1s: %s", o.env.BinlogPurgeTimeout)
-	}
-	return nil
+	return opts.options, nil
 }
 
 func (o *operatorOptions) configureNamespaces() error {

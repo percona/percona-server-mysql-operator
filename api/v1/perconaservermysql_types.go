@@ -1179,17 +1179,21 @@ const (
 	BinlogPurgeReasonWaitingForRestore = "WaitingForRestore"
 	BinlogPurgeReasonStopping          = "StoppingBinlogServer"
 	BinlogPurgeReasonRunning           = "PurgeJobRunning"
-	BinlogPurgeReasonSucceeded         = "PurgeSucceeded"
-	BinlogPurgeReasonNothingToPurge    = "NothingToPurge"
-	BinlogPurgeReasonFailed            = "PurgeFailed"
+	// BinlogPurgeReasonPending means that the purge Job is created but its pod
+	// can't start (e.g. it is unschedulable or its image can't be pulled). The
+	// binlog server is stopped. Removing the purge annotation cancels the purge.
+	BinlogPurgeReasonPending = "PurgeJobPending"
+	// BinlogPurgeReasonCanceling means that the purge annotation was removed
+	// before the purge started, and the operator is deleting the purge Job.
+	BinlogPurgeReasonCanceling      = "Canceling"
+	BinlogPurgeReasonSucceeded      = "PurgeSucceeded"
+	BinlogPurgeReasonNothingToPurge = "NothingToPurge"
+	BinlogPurgeReasonFailed         = "PurgeFailed"
 	// BinlogPurgeReasonPartiallyFailed means that binlog_server failed to delete
 	// some of the binary logs. Deleted binary logs can't be restored.
 	BinlogPurgeReasonPartiallyFailed = "PurgePartiallyFailed"
 	BinlogPurgeReasonInvalidRequest  = "InvalidRequest"
-	// BinlogPurgeReasonDeadlineExceeded means that the purge Job didn't finish
-	// in time and was stopped. Some of the binary logs may have been purged.
-	BinlogPurgeReasonDeadlineExceeded = "PurgeDeadlineExceeded"
-	BinlogPurgeReasonCanceled         = "Canceled"
+	BinlogPurgeReasonCanceled        = "Canceled"
 )
 
 // PerconaServerMySQL is the Schema for the perconaservermysqls API

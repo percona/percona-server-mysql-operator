@@ -7,7 +7,6 @@ import (
 	"regexp"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/pkg/errors"
 	appsv1 "k8s.io/api/apps/v1"
@@ -58,10 +57,14 @@ var binlogNameRegexp = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 //     the annotation are removed and the binlog server is started again by
 //     reconcileBinlogServer.
 //
-// Binary logs are not collected while the binlog server is stopped, so the Job
-// has a deadline (PSO_BINLOG_PURGE_TIMEOUT, 1h by default). If it is exceeded, the
-// purge fails with PurgeDeadlineExceeded and the binlog server is started again.
-// A running purge can be canceled by removing the annotation and deleting the Job.
+// The Job has no deadline: interrupting binlog_server in the middle of a purge
+// could leave the storage in an inconsistent state. Instead, the condition shows
+// whether the purge is actually running (PurgeJobRunning, see the Job logs for
+// progress) or its pod can't start (PurgeJobPending, with the reason, e.g.
+// Unschedulable or ImagePullBackOff). A purge that hasn't started is canceled by
+// removing the annotation: the operator deletes the Job (Canceling) and starts
+// the binlog server again. A purge that has started is never interrupted by the
+// operator; it can only be stopped by deleting the Job manually.
 //
 // The progress and the result are reported in the BinlogsPurged condition:
 // Unknown while the purge is in progress, True if it succeeded, False if it failed.
@@ -133,7 +136,7 @@ func (r *PerconaServerMySQLReconciler) reconcileBinlogPurge(ctx context.Context,
 	}
 
 	if k8serrors.IsNotFound(err) {
-		if c := meta.FindStatusCondition(cr.Status.Conditions, apiv1.ConditionBinlogsPurged); c != nil && c.Reason == apiv1.BinlogPurgeReasonRunning {
+		if c := meta.FindStatusCondition(cr.Status.Conditions, apiv1.ConditionBinlogsPurged); c != nil && binlogPurgeJobMayExist(c.Reason) {
 			// The Job may have been created already and not be in the cache yet.
 			exists, err := r.binlogPurgeJobExists(ctx, cr)
 			if err != nil {
@@ -143,8 +146,12 @@ func (r *PerconaServerMySQLReconciler) reconcileBinlogPurge(ctx context.Context,
 				log.V(1).Info("Waiting for the purge job to appear in the cache")
 				return nil
 			}
-			// To cancel a running purge, the annotation is removed and the Job is
-			// deleted. If the annotation is still set, the Job is (re)created below.
+			if c.Reason == apiv1.BinlogPurgeReasonCanceling {
+				// The operator deleted the Job before the purge started.
+				return r.finishCanceledBinlogPurge(ctx, cr, jobName)
+			}
+			// The Job was deleted by the user. If the annotation is still set,
+			// the Job is (re)created below.
 			if len(requested) == 0 {
 				return r.cancelDeletedBinlogPurgeJob(ctx, cr, jobName)
 			}
@@ -233,11 +240,10 @@ func (r *PerconaServerMySQLReconciler) reconcileBinlogPurge(ctx context.Context,
 	}
 
 	if finished == nil {
-		return r.setBinlogPurgeCondition(ctx, cr, metav1.ConditionUnknown, apiv1.BinlogPurgeReasonRunning,
-			fmt.Sprintf("Purging binary logs %s in job %s", req, job.Name))
+		return r.reconcileUnfinishedBinlogPurgeJob(ctx, cr, job, req, len(requested) == 0)
 	}
 
-	// A failed Job (e.g. after its deadline) may still have a terminating pod.
+	// A failed Job may still have a terminating pod.
 	// The binlog server must not start until it is gone.
 	podsRunning, err := r.binlogPurgePodsRunning(ctx, cr)
 	if err != nil {
@@ -253,22 +259,180 @@ func (r *PerconaServerMySQLReconciler) reconcileBinlogPurge(ctx context.Context,
 		log.Error(err, "failed to get purge job output", "job", job.Name)
 	}
 
-	status, reason, msg := binlogPurgeOutcome(req, job.Name, binlogserver.PurgeJobDeadline(job), finished, output)
+	status, reason, msg := binlogPurgeOutcome(req, job.Name, finished, output)
 	return r.finishBinlogPurge(ctx, cr, jobRequest, status, reason, msg)
+}
+
+// binlogPurgeJobMayExist reports whether the purge Job may have been created
+// when the BinlogsPurged condition has the given reason.
+func binlogPurgeJobMayExist(reason string) bool {
+	switch reason {
+	case apiv1.BinlogPurgeReasonRunning, apiv1.BinlogPurgeReasonPending, apiv1.BinlogPurgeReasonCanceling:
+		return true
+	}
+	return false
+}
+
+// reconcileUnfinishedBinlogPurgeJob reports whether the purge Job actually runs
+// or its pod can't start. A Job that hasn't started the purge is deleted if
+// the purge annotation was removed. A purge that has started is never interrupted.
+func (r *PerconaServerMySQLReconciler) reconcileUnfinishedBinlogPurgeJob(
+	ctx context.Context,
+	cr *apiv1.PerconaServerMySQL,
+	job *batchv1.Job,
+	req binlogPurgeRequest,
+	annotationRemoved bool,
+) error {
+	log := logf.FromContext(ctx).WithName("BinlogPurge")
+
+	canceling := false
+	if c := meta.FindStatusCondition(cr.Status.Conditions, apiv1.ConditionBinlogsPurged); c != nil && c.Reason == apiv1.BinlogPurgeReasonCanceling {
+		canceling = true
+	}
+
+	// The pods are read from the API server: the decision to cancel must not
+	// be based on a stale pod state.
+	pods, err := binlogPurgeJobPods(ctx, r.apiReader(), job)
+	if err != nil {
+		return err
+	}
+	state := binlogPurgeJobState(pods)
+
+	if canceling || (annotationRemoved && !state.started) {
+		if state.started {
+			// The purge started right before the Job was deleted. Its
+			// result is reported once the Job is gone.
+			log.Info("Purge started while being canceled", "job", job.Name)
+		}
+		if !canceling {
+			log.Info("Purge annotation was removed before the purge started, deleting the purge job", "job", job.Name)
+			if err := r.setBinlogPurgeCondition(ctx, cr, metav1.ConditionUnknown, apiv1.BinlogPurgeReasonCanceling,
+				fmt.Sprintf("Canceling binlog purge: deleting purge job %s that hasn't started", job.Name)); err != nil {
+				return err
+			}
+		}
+		if job.DeletionTimestamp == nil {
+			if err := r.Delete(ctx, job, client.PropagationPolicy(metav1.DeletePropagationBackground)); client.IgnoreNotFound(err) != nil {
+				return errors.Wrapf(err, "delete job %s", job.Name)
+			}
+		}
+		return nil
+	}
+
+	if !state.started {
+		msg := fmt.Sprintf("Purge job %s hasn't started: %s. Binary logs are not collected while the purge is pending. "+
+			"Remove the purge annotation to cancel the purge", job.Name, state.detail)
+		return r.setBinlogPurgeCondition(ctx, cr, metav1.ConditionUnknown, apiv1.BinlogPurgeReasonPending, msg)
+	}
+
+	msg := fmt.Sprintf("Purging binary logs %s in job %s: %s. See the job logs for progress", req, job.Name, state.detail)
+	if annotationRemoved {
+		msg += ". The purge annotation was removed, but a running purge is not interrupted"
+	}
+	return r.setBinlogPurgeCondition(ctx, cr, metav1.ConditionUnknown, apiv1.BinlogPurgeReasonRunning, msg)
+}
+
+// purgeJobState describes the pods of an unfinished purge Job.
+type purgeJobState struct {
+	// started is true if the purge container has started in any pod of the
+	// Job, so binlog_server may be purging binary logs.
+	started bool
+	// detail describes the newest pod for the BinlogsPurged condition.
+	detail string
+}
+
+// maxPurgeStateDetail keeps the pod details in the condition message short.
+const maxPurgeStateDetail = 512
+
+// binlogPurgeJobState returns the state of the purge Job from its pods,
+// sorted newest first.
+//
+// The purge container counts as started once it is running or terminated, or
+// while it is being created (ContainerCreating), since it may start any moment.
+// The init container only copies the purge helper, so it is safe to interrupt.
+func binlogPurgeJobState(pods []corev1.Pod) purgeJobState {
+	for _, pod := range pods {
+		for _, cs := range pod.Status.ContainerStatuses {
+			if cs.Name != binlogserver.PurgeContainerName {
+				continue
+			}
+			if cs.State.Running != nil || cs.State.Terminated != nil || cs.LastTerminationState.Terminated != nil ||
+				(cs.State.Waiting != nil && cs.State.Waiting.Reason == "ContainerCreating") {
+				return purgeJobState{started: true, detail: fmt.Sprintf("pod %s is %s", pods[0].Name, strings.ToLower(string(pods[0].Status.Phase)))}
+			}
+		}
+	}
+
+	if len(pods) == 0 {
+		return purgeJobState{detail: "its pod is not created yet"}
+	}
+
+	pod := pods[0]
+	detail := fmt.Sprintf("pod %s is %s", pod.Name, pod.Status.Phase)
+	if why := podNotStartedReason(pod); why != "" {
+		detail += ": " + why
+	}
+	if len(detail) > maxPurgeStateDetail {
+		detail = detail[:maxPurgeStateDetail] + "..."
+	}
+	return purgeJobState{detail: detail}
+}
+
+// podNotStartedReason explains why the containers of the pod are not running,
+// e.g. "Unschedulable: 0/3 nodes are available..." or "container binlog-purger: ImagePullBackOff: ...".
+func podNotStartedReason(pod corev1.Pod) string {
+	for _, c := range pod.Status.Conditions {
+		if c.Type == corev1.PodScheduled && c.Status == corev1.ConditionFalse {
+			return joinNonEmpty(c.Reason, c.Message)
+		}
+	}
+
+	statuses := append(slices.Clone(pod.Status.InitContainerStatuses), pod.Status.ContainerStatuses...)
+	for _, cs := range statuses {
+		w := cs.State.Waiting
+		if w == nil || w.Reason == "" || w.Reason == "PodInitializing" {
+			continue
+		}
+		return "container " + cs.Name + ": " + joinNonEmpty(w.Reason, w.Message)
+	}
+
+	if pod.Status.Message != "" || pod.Status.Reason != "" {
+		return joinNonEmpty(pod.Status.Reason, pod.Status.Message)
+	}
+	return ""
+}
+
+func joinNonEmpty(reason, message string) string {
+	switch {
+	case reason == "":
+		return message
+	case message == "":
+		return reason
+	}
+	return reason + ": " + message
+}
+
+// finishCanceledBinlogPurge finishes a purge whose Job was deleted by the
+// operator before the purge started, once all purge pods are gone.
+func (r *PerconaServerMySQLReconciler) finishCanceledBinlogPurge(ctx context.Context, cr *apiv1.PerconaServerMySQL, jobName string) error {
+	running, err := r.binlogPurgePodsRunning(ctx, cr)
+	if err != nil {
+		return err
+	}
+	if running {
+		logf.FromContext(ctx).WithName("BinlogPurge").Info("Purge job is deleted, waiting for its pods to terminate", "job", jobName)
+		return nil
+	}
+
+	return r.finishBinlogPurge(ctx, cr, nil, metav1.ConditionFalse, apiv1.BinlogPurgeReasonCanceled,
+		fmt.Sprintf("Binlog purge is canceled: the purge annotation was removed before purge job %s started. "+
+			"No binary logs were purged", jobName))
 }
 
 // binlogPurgeOutcome returns the BinlogsPurged condition for a finished purge Job.
 // output is the termination message of the purge container, which normally
-// holds the PurgeResult reported by the purge helper. deadline is the
-// activeDeadlineSeconds of the Job.
-func binlogPurgeOutcome(req binlogPurgeRequest, jobName string, deadline time.Duration, finished *batchv1.JobCondition, output string) (metav1.ConditionStatus, string, string) {
-	if finished.Type == batchv1.JobFailed && finished.Reason == batchv1.JobReasonDeadlineExceeded {
-		return metav1.ConditionFalse, apiv1.BinlogPurgeReasonDeadlineExceeded,
-			fmt.Sprintf("Purge job %s didn't finish in %s and was stopped. Some of the binary logs %s may have been purged. "+
-				"Set PSO_BINLOG_PURGE_TIMEOUT on the operator to allow more time. See logs of job %s for details",
-				jobName, deadline, req, jobName)
-	}
-
+// holds the PurgeResult reported by the purge helper.
+func binlogPurgeOutcome(req binlogPurgeRequest, jobName string, finished *batchv1.JobCondition, output string) (metav1.ConditionStatus, string, string) {
 	result, err := binlogserver.ParsePurgeResult(output)
 	if err != nil {
 		// The helper didn't report the result: rely on the Job status.
@@ -673,7 +837,7 @@ func (r *PerconaServerMySQLReconciler) createBinlogPurgeJob(ctx context.Context,
 		return errors.Wrap(err, "get init image")
 	}
 
-	job := binlogserver.PurgeJob(cr, spec, initImage, upTo, before, r.BinlogPurgeTimeout)
+	job := binlogserver.PurgeJob(cr, spec, initImage, upTo, before)
 	if err := controllerutil.SetControllerReference(cr, job, r.Scheme); err != nil {
 		return errors.Wrapf(err, "set controller reference to job %s", job.Name)
 	}
@@ -708,25 +872,12 @@ func (r *PerconaServerMySQLReconciler) deletePreviousBinlogPurgeJob(ctx context.
 // of the newest Job pod. It holds the PurgeResult written by the purge helper or,
 // if the helper failed without writing it, the tail of the container logs.
 func (r *PerconaServerMySQLReconciler) binlogPurgeJobOutput(ctx context.Context, job *batchv1.Job) (string, error) {
-	if job.Spec.Selector == nil {
-		return "", errors.New("job has no selector")
-	}
-	selector, err := metav1.LabelSelectorAsSelector(job.Spec.Selector)
+	pods, err := binlogPurgeJobPods(ctx, r.Client, job)
 	if err != nil {
-		return "", errors.Wrap(err, "parse job selector")
+		return "", err
 	}
 
-	pods := new(corev1.PodList)
-	if err := r.List(ctx, pods, client.InNamespace(job.Namespace), client.MatchingLabelsSelector{Selector: selector}); err != nil {
-		return "", errors.Wrap(err, "list job pods")
-	}
-
-	// newest pods first
-	slices.SortFunc(pods.Items, func(a, b corev1.Pod) int {
-		return b.CreationTimestamp.Compare(a.CreationTimestamp.Time)
-	})
-
-	for _, pod := range pods.Items {
+	for _, pod := range pods {
 		for _, cs := range pod.Status.ContainerStatuses {
 			if cs.Name != binlogserver.PurgeContainerName || cs.State.Terminated == nil {
 				continue
@@ -736,4 +887,26 @@ func (r *PerconaServerMySQLReconciler) binlogPurgeJobOutput(ctx context.Context,
 	}
 
 	return "", errors.Errorf("no terminated %s container found for job %s", binlogserver.PurgeContainerName, job.Name)
+}
+
+// binlogPurgeJobPods returns the pods of the purge Job, newest first.
+func binlogPurgeJobPods(ctx context.Context, cl client.Reader, job *batchv1.Job) ([]corev1.Pod, error) {
+	var selector client.ListOption = client.MatchingLabels(job.Spec.Template.Labels)
+	if job.Spec.Selector != nil {
+		s, err := metav1.LabelSelectorAsSelector(job.Spec.Selector)
+		if err != nil {
+			return nil, errors.Wrap(err, "parse job selector")
+		}
+		selector = client.MatchingLabelsSelector{Selector: s}
+	}
+
+	pods := new(corev1.PodList)
+	if err := cl.List(ctx, pods, client.InNamespace(job.Namespace), selector); err != nil {
+		return nil, errors.Wrap(err, "list job pods")
+	}
+
+	slices.SortFunc(pods.Items, func(a, b corev1.Pod) int {
+		return b.CreationTimestamp.Compare(a.CreationTimestamp.Time)
+	})
+	return pods.Items, nil
 }

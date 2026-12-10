@@ -61,8 +61,6 @@ spec:
           value: 40s
         - name: PSO_LEADER_ELECTION_RETRY_PERIOD
           value: 10s
-        - name: PSO_BINLOG_PURGE_TIMEOUT
-          value: 1h
         - name: POD_NAME
           valueFrom:
             fieldRef:

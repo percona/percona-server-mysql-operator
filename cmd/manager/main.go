@@ -91,7 +91,7 @@ func main() {
 
 	ctx := ctrl.SetupSignalHandler()
 
-	options, env, err := configureOptions(metricsAddrFlag, probeAddrFlag, enableLeaderElectionFlag)
+	options, err := configureOptions(metricsAddrFlag, probeAddrFlag, enableLeaderElectionFlag)
 	if err != nil {
 		setupLog.Error(err, "failed to configure manager options")
 		os.Exit(1)
@@ -140,8 +140,6 @@ func main() {
 		ClientCmd:     cliCmd,
 		Crons:         ps.NewCronRegistry(),
 		APIReader:     mgr.GetAPIReader(),
-
-		BinlogPurgeTimeout: env.BinlogPurgeTimeout,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "ps-controller")
 		os.Exit(1)

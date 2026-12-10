@@ -76,10 +76,6 @@ type PerconaServerMySQLReconciler struct {
 	// APIReader reads directly from the API server, bypassing the cache.
 	// It is used where a stale read is unsafe. Defaults to Client if nil.
 	APIReader client.Reader
-	// BinlogPurgeTimeout limits how long a binlog purge can keep the binlog
-	// server stopped (PSO_BINLOG_PURGE_TIMEOUT). Defaults to
-	// binlogserver.DefaultPurgeJobActiveDeadline if zero.
-	BinlogPurgeTimeout time.Duration
 
 	CertWaitPoll    time.Duration
 	CertWaitTimeout time.Duration

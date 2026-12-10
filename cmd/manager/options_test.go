@@ -30,7 +30,7 @@ func TestConfigureOptions(t *testing.T) {
 	t.Setenv("WATCH_NAMESPACE", "watch-a,watch-b")
 	t.Setenv("OPERATOR_NAMESPACE", "operator-ns")
 
-	options, _, err := configureOptions(":9090", ":9091", true)
+	options, err := configureOptions(":9090", ":9091", true)
 	require.NoError(t, err)
 	assert.Same(t, scheme, options.Scheme)
 	assert.Equal(t, ":9090", options.Metrics.BindAddress)
@@ -55,7 +55,7 @@ func TestConfigureOptionsRequiresWatchNamespace(t *testing.T) {
 	require.NoError(t, os.Unsetenv("WATCH_NAMESPACE"))
 	t.Setenv("OPERATOR_NAMESPACE", "operator-ns")
 
-	_, _, err := configureOptions(":9090", ":9091", false)
+	_, err := configureOptions(":9090", ":9091", false)
 	require.ErrorContains(t, err, "WATCH_NAMESPACE")
 }
 
@@ -63,7 +63,7 @@ func TestConfigureOptionsAllowsEmptyWatchNamespace(t *testing.T) {
 	t.Setenv("WATCH_NAMESPACE", "")
 	t.Setenv("OPERATOR_NAMESPACE", "operator-ns")
 
-	options, _, err := configureOptions(":9090", ":9091", true)
+	options, err := configureOptions(":9090", ":9091", true)
 	require.NoError(t, err)
 	assert.Equal(t, "operator-ns", options.LeaderElectionNamespace)
 	assert.Nil(t, options.Cache.DefaultNamespaces)
@@ -114,7 +114,7 @@ func TestConfigureOptionsLeaderElection(t *testing.T) {
 				require.NoError(t, os.Unsetenv("PSO_LEADER_ELECTION_ENABLED"))
 			}
 
-			options, _, err := configureOptions(":9090", ":9091", tt.flagEnabled)
+			options, err := configureOptions(":9090", ":9091", tt.flagEnabled)
 			require.NoError(t, err)
 			assert.Equal(t, tt.wantEnabled, options.LeaderElection)
 		})

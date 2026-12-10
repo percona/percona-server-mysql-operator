@@ -33,13 +33,6 @@ const (
 	// "binlog_server purge_binlogs". It is copied from the operator image
 	// by the init container.
 	PurgerBinary = apiv1.BinVolumePath + "/binlog-purger"
-
-	// DefaultPurgeJobActiveDeadline limits how long the binlog server can be
-	// stopped by a purge, unless overridden with PSO_BINLOG_PURGE_TIMEOUT.
-	// Binary logs are not collected while the binlog server is stopped, so a
-	// purge Job stuck (e.g. in Pending) must not keep it stopped forever. The
-	// deadline includes the time the pod waits to be scheduled.
-	DefaultPurgeJobActiveDeadline = time.Hour
 )
 
 // PurgeConfigSecretName returns the name of the secret holding the binlog server
@@ -63,14 +56,6 @@ func PurgeJobRequest(job *batchv1.Job) (upTo, before string) {
 	return a[naming.AnnotationPurgeBinlogsUpTo.String()], a[naming.AnnotationPurgeBinlogsBefore.String()]
 }
 
-// PurgeJobDeadline returns the activeDeadlineSeconds of the purge Job, or 0 if it is not set.
-func PurgeJobDeadline(job *batchv1.Job) time.Duration {
-	if job.Spec.ActiveDeadlineSeconds == nil {
-		return 0
-	}
-	return time.Duration(*job.Spec.ActiveDeadlineSeconds) * time.Second
-}
-
 // PurgeJobLabels returns the labels set on purge Jobs and their pods.
 func PurgeJobLabels(cr *apiv1.PerconaServerMySQL) map[string]string {
 	return util.SSMapMerge(
@@ -90,12 +75,8 @@ func PurgerArgs(upTo, before string) []string {
 
 // PurgeJob returns a Job purging binary logs with the purge helper.
 // Exactly one of upTo (the name of the last binary log to purge) and
-// before (a timestamp) must be set. deadline is the activeDeadlineSeconds
-// of the Job; DefaultPurgeJobActiveDeadline is used if it is less than a second.
-func PurgeJob(cr *apiv1.PerconaServerMySQL, spec *apiv1.BinlogServerSpec, initImage, upTo, before string, deadline time.Duration) *batchv1.Job {
-	if deadline < time.Second {
-		deadline = DefaultPurgeJobActiveDeadline
-	}
+// before (a timestamp) must be set.
+func PurgeJob(cr *apiv1.PerconaServerMySQL, spec *apiv1.BinlogServerSpec, initImage, upTo, before string) *batchv1.Job {
 	labels := PurgeJobLabels(cr)
 
 	request := make(map[string]string)
@@ -196,8 +177,7 @@ func PurgeJob(cr *apiv1.PerconaServerMySQL, spec *apiv1.BinlogServerSpec, initIm
 		Labels:      labels,
 		Annotations: jobAnnotations,
 		Spec: batchv1.JobSpec{
-			BackoffLimit:          new(int32(1)),
-			ActiveDeadlineSeconds: new(int64(deadline.Seconds())),
+			BackoffLimit: new(int32(1)),
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{
 					Labels:      labels,

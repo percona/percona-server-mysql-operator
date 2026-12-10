@@ -162,7 +162,7 @@ func TestPurgerArgs(t *testing.T) {
 func TestPurgeJob(t *testing.T) {
 	t.Run("up to binlog", func(t *testing.T) {
 		cr := newTestCR("cluster", "ns")
-		job := PurgeJob(cr, cr.Spec.Backup.PiTR.BinlogServer, "init-image", "binlog.000003", "", 0)
+		job := PurgeJob(cr, cr.Spec.Backup.PiTR.BinlogServer, "init-image", "binlog.000003", "")
 
 		upTo, before := PurgeJobRequest(job)
 		assert.Equal(t, "binlog.000003", upTo)
@@ -170,10 +170,6 @@ func TestPurgeJob(t *testing.T) {
 
 		podSpec := job.Spec.Template.Spec
 		assert.Equal(t, corev1.RestartPolicyNever, podSpec.RestartPolicy)
-
-		// The binlog server must not stay stopped forever if the Job gets stuck.
-		require.NotNil(t, job.Spec.ActiveDeadlineSeconds)
-		assert.Equal(t, int64(DefaultPurgeJobActiveDeadline.Seconds()), *job.Spec.ActiveDeadlineSeconds)
 
 		// The init container copies the purge helper to the bin volume.
 		require.Len(t, podSpec.InitContainers, 1)
@@ -196,7 +192,7 @@ func TestPurgeJob(t *testing.T) {
 
 	t.Run("before timestamp", func(t *testing.T) {
 		cr := newTestCR("cluster", "ns")
-		job := PurgeJob(cr, cr.Spec.Backup.PiTR.BinlogServer, "init-image", "", "2026-09-09 13:00:00", 0)
+		job := PurgeJob(cr, cr.Spec.Backup.PiTR.BinlogServer, "init-image", "", "2026-09-09 13:00:00")
 
 		upTo, before := PurgeJobRequest(job)
 		assert.Empty(t, upTo)
@@ -208,7 +204,7 @@ func TestPurgeJob(t *testing.T) {
 	t.Run("S3 CA bundle", func(t *testing.T) {
 		cr := newTestCR("cluster", "ns")
 		cr.Spec.Backup.PiTR.BinlogServer.Storage.S3.CABundle = &apiv1.CABundleSecretSelector{Name: "ca", Key: "ca.crt"}
-		job := PurgeJob(cr, cr.Spec.Backup.PiTR.BinlogServer, "init-image", "binlog.000003", "", 0)
+		job := PurgeJob(cr, cr.Spec.Backup.PiTR.BinlogServer, "init-image", "binlog.000003", "")
 
 		podSpec := job.Spec.Template.Spec
 		require.Len(t, podSpec.InitContainers, 1)
