@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"path"
+	"slices"
 	"strings"
 	"time"
 
@@ -272,9 +273,9 @@ func parseLastJSON(output string, v any) error {
 
 	lines := strings.SplitAfter(output, "\n")
 	offset := len(output)
-	for i := len(lines) - 1; i >= 0; i-- {
-		offset -= len(lines[i])
-		if !strings.HasPrefix(lines[i], "{") {
+	for _, line := range slices.Backward(lines) {
+		offset -= len(line)
+		if !strings.HasPrefix(line, "{") {
 			continue
 		}
 

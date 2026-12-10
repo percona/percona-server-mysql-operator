@@ -176,8 +176,8 @@ func TestPurgeJob(t *testing.T) {
 		assert.Equal(t, "init-image", podSpec.InitContainers[0].Image)
 		assert.Contains(t, podSpec.InitContainers[0].VolumeMounts, corev1.VolumeMount{Name: apiv1.BinVolumeName, MountPath: apiv1.BinVolumePath})
 		assert.Contains(t, podSpec.Volumes, corev1.Volume{
-			Name:         apiv1.BinVolumeName,
-			VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
+			Name:     apiv1.BinVolumeName,
+			EmptyDir: &corev1.EmptyDirVolumeSource{},
 		})
 
 		require.Len(t, podSpec.Containers, 1)
