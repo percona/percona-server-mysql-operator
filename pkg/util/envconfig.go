@@ -15,6 +15,8 @@ type EnvConfig struct {
 	RenewDeadline     time.Duration `envconfig:"PSO_LEADER_ELECTION_RENEW_DEADLINE" default:"40s"`
 	RetryPeriod       time.Duration `envconfig:"PSO_LEADER_ELECTION_RETRY_PERIOD" default:"10s"`
 	Workers           *int          `envconfig:"MAX_CONCURRENT_RECONCILES"`
+	// BinlogPurgeTimeout limits how long a binlog purge can keep the binlog server stopped.
+	BinlogPurgeTimeout time.Duration `envconfig:"PSO_BINLOG_PURGE_TIMEOUT" default:"1h"`
 }
 
 func GetEnvConfig() (EnvConfig, error) {

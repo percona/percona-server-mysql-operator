@@ -1186,7 +1186,10 @@ const (
 	// some of the binary logs. Deleted binary logs can't be restored.
 	BinlogPurgeReasonPartiallyFailed = "PurgePartiallyFailed"
 	BinlogPurgeReasonInvalidRequest  = "InvalidRequest"
-	BinlogPurgeReasonCanceled        = "Canceled"
+	// BinlogPurgeReasonDeadlineExceeded means that the purge Job didn't finish
+	// in time and was stopped. Some of the binary logs may have been purged.
+	BinlogPurgeReasonDeadlineExceeded = "PurgeDeadlineExceeded"
+	BinlogPurgeReasonCanceled         = "Canceled"
 )
 
 // PerconaServerMySQL is the Schema for the perconaservermysqls API

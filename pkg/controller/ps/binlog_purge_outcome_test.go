@@ -2,6 +2,7 @@ package ps
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	batchv1 "k8s.io/api/batch/v1"
@@ -87,11 +88,35 @@ func TestBinlogPurgeOutcome(t *testing.T) {
 			expectedReason: apiv1.BinlogPurgeReasonFailed,
 			expectedMsg:    []string{"BackoffLimitExceeded"},
 		},
+		"deadline exceeded": {
+			req: upTo,
+			finished: &batchv1.JobCondition{
+				Type:    batchv1.JobFailed,
+				Status:  corev1.ConditionTrue,
+				Reason:  batchv1.JobReasonDeadlineExceeded,
+				Message: "Job was active longer than specified deadline",
+			},
+			expectedStatus: metav1.ConditionFalse,
+			expectedReason: apiv1.BinlogPurgeReasonDeadlineExceeded,
+			expectedMsg:    []string{"didn't finish in 1h0m0s", "may have been purged", "up to binlog.000002"},
+		},
+		"deadline exceeded while binlog_server was purging": {
+			req: upTo,
+			finished: &batchv1.JobCondition{
+				Type:   batchv1.JobFailed,
+				Status: corev1.ConditionTrue,
+				Reason: batchv1.JobReasonDeadlineExceeded,
+			},
+			output:         `{"status":"error","up_to":"binlog.000002","message":"signal: killed"}`,
+			expectedStatus: metav1.ConditionFalse,
+			expectedReason: apiv1.BinlogPurgeReasonDeadlineExceeded,
+			expectedMsg:    []string{"may have been purged"},
+		},
 	}
 
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
-			status, reason, msg := binlogPurgeOutcome(tt.req, "cluster-binlog-purger", tt.finished, tt.output)
+			status, reason, msg := binlogPurgeOutcome(tt.req, "cluster-binlog-purger", time.Hour, tt.finished, tt.output)
 			assert.Equal(t, tt.expectedStatus, status)
 			assert.Equal(t, tt.expectedReason, reason)
 			for _, s := range tt.expectedMsg {

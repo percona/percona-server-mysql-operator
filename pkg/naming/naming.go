@@ -61,7 +61,8 @@ const (
 	// AnnotationPurgeBinlogsUpTo asks the operator to purge binary logs stored by
 	// the binlog server. Its value is the name of the last binary log (inclusive)
 	// to purge, e.g. "binlog.000003". The operator removes the annotation once
-	// the purge is finished and reports the result in .status.binlogPurge.
+	// the purge is finished and reports the result in the BinlogsPurged condition.
+	// To cancel a running purge, remove the annotation and delete the purge Job.
 	AnnotationPurgeBinlogsUpTo AnnotationKey = perconaPrefix + "purge-binlogs-up-to"
 
 	// AnnotationPurgeBinlogsBefore asks the operator to purge binary logs stored by
