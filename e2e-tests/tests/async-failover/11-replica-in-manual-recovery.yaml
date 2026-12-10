@@ -1,0 +1,35 @@
+apiVersion: kuttl.dev/v1beta1
+kind: TestStep
+commands:
+  - script: |-
+      set -o errexit
+      set -o xtrace
+
+      source ../../functions
+
+      cluster=$(get_cluster_name)
+      primary=$(get_primary_from_label)
+      replicas=($(get_mysql_pods | grep -v "^${primary}$" | sort))
+      restarted=${replicas[0]}
+      manual=${replicas[1]}
+      echo "${restarted}" > "${TEMP_DIR}/manual-recovery-restarted"
+      echo "${manual}" > "${TEMP_DIR}/manual-recovery-manual"
+
+      kubectl -n "${NAMESPACE}" exec "${manual}" -c mysql -- touch /var/lib/mysql/sleep-forever
+      kubectl -n "${NAMESPACE}" delete pod "${manual}"
+
+      retry=0
+      until kubectl -n "${NAMESPACE}" exec "${manual}" -c mysql -- pgrep -x sleep >/dev/null 2>&1 \
+          && ! kubectl -n "${NAMESPACE}" exec "${manual}" -c mysql -- pgrep -x mysqld >/dev/null 2>&1; do
+          if [[ ${retry} -ge 60 ]]; then
+              echo "${manual} never went into sleep-forever"
+              exit 1
+          fi
+          sleep 5
+          retry=$((retry + 1))
+      done
+
+      kubectl -n "${NAMESPACE}" exec "${restarted}" -c mysql -- sh -c 'cat /var/lib/mysql/bootstrap.log 2>/dev/null | wc -c' \
+          > "${TEMP_DIR}/manual-recovery-log-size-before"
+      kubectl -n "${NAMESPACE}" delete pod "${restarted}"
+    timeout: 360
