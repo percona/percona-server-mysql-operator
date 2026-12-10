@@ -37,7 +37,7 @@ start_mysqld \
 
 cleanup_clusterset_meta
 
-if [[ ${DROP_CLUSTER_METADATA} == "true" ]]; then
+if [[ "${DROP_CLUSTER_METADATA:-false}" == "true" ]]; then
 	drop_cluster_metadata
 fi
 
