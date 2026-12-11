@@ -634,7 +634,7 @@ func TestWaitForTopology(t *testing.T) {
 			wantErr:       errLookup,
 			wantTopoCalls: 1,
 		},
-		"context cancelled while waiting": {
+		"context canceled while waiting": {
 			topologyErrs:  []error{errIncompleteTopology},
 			cancel:        true,
 			wantErr:       context.Canceled,
