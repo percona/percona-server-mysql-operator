@@ -1,0 +1,14 @@
+apiVersion: kuttl.dev/v1beta1
+kind: TestAssert
+timeout: 600
+commands:
+  - script: |-
+      set -o errexit
+
+      source ../../functions
+
+      cluster=$(get_cluster_name)
+
+      wait_cluster_consistency_async "${cluster}" 3 3
+      check_gtids_match_primary "${cluster}"
+      check_orc_topology "${cluster}"
