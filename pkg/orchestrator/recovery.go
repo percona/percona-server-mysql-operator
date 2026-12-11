@@ -27,6 +27,9 @@ const (
 	SourcePodWait = 2 * time.Minute
 	// ProbeTimeout bounds the hook's look at the source before it promotes.
 	ProbeTimeout = time.Minute
+	// CandidateTimeout bounds each of the hook's picking and registering of
+	// the replica to promote.
+	CandidateTimeout = 10 * time.Second
 	// HookExecSlack is the margin on top of everything the hook is known to
 	// wait for: connecting, the orchestrator API calls, the execs themselves.
 	HookExecSlack = 10 * time.Second
@@ -36,11 +39,11 @@ const (
 )
 
 // FailoverOverrun is how long past its timeout a failover may still succeed:
-// an attempt started just before the timeout waits for the source pod first,
-// fetches the binary logs for the rest of the timeout, probes the source, and
-// orchestrator then promotes the candidate.
+// an attempt started just before the timeout picks the candidate, waits for
+// the source pod, fetches the binary logs for the rest of the timeout, probes
+// the source, registers the candidate, and orchestrator then promotes it.
 func FailoverOverrun(timeout time.Duration) time.Duration {
-	return min(SourcePodWait, timeout) + ProbeTimeout + HookExecSlack + promotionSlack
+	return min(SourcePodWait, timeout) + ProbeTimeout + 2*CandidateTimeout + HookExecSlack + promotionSlack
 }
 
 // Recovery is an entry of orchestrator's recovery audit.

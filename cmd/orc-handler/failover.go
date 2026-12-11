@@ -159,7 +159,8 @@ const (
 // budget itself is enforced through what the worker is given, not through
 // this deadline.
 func hookTimeout(timeout time.Duration) time.Duration {
-	return timeout + orchestrator.SourcePodWait + orchestrator.ProbeTimeout + ackWait + orchestrator.HookExecSlack
+	return timeout + orchestrator.SourcePodWait + orchestrator.ProbeTimeout + 2*orchestrator.CandidateTimeout +
+		ackWait + orchestrator.HookExecSlack
 }
 
 // ackRecovery acknowledges the recovery running the hook, which lifts the
@@ -385,6 +386,9 @@ func failover(ctx context.Context, g *gate, source, target string, timeout time.
 // others under othersRule. The others go first: a candidate registered while
 // one of them failed to be banned would leave orchestrator free to promote it
 func registerCandidate(ctx context.Context, cliCmd perconaClientCmd.Client, orcPod *corev1.Pod, candidate orchestrator.InstanceKey, others []orchestrator.InstanceKey, othersRule string) error {
+	ctx, cancel := context.WithTimeout(ctx, orchestrator.CandidateTimeout)
+	defer cancel()
+
 	for _, other := range others {
 		if err := orchestrator.RegisterCandidate(ctx, cliCmd, orcPod, other.Hostname, other.Port, othersRule); err != nil {
 			return errors.Wrapf(err, "register %s as %s", other.Hostname, othersRule)
@@ -495,6 +499,9 @@ func execWorker(ctx context.Context, c *cluster, host string, args ...string) er
 // candidateFor connects to the cluster and resolves the replica to promote,
 // which is nil when the source has none, and the other replicas of the source
 func candidateFor(ctx context.Context, source, target string) (*cluster, *corev1.Pod, *orchestrator.InstanceKey, []orchestrator.InstanceKey, error) {
+	ctx, cancel := context.WithTimeout(ctx, orchestrator.CandidateTimeout)
+	defer cancel()
+
 	c, err := connect(ctx)
 	if err != nil {
 		return nil, nil, nil, nil, err

@@ -1,9 +1,11 @@
 package ps
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/url"
 	"testing"
 	"time"
@@ -597,8 +599,11 @@ func TestReconcileAsyncFailoverRefusesSplitTopology(t *testing.T) {
 		Namespace: cr.Namespace,
 		Labels:    orchestrator.MatchLabels(cr),
 		Status: corev1.PodStatus{
-			Phase:      corev1.PodRunning,
-			Conditions: []corev1.PodCondition{{Type: corev1.ContainersReady, Status: corev1.ConditionTrue}},
+			Phase: corev1.PodRunning,
+			Conditions: []corev1.PodCondition{
+				{Type: corev1.ContainersReady, Status: corev1.ConditionTrue},
+				{Type: corev1.PodReady, Status: corev1.ConditionTrue},
+			},
 		},
 	}
 
@@ -642,8 +647,11 @@ func TestIsAsyncReadyReportsSplitTopology(t *testing.T) {
 		Namespace: cr.Namespace,
 		Labels:    orchestrator.MatchLabels(cr),
 		Status: corev1.PodStatus{
-			Phase:      corev1.PodRunning,
-			Conditions: []corev1.PodCondition{{Type: corev1.ContainersReady, Status: corev1.ConditionTrue}},
+			Phase: corev1.PodRunning,
+			Conditions: []corev1.PodCondition{
+				{Type: corev1.ContainersReady, Status: corev1.ConditionTrue},
+				{Type: corev1.PodReady, Status: corev1.ConditionTrue},
+			},
 		},
 	}
 
@@ -680,8 +688,11 @@ func TestReconcileAsyncFailoverAcksStaleRecoveryOfRenamedCluster(t *testing.T) {
 		Namespace: cr.Namespace,
 		Labels:    orchestrator.MatchLabels(cr),
 		Status: corev1.PodStatus{
-			Phase:      corev1.PodRunning,
-			Conditions: []corev1.PodCondition{{Type: corev1.ContainersReady, Status: corev1.ConditionTrue}},
+			Phase: corev1.PodRunning,
+			Conditions: []corev1.PodCondition{
+				{Type: corev1.ContainersReady, Status: corev1.ConditionTrue},
+				{Type: corev1.PodReady, Status: corev1.ConditionTrue},
+			},
 		},
 	}
 
@@ -804,8 +815,11 @@ func TestIsAsyncReadyIgnoresReplicationLag(t *testing.T) {
 		Namespace: cr.Namespace,
 		Labels:    orchestrator.MatchLabels(cr),
 		Status: corev1.PodStatus{
-			Phase:      corev1.PodRunning,
-			Conditions: []corev1.PodCondition{{Type: corev1.ContainersReady, Status: corev1.ConditionTrue}},
+			Phase: corev1.PodRunning,
+			Conditions: []corev1.PodCondition{
+				{Type: corev1.ContainersReady, Status: corev1.ConditionTrue},
+				{Type: corev1.PodReady, Status: corev1.ConditionTrue},
+			},
 		},
 	}
 
@@ -911,22 +925,24 @@ func TestReplicationLagCondition(t *testing.T) {
 }
 
 // Only the leader runs the hook, so only its mark is the hook's clock; a pod
-// that is not ready is never asked.
+// on a lost node, ContainersReady but not PodReady, is never asked.
 func TestFailoverOfReadsFromLeader(t *testing.T) {
 	cr, err := readDefaultCR("async-failover", "leader")
 	require.NoError(t, err)
 
-	orcPod := func(i int, ready bool) *corev1.Pod {
-		pod := &corev1.Pod{
+	orcPod := func(i int, ready corev1.ConditionStatus) *corev1.Pod {
+		return &corev1.Pod{
 			Name:      orchestrator.PodName(cr, i),
 			Namespace: cr.Namespace,
 			Labels:    orchestrator.MatchLabels(cr),
-			Status:    corev1.PodStatus{Phase: corev1.PodRunning},
+			Status: corev1.PodStatus{
+				Phase: corev1.PodRunning,
+				Conditions: []corev1.PodCondition{
+					{Type: corev1.ContainersReady, Status: corev1.ConditionTrue},
+					{Type: corev1.PodReady, Status: ready},
+				},
+			},
 		}
-		if ready {
-			pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.ContainersReady, Status: corev1.ConditionTrue}}
-		}
-		return pod
 	}
 
 	leader, err := json.Marshal(orchestrator.RaftStateLeader)
@@ -944,10 +960,11 @@ func TestFailoverOfReadsFromLeader(t *testing.T) {
 			stdout: []byte("leader-mysql-0 " + first.Format(time.RFC3339Nano) + " leader-mysql-2\n"),
 		},
 	}}
+	cmd := &podRecordingClient{fakeClient: fc}
 	r := &PerconaServerMySQLReconciler{
 		Client: fake.NewClientBuilder().WithScheme(newScheme(t)).
-			WithObjects(orcPod(0, false), orcPod(1, true), orcPod(2, true)).Build(),
-		ClientCmd: fc,
+			WithObjects(orcPod(0, corev1.ConditionFalse), orcPod(1, corev1.ConditionTrue), orcPod(2, corev1.ConditionTrue)).Build(),
+		ClientCmd: cmd,
 	}
 
 	got, known := r.failoverOf(t.Context(), cr, "leader-mysql-0")
@@ -955,4 +972,16 @@ func TestFailoverOfReadsFromLeader(t *testing.T) {
 	assert.True(t, first.Equal(got.FirstSeen))
 	assert.Equal(t, "leader-mysql-2", got.Candidate)
 	assert.Equal(t, len(fc.scripts), fc.execCount)
+	assert.Equal(t, []string{orchestrator.PodName(cr, 1), orchestrator.PodName(cr, 2), orchestrator.PodName(cr, 2)}, cmd.pods)
+}
+
+// podRecordingClient records the pods it is asked to exec into
+type podRecordingClient struct {
+	*fakeClient
+	pods []string
+}
+
+func (c *podRecordingClient) Exec(ctx context.Context, pod *corev1.Pod, container string, command []string, stdin io.Reader, stdout, stderr io.Writer, tty bool) error {
+	c.pods = append(c.pods, pod.Name)
+	return c.fakeClient.Exec(ctx, pod, container, command, stdin, stdout, stderr, tty)
 }
