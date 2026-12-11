@@ -11504,7 +11504,7 @@ spec:
                     group-replication, expose.enabled: true and expose.type: LoadBalancer'
                   rule: '!(self.?expose.?advertiseExternalAddress.orValue(false))
                     || (self.?clusterType.orValue(''group-replication'') == ''group-replication''
-                    && self.?expose.?enabled.orValue(false) && self.?expose.?type.orValue('''')
+                    && self.?expose.?enabled.orValue(false) && self.?expose.?type.orValue("")
                     == ''LoadBalancer'')'
               orchestrator:
                 properties:
