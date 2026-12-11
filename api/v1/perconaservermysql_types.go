@@ -255,6 +255,7 @@ func (t ClusterType) isValid() bool {
 // +kubebuilder:validation:XValidation:rule="!(self.?autoConfig.?enabled.orValue(false)) || sign(quantity(string(has(self.resources.limits) && 'cpu' in self.resources.limits ? self.resources.limits['cpu'] : self.resources.requests['cpu']))) == 1",message="mysql.resources cpu must be greater than 0 when mysql.autoConfig.enabled is true"
 // +kubebuilder:validation:XValidation:rule="!(self.?autoConfig.?enabled.orValue(false)) || quantity(string(has(self.resources.limits) && 'memory' in self.resources.limits ? self.resources.limits['memory'] : self.resources.requests['memory'])).compareTo(quantity('12Mi')) >= 0",message="mysql.resources memory must be at least 12Mi when mysql.autoConfig.enabled is true"
 // +kubebuilder:validation:XValidation:rule="!(self.?autoConfig.?enabled.orValue(false)) || (has(self.autoConfig.version) && size(self.autoConfig.version) > 0)",message="mysql.autoConfig.version is required when mysql.autoConfig.enabled is true"
+// +kubebuilder:validation:XValidation:rule="!(self.?expose.?advertiseExternalAddress.orValue(false)) || (self.?clusterType.orValue('group-replication') == 'group-replication' && self.?expose.?enabled.orValue(false) && self.?expose.?type.orValue('') == 'LoadBalancer')",message="mysql.expose.advertiseExternalAddress requires clusterType group-replication, expose.enabled: true and expose.type: LoadBalancer"
 type MySQLSpec struct {
 	// +kubebuilder:validation:Enum=group-replication;async
 	// +kubebuilder:default=group-replication
@@ -1341,11 +1342,6 @@ func (cr *PerconaServerMySQL) CheckNSetDefaults(_ context.Context, serverVersion
 
 	if valid := cr.Spec.MySQL.ClusterType.isValid(); !valid {
 		return errors.Errorf("%s is not a valid clusterType, valid options are %s and %s", cr.Spec.MySQL.ClusterType, ClusterTypeGR, ClusterTypeAsync)
-	}
-
-	if cr.Spec.MySQL.Expose.AdvertiseExternalAddress &&
-		(cr.Spec.MySQL.ClusterType != ClusterTypeGR || !cr.MySQLPerPodLoadBalancer()) {
-		return errors.New("spec.mysql.expose.advertiseExternalAddress requires clusterType group-replication, expose.enabled: true and expose.type: LoadBalancer")
 	}
 
 	if cr.Spec.MySQL.AutoConfig.IsEnabled() && cr.Spec.MySQL.AutoConfig.LoadType == "" {

@@ -7432,6 +7432,12 @@ spec:
                     is true
                   rule: '!(self.?autoConfig.?enabled.orValue(false)) || (has(self.autoConfig.version)
                     && size(self.autoConfig.version) > 0)'
+                - message: 'mysql.expose.advertiseExternalAddress requires clusterType
+                    group-replication, expose.enabled: true and expose.type: LoadBalancer'
+                  rule: '!(self.?expose.?advertiseExternalAddress.orValue(false))
+                    || (self.?clusterType.orValue(''group-replication'') == ''group-replication''
+                    && self.?expose.?enabled.orValue(false) && self.?expose.?type.orValue('''')
+                    == ''LoadBalancer'')'
               orchestrator:
                 properties:
                   affinity:

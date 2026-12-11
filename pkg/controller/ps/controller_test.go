@@ -1622,6 +1622,68 @@ var _ = Describe("CR validations", Ordered, func() {
 				Expect(k8sClient.Create(ctx, cr)).Should(Succeed())
 			})
 		})
+
+		advertiseMsg := "mysql.expose.advertiseExternalAddress requires clusterType group-replication, expose.enabled: true and expose.type: LoadBalancer"
+
+		When("advertiseExternalAddress is set with a per-pod LoadBalancer on group replication", Ordered, func() {
+			cr, err := readDefaultCR("cr-validations-advertise-valid", ns)
+			Expect(err).NotTo(HaveOccurred())
+
+			cr.Spec.MySQL.ClusterType = psv1.ClusterTypeGR
+			cr.Spec.MySQL.Expose.Enabled = true
+			cr.Spec.MySQL.Expose.Type = corev1.ServiceTypeLoadBalancer
+			cr.Spec.MySQL.Expose.AdvertiseExternalAddress = true
+			It("should create successfully", func() {
+				Expect(k8sClient.Create(ctx, cr)).Should(Succeed())
+			})
+		})
+
+		When("advertiseExternalAddress is set with expose disabled", Ordered, func() {
+			cr, err := readDefaultCR("cr-validations-advertise-expose-disabled", ns)
+			Expect(err).NotTo(HaveOccurred())
+
+			cr.Spec.MySQL.ClusterType = psv1.ClusterTypeGR
+			cr.Spec.MySQL.Expose.Enabled = false
+			cr.Spec.MySQL.Expose.Type = corev1.ServiceTypeLoadBalancer
+			cr.Spec.MySQL.Expose.AdvertiseExternalAddress = true
+			It("the creation of the cluster should fail with error message", func() {
+				createErr := k8sClient.Create(ctx, cr)
+				Expect(createErr).To(HaveOccurred())
+				Expect(createErr.Error()).To(ContainSubstring(advertiseMsg))
+			})
+		})
+
+		When("advertiseExternalAddress is set with a ClusterIP expose", Ordered, func() {
+			cr, err := readDefaultCR("cr-validations-advertise-clusterip", ns)
+			Expect(err).NotTo(HaveOccurred())
+
+			cr.Spec.MySQL.ClusterType = psv1.ClusterTypeGR
+			cr.Spec.MySQL.Expose.Enabled = true
+			cr.Spec.MySQL.Expose.Type = corev1.ServiceTypeClusterIP
+			cr.Spec.MySQL.Expose.AdvertiseExternalAddress = true
+			It("the creation of the cluster should fail with error message", func() {
+				createErr := k8sClient.Create(ctx, cr)
+				Expect(createErr).To(HaveOccurred())
+				Expect(createErr.Error()).To(ContainSubstring(advertiseMsg))
+			})
+		})
+
+		When("advertiseExternalAddress is set on an async cluster", Ordered, func() {
+			cr, err := readDefaultCR("cr-validations-advertise-async", ns)
+			Expect(err).NotTo(HaveOccurred())
+
+			cr.Spec.MySQL.ClusterType = psv1.ClusterTypeAsync
+			cr.Spec.Orchestrator.Enabled = true
+			cr.Spec.UpdateStrategy = appsv1.RollingUpdateStatefulSetStrategyType
+			cr.Spec.MySQL.Expose.Enabled = true
+			cr.Spec.MySQL.Expose.Type = corev1.ServiceTypeLoadBalancer
+			cr.Spec.MySQL.Expose.AdvertiseExternalAddress = true
+			It("the creation of the cluster should fail with error message", func() {
+				createErr := k8sClient.Create(ctx, cr)
+				Expect(createErr).To(HaveOccurred())
+				Expect(createErr.Error()).To(ContainSubstring(advertiseMsg))
+			})
+		})
 	})
 
 	Context("PITR validation rules", Ordered, func() {

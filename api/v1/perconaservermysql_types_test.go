@@ -1191,25 +1191,3 @@ func TestAdvertisesExternalAddress(t *testing.T) {
 		})
 	}
 }
-
-func TestCheckNSetDefaultsAdvertiseExternalAddress(t *testing.T) {
-	invalid := map[string]*PerconaServerMySQL{
-		"expose disabled":  newAdvertiseCR(ClusterTypeGR, false, corev1.ServiceTypeLoadBalancer, true),
-		"expose clusterip": newAdvertiseCR(ClusterTypeGR, true, corev1.ServiceTypeClusterIP, true),
-		"async cluster":    newAdvertiseCR(ClusterTypeAsync, true, corev1.ServiceTypeLoadBalancer, true),
-	}
-	for name, cr := range invalid {
-		t.Run(name, func(t *testing.T) {
-			err := cr.CheckNSetDefaults(t.Context(), nil)
-			assert.ErrorContains(t, err, "advertiseExternalAddress")
-		})
-	}
-
-	t.Run("valid configuration", func(t *testing.T) {
-		cr := newAdvertiseCR(ClusterTypeGR, true, corev1.ServiceTypeLoadBalancer, true)
-		err := cr.CheckNSetDefaults(t.Context(), nil)
-		if err != nil {
-			assert.NotContains(t, err.Error(), "advertiseExternalAddress")
-		}
-	})
-}
