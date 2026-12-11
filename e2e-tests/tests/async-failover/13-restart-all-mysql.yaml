@@ -15,12 +15,8 @@ commands:
               > "${TEMP_DIR}/restart-all-${pod}-log-size"
       done
 
-      pids=()
       for pod in $(get_mysql_pods); do
           kubectl -n "${NAMESPACE}" exec "${pod}" -c mysql -- pkill -TERM -x mysqld &
-          pids+=($!)
       done
-      for pid in "${pids[@]}"; do
-          wait "${pid}"
-      done
+      wait
     timeout: 120
