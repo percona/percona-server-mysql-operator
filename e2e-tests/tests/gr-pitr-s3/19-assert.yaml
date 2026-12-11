@@ -1,0 +1,34 @@
+apiVersion: kuttl.dev/v1beta1
+kind: TestAssert
+timeout: 120
+collectors:
+  - type: command
+    command: kubectl logs deployment/percona-server-mysql-operator -n "${OPERATOR_NS:-$NAMESPACE}" --tail=500
+  - type: command
+    command: kubectl get ps gr-pitr-s3 -n "${NAMESPACE}" -o yaml
+commands:
+  - script: |-
+      set -o errexit
+      set -o pipefail
+      set -o xtrace
+
+      source ../../functions
+
+      cluster_name=$(get_cluster_name)
+      cr=$(kubectl -n "${NAMESPACE}" get ps "${cluster_name}" -o json)
+
+      # An invalid request is rejected and the annotation is consumed.
+      printf '%s\n' "${cr}" | jq -e '.status.conditions[] | select(.type == "BinlogsPurged") | select(.status == "False" and .reason == "InvalidRequest")'
+      printf '%s\n' "${cr}" | jq -e '.metadata.annotations["percona.com/purge-binlogs-to"] == null'
+
+      # The binlog server is not stopped for an invalid request.
+      uid=$(kubectl -n "${NAMESPACE}" get configmap 19-binlog-server -o jsonpath='{.data.uid}')
+      [[ $(kubectl -n "${NAMESPACE}" get pod "${cluster_name}-binlog-server-0" -o jsonpath='{.metadata.uid}') == "${uid}" ]]
+---
+apiVersion: ps.percona.com/v1
+kind: PerconaServerMySQL
+metadata:
+  name: gr-pitr-s3
+status:
+  state: ready
+

@@ -62,6 +62,11 @@ RUN GOOS=$GOOS GOARCH=$TARGETARCH CGO_ENABLED=$CGO_ENABLED GO_LDFLAGS=$GO_LDFLAG
     && cp -r build/_output/bin/pitr /usr/local/bin/pitr
 RUN GOOS=$GOOS GOARCH=$TARGETARCH CGO_ENABLED=$CGO_ENABLED GO_LDFLAGS=$GO_LDFLAGS \
     go build -ldflags "-w -s -X main.GitCommit=$GIT_COMMIT -X main.GitBranch=$GIT_BRANCH -X main.BuildTime=$BUILD_TIME" \
+    -o build/_output/bin/binlog-purger \
+    ./cmd/binlog-purger/ \
+    && cp -r build/_output/bin/binlog-purger /usr/local/bin/binlog-purger
+RUN GOOS=$GOOS GOARCH=$TARGETARCH CGO_ENABLED=$CGO_ENABLED GO_LDFLAGS=$GO_LDFLAGS \
+    go build -ldflags "-w -s -X main.GitCommit=$GIT_COMMIT -X main.GitBranch=$GIT_BRANCH -X main.BuildTime=$BUILD_TIME" \
     -o build/_output/bin/clusterset-replica-manager \
     ./cmd/clusterset-replica-manager/ \
 	&& cp -r build/_output/bin/clusterset-replica-manager /usr/local/bin/clusterset-replica-manager
@@ -78,6 +83,7 @@ RUN mkdir -p /opt/percona-server-mysql-operator \
         /usr/local/bin/mysql-state-monitor \
         /usr/local/bin/clusterset-replica-manager \
         /usr/local/bin/pitr \
+        /usr/local/bin/binlog-purger \
         build/ps-entrypoint.sh \
         build/ps-pre-stop.sh \
         build/heartbeat-entrypoint.sh \

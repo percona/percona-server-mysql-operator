@@ -1,0 +1,99 @@
+apiVersion: kuttl.dev/v1beta1
+kind: TestAssert
+timeout: 900
+collectors:
+  - type: command
+    command: kubectl logs deployment/percona-server-mysql-operator -n "${OPERATOR_NS:-$NAMESPACE}" --tail=500
+  - type: command
+    command: kubectl get ps gr-pitr-s3 -n "${NAMESPACE}" -o yaml
+  - type: command
+    command: kubectl get jobs,pods -n "${NAMESPACE}" -o wide
+  - type: command
+    command: kubectl logs job/gr-pitr-s3-binlog-purger -n "${NAMESPACE}" --all-containers
+commands:
+  - script: |-
+      set -o errexit
+      set -o pipefail
+      set -o xtrace
+
+      source ../../functions
+
+      cluster_name=$(get_cluster_name)
+      first=$(kubectl -n "${NAMESPACE}" get configmap 17-purge-binlogs -o jsonpath='{.data.first}')
+      up_to=$(kubectl -n "${NAMESPACE}" get configmap 17-purge-binlogs -o jsonpath='{.data.upTo}')
+      next=$(kubectl -n "${NAMESPACE}" get configmap 17-purge-binlogs -o jsonpath='{.data.next}')
+      purged_count=$(kubectl -n "${NAMESPACE}" get configmap 17-purge-binlogs -o jsonpath='{.data.purgedCount}')
+
+      # JSON is piped with printf, not echo: kuttl runs scripts with sh, and some
+      # sh implementations (e.g. macOS) expand escape sequences like \n in echo.
+      cr=$(kubectl -n "${NAMESPACE}" get ps "${cluster_name}" -o json)
+
+      # The purge succeeded and is reported in the BinlogsPurged condition.
+      printf '%s\n' "${cr}" | jq -e '.status.conditions[] | select(.type == "BinlogsPurged") | select(.status == "True" and .reason == "PurgeSucceeded")'
+      message=$(printf '%s\n' "${cr}" | jq -r '.status.conditions[] | select(.type == "BinlogsPurged") | .message')
+      printf '%s\n' "${message}" | grep -F "${up_to}"
+      printf '%s\n' "${message}" | grep -F "before ${next}"
+
+      # The annotation is consumed.
+      printf '%s\n' "${cr}" | jq -e '.metadata.annotations["percona.com/purge-binlogs-to"] == null'
+
+      # The purge Job is kept with its output.
+      job=$(kubectl -n "${NAMESPACE}" get job "${cluster_name}-binlog-purger" -o json)
+      printf '%s\n' "${job}" | jq -e '.status.succeeded == 1'
+      printf '%s\n' "${job}" | jq -e --arg next "${next}" '.metadata.annotations["percona.com/purge-binlogs-to"] == $next'
+      # The last line of the output is the result reported by the purge helper.
+      # The requested binary log is kept: the helper purges up to the one before it.
+      output=$(kubectl -n "${NAMESPACE}" logs "job/${cluster_name}-binlog-purger" -c binlog-purger | grep '^{' | tail -1)
+      printf '%s\n' "${output}" | jq -e '.status == "success"'
+      printf '%s\n' "${output}" | jq -e --argjson n "${purged_count}" '.purged == $n'
+      printf '%s\n' "${output}" | jq -e --arg first "${first}" --arg upTo "${up_to}" '.first == $first and .up_to == $upTo'
+
+      # The purger config secret is removed.
+      if kubectl -n "${NAMESPACE}" get secret "${cluster_name}-binlog-purger-config" >/dev/null 2>&1; then
+          echo "secret ${cluster_name}-binlog-purger-config should be deleted after the purge"
+          exit 1
+      fi
+
+      # Purged binary logs are removed from the index and the storage.
+      index=$(get_binlog_server_index "${cluster_name}")
+      echo "${index}"
+      [[ $(echo "${index}" | head -1) == "${next}" ]]
+      if echo "${index}" | grep -qxF "${up_to}"; then
+          echo "${up_to} is still in the binlog server index"
+          exit 1
+      fi
+
+      s3_url=$(binlog_server_s3_url "${cluster_name}")
+      listing=$(binlog_server_s3_command "${cluster_name}" s3 ls "${s3_url}/")
+      echo "${listing}"
+      for binlog in "${first}" "${up_to}"; do
+          if echo "${listing}" | awk '{print $4}' | grep -qxE "${binlog}(\.json)?"; then
+              echo "${binlog} is still in the binlog server storage"
+              exit 1
+          fi
+      done
+      echo "${listing}" | awk '{print $4}' | grep -qxF "${next}"
+---
+kind: StatefulSet
+apiVersion: apps/v1
+metadata:
+  name: gr-pitr-s3-binlog-server
+status:
+  replicas: 1
+  readyReplicas: 1
+---
+apiVersion: ps.percona.com/v1
+kind: PerconaServerMySQL
+metadata:
+  name: gr-pitr-s3
+status:
+  router:
+    ready: 3
+    size: 3
+    state: ready
+  mysql:
+    ready: 3
+    size: 3
+    state: ready
+  state: ready
+

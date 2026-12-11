@@ -1157,6 +1157,12 @@ const (
 	ConditionAsyncFailoverBlocked        string = "AsyncFailoverBlocked"
 	ConditionReplicationLagging          string = "ReplicationLagging"
 
+	// ConditionBinlogsPurged reports the last binlog purge requested with the
+	// percona.com/purge-binlogs-to or percona.com/purge-binlogs-before annotation.
+	// Unknown means the purge is in progress (or waits for a restore to finish, reason WaitingForRestore),
+	// True means it succeeded and False means it failed.
+	ConditionBinlogsPurged string = "BinlogsPurged"
+
 	// Deprecated, preserved only for backward compatibility
 	ConditionClusterSetReplicationRunning string = "ClusterSetReplicationRunning"
 )
@@ -1164,6 +1170,30 @@ const (
 const (
 	ClusterSetMemberReasonPrimary = "Primary"
 	ClusterSetMemberReasonReplica = "Replica"
+)
+
+// Reasons of the BinlogsPurged condition.
+const (
+	// BinlogPurgeReasonWaitingForRestore means that the purge is requested but
+	// waits for a running restore to finish. The binlog server keeps running.
+	BinlogPurgeReasonWaitingForRestore = "WaitingForRestore"
+	BinlogPurgeReasonStopping          = "StoppingBinlogServer"
+	BinlogPurgeReasonRunning           = "PurgeJobRunning"
+	// BinlogPurgeReasonPending means that the purge Job is created but its pod
+	// can't start (e.g. it is unschedulable or its image can't be pulled). The
+	// binlog server is stopped. Removing the purge annotation cancels the purge.
+	BinlogPurgeReasonPending = "PurgeJobPending"
+	// BinlogPurgeReasonCanceling means that the purge annotation was removed
+	// before the purge started, and the operator is deleting the purge Job.
+	BinlogPurgeReasonCanceling      = "Canceling"
+	BinlogPurgeReasonSucceeded      = "PurgeSucceeded"
+	BinlogPurgeReasonNothingToPurge = "NothingToPurge"
+	BinlogPurgeReasonFailed         = "PurgeFailed"
+	// BinlogPurgeReasonPartiallyFailed means that binlog_server failed to delete
+	// some of the binary logs. Deleted binary logs can't be restored.
+	BinlogPurgeReasonPartiallyFailed = "PurgePartiallyFailed"
+	BinlogPurgeReasonInvalidRequest  = "InvalidRequest"
+	BinlogPurgeReasonCanceled        = "Canceled"
 )
 
 // PerconaServerMySQL is the Schema for the perconaservermysqls API
@@ -2030,6 +2060,20 @@ func (cr *PerconaServerMySQL) PiTREnabled() bool {
 	return cr.Spec.Backup != nil &&
 		cr.Spec.Backup.PiTR.Enabled &&
 		cr.Spec.Backup.PiTR.BinlogServer != nil
+}
+
+// BinlogPurgeInProgress returns true if the binlog server is stopped
+// (or being stopped) by the operator to purge binary logs. A purge waiting
+// for a restore to finish is not in progress: the binlog server keeps running.
+func (cr *PerconaServerMySQL) BinlogPurgeInProgress() bool {
+	c := meta.FindStatusCondition(cr.Status.Conditions, ConditionBinlogsPurged)
+	return c != nil && c.Status == metav1.ConditionUnknown && c.Reason != BinlogPurgeReasonWaitingForRestore
+}
+
+// BinlogPurgeWaitingForRestore returns true if a requested purge waits for a restore to finish.
+func (cr *PerconaServerMySQL) BinlogPurgeWaitingForRestore() bool {
+	c := meta.FindStatusCondition(cr.Status.Conditions, ConditionBinlogsPurged)
+	return c != nil && c.Status == metav1.ConditionUnknown && c.Reason == BinlogPurgeReasonWaitingForRestore
 }
 
 func (cr *PerconaServerMySQL) AppliedClusterType() ClusterType {

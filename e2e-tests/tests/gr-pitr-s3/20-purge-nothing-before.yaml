@@ -1,0 +1,16 @@
+apiVersion: kuttl.dev/v1beta1
+kind: TestStep
+commands:
+  - script: |-
+      set -o errexit
+      set -o xtrace
+
+      source ../../functions
+
+      cluster_name=$(get_cluster_name)
+      binlog_server_uid=$(kubectl -n "${NAMESPACE}" get pod "${cluster_name}-binlog-server-0" -o jsonpath='{.metadata.uid}')
+      kubectl -n "${NAMESPACE}" create configmap 20-binlog-server --from-literal=uid="${binlog_server_uid}"
+
+      # All binary logs contain newer events, so there is nothing to purge.
+      kubectl -n "${NAMESPACE}" annotate ps "${cluster_name}" "percona.com/purge-binlogs-before=2000-01-01T00:00:00Z"
+

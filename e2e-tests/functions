@@ -3060,6 +3060,42 @@ run_s3_command() {
 	echo "$output"
 }
 
+# Runs an aws cli command against the S3 storage of the cluster's binlog server.
+binlog_server_s3_command() {
+	local cluster=$1
+	shift
+
+	local storage
+	storage=$(kubectl -n "${NAMESPACE}" get ps "${cluster}" -o json | jq -c '.spec.backup.pitr.binlogServer.storage.s3')
+
+	run_s3_command \
+		"$(echo "${storage}" | jq -r '.credentialsSecret')" \
+		"$(echo "${storage}" | jq -r '.region')" \
+		"$(echo "${storage}" | jq -r '.endpointUrl')" \
+		"$@"
+}
+
+# Prints the S3 URL of the binlog server storage: s3://<bucket>/<prefix>
+binlog_server_s3_url() {
+	local cluster=$1
+
+	kubectl -n "${NAMESPACE}" get ps "${cluster}" -o json \
+		| jq -r '.spec.backup.pitr.binlogServer.storage.s3 | "s3://\(.bucket)" + ((.prefix // "" | sub("/+$"; "")) as $p | if $p == "" then "" else "/" + $p end)'
+}
+
+# Prints binary log names from the binlog server index, one per line.
+# Binary log names in the index are unique, so duplicates are dropped:
+# "kubectl run -i" may print the output twice when it can't attach to the pod
+# and falls back to streaming its logs.
+get_binlog_server_index() {
+	local cluster=$1
+
+	binlog_server_s3_command "${cluster}" s3 cp "$(binlog_server_s3_url "${cluster}")/binlog.index" - \
+		| $sed -e 's#^\./##' \
+		| (grep -E '^[A-Za-z0-9][A-Za-z0-9._-]*$' || :) \
+		| awk '!seen[$0]++'
+}
+
 s3_count_files() {
 	local bucket=$1
 	local prefix=$2
