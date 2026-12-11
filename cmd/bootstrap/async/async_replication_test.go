@@ -2,11 +2,14 @@ package async
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/util/sets"
+
+	mysqldb "github.com/percona/percona-server-mysql-operator/pkg/db"
 )
 
 const (
@@ -213,7 +216,7 @@ func TestElectPrimary(t *testing.T) {
 		sources map[string]string
 		results map[[2]string]string
 		want    string
-		wantErr bool
+		wantErr error
 	}{
 		"the primary restarting before a failover stays the primary": {
 			gtids:   map[string]string{host0: ahead, host1: ahead, host2: ahead},
@@ -288,7 +291,7 @@ func TestElectPrimary(t *testing.T) {
 				{"bbbbbbbb-0000-0000-0000-000000000000:1-3", "aaaaaaaa-0000-0000-0000-000000000000:1-5"}: "bbbbbbbb-0000-0000-0000-000000000000:1-3",
 				{"aaaaaaaa-0000-0000-0000-000000000000:1-5", "bbbbbbbb-0000-0000-0000-000000000000:1-3"}: "aaaaaaaa-0000-0000-0000-000000000000:1-5",
 			},
-			wantErr: true,
+			wantErr: errDivergedPeers,
 		},
 	}
 
@@ -298,8 +301,8 @@ func TestElectPrimary(t *testing.T) {
 
 			got, err := electPrimary(t.Context(), s, host0, tt.gtids, tt.sources)
 
-			if tt.wantErr {
-				require.ErrorIs(t, err, errDivergedPeers)
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
 				return
 			}
 
@@ -419,6 +422,164 @@ func TestOrderDonors(t *testing.T) {
 
 			require.NoError(t, err)
 			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+type fakePeer struct {
+	*fakeSubtractor
+	status    mysqldb.ReplicationStatus
+	statusErr error
+	source    string
+	host      string
+	gtid      string
+	writable  bool
+	closed    bool
+}
+
+func (p *fakePeer) ReplicationStatus(context.Context) (mysqldb.ReplicationStatus, string, error) {
+	return p.status, p.source, p.statusErr
+}
+
+func (p *fakePeer) ReportHost(context.Context) (string, error) { return p.host, nil }
+
+func (p *fakePeer) GetGTIDExecuted(context.Context) (string, error) { return p.gtid, nil }
+
+func (p *fakePeer) IsWritable(context.Context) (bool, error) { return p.writable, nil }
+
+func (p *fakePeer) Close() error {
+	p.closed = true
+	return nil
+}
+
+var (
+	errConnectionRefused = errors.New("connection refused")
+	errQuery             = errors.New("query failed")
+)
+
+func TestReadTopology(t *testing.T) {
+	executed := donorUUID + ":1-8411"
+	peers := sets.New(host0, host1, host2)
+
+	subtractor := func(t *testing.T) *fakeSubtractor {
+		return &fakeSubtractor{t: t, results: map[[2]string]string{{executed, executed}: ""}}
+	}
+
+	tests := map[string]struct {
+		setup       func(t *testing.T) map[string]*fakePeer
+		fqdn        string
+		wantPrimary string
+		wantDonors  []string
+		wantErr     error
+	}{
+		"every peer reachable": {
+			setup: func(t *testing.T) map[string]*fakePeer {
+				s := subtractor(t)
+				return map[string]*fakePeer{
+					host0: {fakeSubtractor: s, status: mysqldb.ReplicationStatusNotInitiated, host: host0, gtid: executed, writable: true},
+					host1: {fakeSubtractor: s, status: mysqldb.ReplicationStatusNotInitiated, host: host1, gtid: executed},
+					host2: {fakeSubtractor: s, status: mysqldb.ReplicationStatusActive, source: host0, host: host2, gtid: executed},
+				}
+			},
+			fqdn:        host1,
+			wantPrimary: host0,
+			wantDonors:  []string{host1, host2},
+		},
+		"a replica is unreachable and the primary is writable": {
+			setup: func(t *testing.T) map[string]*fakePeer {
+				s := subtractor(t)
+				return map[string]*fakePeer{
+					host0: {fakeSubtractor: s, status: mysqldb.ReplicationStatusNotInitiated, host: host0, gtid: executed, writable: true},
+					host1: {fakeSubtractor: s, status: mysqldb.ReplicationStatusNotInitiated, host: host1, gtid: executed},
+				}
+			},
+			fqdn:        host1,
+			wantPrimary: host0,
+			wantDonors:  []string{host1},
+		},
+		"the first peer is unreachable and a replica's active channel names the primary": {
+			setup: func(t *testing.T) map[string]*fakePeer {
+				s := subtractor(t)
+				return map[string]*fakePeer{
+					host1: {fakeSubtractor: s, status: mysqldb.ReplicationStatusNotInitiated, host: host1, gtid: executed},
+					host2: {fakeSubtractor: s, status: mysqldb.ReplicationStatusActive, source: host1, host: host2, gtid: executed},
+				}
+			},
+			fqdn:        host2,
+			wantPrimary: host1,
+			wantDonors:  []string{host2},
+		},
+		"the old primary is unreachable and the promoted pod kept its stopped channel": {
+			setup: func(t *testing.T) map[string]*fakePeer {
+				s := subtractor(t)
+				return map[string]*fakePeer{
+					host1: {fakeSubtractor: s, status: mysqldb.ReplicationStatusStopped, source: host0, host: host1, gtid: executed, writable: true},
+					host2: {fakeSubtractor: s, status: mysqldb.ReplicationStatusStopped, source: host0, host: host2, gtid: executed},
+				}
+			},
+			fqdn:        host2,
+			wantPrimary: host1,
+			wantDonors:  []string{host2},
+		},
+		"a peer is unreachable and the primary has to be elected": {
+			setup: func(t *testing.T) map[string]*fakePeer {
+				s := subtractor(t)
+				return map[string]*fakePeer{
+					host1: {fakeSubtractor: s, status: mysqldb.ReplicationStatusError, source: host0, host: host1, gtid: executed},
+					host2: {fakeSubtractor: s, status: mysqldb.ReplicationStatusError, source: host0, host: host2, gtid: executed},
+				}
+			},
+			fqdn:    host1,
+			wantErr: errIncompleteTopology,
+		},
+		"no peer is reachable": {
+			setup: func(t *testing.T) map[string]*fakePeer {
+				return map[string]*fakePeer{}
+			},
+			fqdn:    host1,
+			wantErr: errIncompleteTopology,
+		},
+		"a reachable peer fails to report its replication status": {
+			setup: func(t *testing.T) map[string]*fakePeer {
+				s := subtractor(t)
+				return map[string]*fakePeer{
+					host0: {fakeSubtractor: s, status: mysqldb.ReplicationStatusNotInitiated, host: host0, gtid: executed, writable: true},
+					host1: {fakeSubtractor: s, statusErr: errQuery},
+					host2: {fakeSubtractor: s, status: mysqldb.ReplicationStatusActive, source: host0, host: host2, gtid: executed},
+				}
+			},
+			fqdn:    host1,
+			wantErr: errQuery,
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			reachable := tt.setup(t)
+			var opened []*fakePeer
+			connect := func(_ context.Context, host string) (topologyPeer, error) {
+				p, ok := reachable[host]
+				if !ok {
+					return nil, errConnectionRefused
+				}
+				opened = append(opened, p)
+				return p, nil
+			}
+
+			primary, donors, err := readTopology(t.Context(), tt.fqdn, peers, connect)
+
+			for _, p := range opened {
+				assert.True(t, p.closed, "connection to %s left open", p.host)
+			}
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
+				assert.Empty(t, primary)
+				assert.Nil(t, donors)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantPrimary, primary)
+			assert.Equal(t, tt.wantDonors, donors)
 		})
 	}
 }

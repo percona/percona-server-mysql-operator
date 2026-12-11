@@ -1,0 +1,14 @@
+apiVersion: kuttl.dev/v1beta1
+kind: TestStep
+commands:
+  - script: |-
+      set -o errexit
+      set -o xtrace
+
+      source ../../functions
+
+      manual=$(cat "${TEMP_DIR}/manual-recovery-manual")
+
+      kubectl -n "${NAMESPACE}" exec "${manual}" -c mysql -- rm -f /var/lib/mysql/sleep-forever
+      kubectl -n "${NAMESPACE}" delete pod "${manual}"
+    timeout: 120
