@@ -162,7 +162,7 @@ func TestSetFailoverConditions(t *testing.T) {
 			setFailoverConditions(&again, 3, spec, tt.obs, now)
 			assert.Equal(t, conds, again)
 
-			pw :=meta.FindStatusCondition(conds, apiv1.ConditionPrimaryWritable)
+			pw := meta.FindStatusCondition(conds, apiv1.ConditionPrimaryWritable)
 			require.NotNil(t, pw)
 			assert.Equal(t, tt.want.writable, pw.Status)
 			assert.Equal(t, tt.want.reason, pw.Reason)
