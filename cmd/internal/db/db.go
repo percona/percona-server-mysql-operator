@@ -212,6 +212,7 @@ func (d *DB) ShowReplicaStatus(ctx context.Context) (map[string]string, error) {
 
 type ReplicaPosition struct {
 	SourceHost   string
+	SourceUUID   string
 	SourceLog    string
 	SourcePos    uint64
 	RelayLog     string
@@ -228,6 +229,7 @@ func (d *DB) GetSourceLogPos(ctx context.Context) (ReplicaPosition, error) {
 	}
 
 	positions.SourceHost = status["Source_Host"]
+	positions.SourceUUID = status["Source_UUID"]
 	positions.SourceLog = status["Source_Log_File"]
 	positions.RelayLog = status["Relay_Log_File"]
 	positions.GTIDExecuted = status["Executed_Gtid_Set"]
