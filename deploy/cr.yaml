@@ -70,7 +70,7 @@ spec:
     autoRecovery: true
 #    vaultSecretName: ps-cluster1-vault
     size: 3
-    image: percona/percona-server:8.4.11-11.1
+    image: percona/percona-server:8.4.13-13.1
     imagePullPolicy: Always
 #    imagePullSecrets:
 #      - name: my-secret-1
@@ -439,7 +439,7 @@ spec:
 #          - 10.0.0.0/8
 #        type: ClusterIP
       size: 3
-      image: percona/percona-mysql-router:8.4.11-11.1
+      image: percona/percona-mysql-router:8.4.13-13.1
       imagePullPolicy: Always
 #      imagePullSecrets:
 #        - name: my-secret-1
@@ -852,7 +852,7 @@ spec:
 #        rewriteFileSize: ""
 #        sslMode: ""
 #    sourcePod: ps-cluster1-mysql-1
-    image: percona/percona-xtrabackup:8.4.0-7.1
+    image: percona/percona-xtrabackup:8.4.0-8.1
     imagePullPolicy: Always
 #    imagePullSecrets:
 #      - name: my-secret-1
