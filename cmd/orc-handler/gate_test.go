@@ -461,6 +461,23 @@ func TestGateRefreshSeen(t *testing.T) {
 		assert.WithinDuration(t, time.Now().Add(-time.Hour), first, time.Minute)
 	})
 
+	t.Run("keeping the mark stops it going idle during a long attempt", func(t *testing.T) {
+		g := testGate(t)
+		g.idle = keptClaimIdle
+		first, _, err := g.markSeen(source)
+		require.NoError(t, err)
+
+		stop := g.keepSeen(t.Context(), source)
+		t.Cleanup(stop)
+
+		time.Sleep(3 * keptClaimIdle)
+
+		got, ok, err := g.firstSeen(source)
+		require.NoError(t, err)
+		require.True(t, ok)
+		assert.True(t, first.Equal(got), "the clock must not restart")
+	})
+
 	t.Run("leaves a missing mark missing", func(t *testing.T) {
 		g := testGate(t)
 

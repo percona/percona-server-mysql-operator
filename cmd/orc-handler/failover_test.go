@@ -16,6 +16,7 @@ import (
 	apiv1 "github.com/percona/percona-server-mysql-operator/api/v1"
 	failoverlock "github.com/percona/percona-server-mysql-operator/cmd/internal/failover"
 	"github.com/percona/percona-server-mysql-operator/pkg/naming"
+	"github.com/percona/percona-server-mysql-operator/pkg/orchestrator"
 )
 
 func TestPodName(t *testing.T) {
@@ -128,22 +129,10 @@ func TestBudget(t *testing.T) {
 	t.Run("the first attempt gets the whole timeout", func(t *testing.T) {
 		g := testGate(t)
 
-		remaining, _, err := budget(g, source, timeout)
+		remaining, err := budget(g, source, timeout)
 
 		require.NoError(t, err)
 		assert.InDelta(t, timeout, remaining, float64(time.Minute))
-	})
-
-	t.Run("only the first attempt starts the clock", func(t *testing.T) {
-		g := testGate(t)
-
-		_, started, err := budget(g, source, timeout)
-		require.NoError(t, err)
-		assert.True(t, started)
-
-		_, started, err = budget(g, source, timeout)
-		require.NoError(t, err)
-		assert.False(t, started)
 	})
 
 	t.Run("later attempts get what is left", func(t *testing.T) {
@@ -151,7 +140,7 @@ func TestBudget(t *testing.T) {
 		markSeen(t, g, source)
 		backdateSeen(t, g, source, 40*time.Minute)
 
-		remaining, _, err := budget(g, source, timeout)
+		remaining, err := budget(g, source, timeout)
 
 		require.NoError(t, err)
 		assert.InDelta(t, 20*time.Minute, remaining, float64(time.Minute))
@@ -162,7 +151,7 @@ func TestBudget(t *testing.T) {
 		markSeen(t, g, source)
 		backdateSeen(t, g, source, 2*timeout)
 
-		remaining, _, err := budget(g, source, timeout)
+		remaining, err := budget(g, source, timeout)
 
 		require.NoError(t, err)
 		assert.Negative(t, remaining)
@@ -175,14 +164,14 @@ func TestBudget(t *testing.T) {
 		g := testGate(t)
 
 		for range 5 {
-			remaining, _, err := budget(g, source, timeout)
+			remaining, err := budget(g, source, timeout)
 			require.NoError(t, err)
 			require.Positive(t, remaining)
 		}
 
 		backdateSeen(t, g, source, 2*timeout)
 
-		remaining, _, err := budget(g, source, timeout)
+		remaining, err := budget(g, source, timeout)
 		require.NoError(t, err)
 		assert.Negative(t, remaining)
 	})
@@ -193,7 +182,7 @@ func TestBudget(t *testing.T) {
 		markSeen(t, g, source)
 		backdateSeen(t, g, source, timeout+time.Hour)
 
-		remaining, _, err := budget(g, source, timeout)
+		remaining, err := budget(g, source, timeout)
 
 		require.NoError(t, err)
 		assert.Negative(t, remaining)
@@ -208,7 +197,7 @@ func TestBudget(t *testing.T) {
 
 		require.NoError(t, g.refreshSeen(source))
 
-		remaining, _, err := budget(g, source, timeout)
+		remaining, err := budget(g, source, timeout)
 		require.NoError(t, err)
 		assert.Negative(t, remaining)
 	})
@@ -218,7 +207,7 @@ func TestBudget(t *testing.T) {
 		markSeen(t, g, source)
 		require.NoError(t, backdate(t, g, seenDir, source, seenIdle+time.Minute))
 
-		remaining, _, err := budget(g, source, timeout)
+		remaining, err := budget(g, source, timeout)
 		require.NoError(t, err)
 		assert.InDelta(t, timeout, remaining, float64(time.Minute))
 
@@ -234,7 +223,7 @@ func TestBudget(t *testing.T) {
 		markSeen(t, g, source)
 		backdateSeen(t, g, source, 2*timeout)
 
-		remaining, _, err := budget(g, "other-host", timeout)
+		remaining, err := budget(g, "other-host", timeout)
 
 		require.NoError(t, err)
 		assert.Positive(t, remaining)
@@ -259,7 +248,7 @@ func TestTimedOutAborts(t *testing.T) {
 func TestHookTimeoutOutlastsTheBudget(t *testing.T) {
 	timeout := time.Hour
 
-	assert.GreaterOrEqual(t, hookTimeout(timeout), timeout+sourcePodWait+probeTimeout+ackWait)
+	assert.GreaterOrEqual(t, hookTimeout(timeout), timeout+orchestrator.SourcePodWait+orchestrator.ProbeTimeout+ackWait)
 }
 
 func TestIsSourceRecovered(t *testing.T) {

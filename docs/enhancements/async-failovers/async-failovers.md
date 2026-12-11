@@ -174,21 +174,25 @@ Orchestrator's `ReasonableMaintenanceReplicationLagSeconds` controls both sides 
 
 The operator doesn't drive a failover. It reports the outcome, gives users a way out of a blocked failover, and cleans up state orchestrator can leave behind. All of this runs in `reconcileAsyncFailover`, only for async clusters with orchestrator enabled.
 
-### `AsyncFailoverBlocked` condition
+### `PrimaryWritable` and `FailoverInProgress` conditions
 
-A failover that aborts leaves every pod read-only. To make that visible in the cluster status, the operator sets the `AsyncFailoverBlocked` condition from the primary orchestrator reports:
+A failover that aborts leaves every pod read-only, and so does one that is still recovering the old primary's transactions. To tell the two apart in the cluster status, the operator sets two conditions from the primary orchestrator reports and from the pre-failover hook's timing.
+
+`PrimaryWritable` is always set:
 
 | Status | Reason | When |
 |---|---|---|
-| `True` | `NoWritablePrimary` | The primary is read-only, or orchestrator's last check of it failed (`!IsLastCheckValid`). The message points at the cluster's events and at the `percona.com/force-promote-with-possible-data-loss` annotation. |
-| `False` | `PrimaryWritable` | The primary is writable and orchestrator's last check of it succeeded. |
+| `True` | `PrimaryWritable` | The primary is writable and orchestrator's last check of it succeeded. |
+| `False` | `Switchover` | The primary is downtimed for a graceful switchover (`DowntimeReasonSwitchover`) and read-only while the candidate catches up. |
+| `False` | `Recovering` | A failover is within its timeout, see `FailoverInProgress`. |
+| `False` | `FailoverAborted` | The hook timed the failover and its timeout, plus the time its last attempt may still take, has passed under the `Abort` policy. It stays until a primary is writable again or a new failover is timed. A reconcile that can't read the hook's timing or the primary keeps it, since the mark it was judged by may be gone, for example after a leader change. The message points at the cluster's events and at the `percona.com/force-promote-with-possible-data-loss` annotation. |
+| `False` | `NoWritablePrimary` | No writable primary and nothing timing a failover: orchestrator has yet to run the hook, or runs one that doesn't wait (no backups, a failure that promotes nothing). |
+| `False` | `FailoverUnknown` | No writable primary, and the operator can't read the hook's timing, see `FailoverInProgress`. An earlier `FailoverAborted` is kept instead. |
+| `Unknown` | `OrchestratorUnavailable` | No orchestrator pod is ready, or orchestrator can't resolve the cluster or its primary. |
 
-The condition is left untouched when:
-- the cluster has a single MySQL pod, since there's no replica to fail over to;
-- no orchestrator pod is ready, or orchestrator can't resolve the cluster or its primary, so the operator has nothing to judge by;
-- the primary is downtimed for a graceful switchover (`DowntimeReasonSwitchover`). The switchover itself makes it read-only for a while, which isn't a blocked failover.
+`FailoverInProgress` is `True` with reason `Recovering` while a failover runs, `Unknown` with reason `FailoverUnknown` when the operator can't tell, and absent otherwise. The hook times a failover from the moment the source's failure is first seen, across every retry orchestrator makes, and keeps that moment in a per-source mark (`seen/<source>` in the hook's state dir). Each retry is a new recovery that releases its claim when it fails, so recoveries and claims alone can't tell a failover between retries from one that gave up. The hook keeps the mark fresh while an attempt runs, so an attempt longer than the mark's idle bound doesn't lose it. The operator reads the marks with `orc-handler failovers` on the orchestrator raft leader, found among the ready pods, since only the leader runs the hook and its mark is the clock the hook goes by. Once an attempt has picked the replica to promote, it records it in `candidate/<source>`, and `orc-handler failovers` prints it after the first-seen time. The candidate is a file of its own so that recording it never rewrites the clock, which a concurrent clear could otherwise bring back; a new clock drops it, and so does every clear of the mark. The hook writes marks through a rename, since `failovers` reads them without the gate lock. The failover is in progress until that mark is older than `spec.orchestrator.failover.timeout` plus the time an attempt started just before the timeout may still take (the wait for the source pod, the probe of the source, 10 seconds of exec and API slack, and 30 seconds for orchestrator to promote after the hook), or for as long as there is a mark when `onTimeout` is `ForceWithPossibleDataLoss`, since that timeout ends in a promotion. The message names the deadline and, once an attempt picked one, the replica being promoted. If the leader or its marks can't be read, the condition is `Unknown`: a read error is never reported as an abort, nor as a failover that is still running.
 
-The status is only written when the condition's status or message changes.
+Both conditions are removed when the cluster isn't async, orchestrator is disabled, or the cluster has a single MySQL pod. These conditions replace `AsyncFailoverBlocked` from `crVersion` 1.4.0 on, and the operator removes `AsyncFailoverBlocked` once a cluster's `crVersion` reaches 1.4.0. Older `crVersion`s keep `AsyncFailoverBlocked` as before, since their `orc-handler` has no `failovers` command. The status is only written when the conditions change.
 
 ### `percona.com/force-promote-with-possible-data-loss` annotation
 
@@ -315,13 +319,13 @@ Every failover event is recorded on the `PerconaServerMySQL` object:
 
 | Reason | Type | Emitted by | When |
 |---|---|---|---|
-| `FailoverWaiting` | Normal | `orc-handler failover` | On the first attempt for a source, the one that starts the budget. It says the cluster has no writable primary until the salvage is done, for up to `timeout`, and names the `onTimeout` policy that applies after that. |
+| `FailoverWaiting` | Normal | `orc-handler failover` | On the first attempt for a source that picks a candidate, and again on any later attempt that picks a different one. It names the candidate, says the cluster has no writable primary until the salvage is done, for up to what is left of `timeout`, and names the `onTimeout` policy that applies after that. |
 | `FailoverBlocked` | Warning | `orc-handler failover` | The budget is spent and `onTimeout` is `Abort`. It points at the force-promote annotation. |
 | `FailoverForced` | Warning | `orc-handler failover` | The budget is spent and `onTimeout` is `ForceWithPossibleDataLoss`, and a candidate is being promoted anyway. |
 | `FailoverForced` | Warning | operator | The force-promote annotation was handled: promoted, failed, or refused. |
 | `FailoverFailed` | Warning | `orc-handler report-failover` (`PostUnsuccessfulFailoverProcesses`) | Orchestrator gave up on a `DeadMaster`/`DeadMasterAndSomeReplicas` recovery. |
 
-Orchestrator retries a blocked recovery every few seconds, and each retry runs the hook again. So `FailoverWaiting`, `FailoverBlocked` and `FailoverFailed` are deduplicated per source and per reason: once one is recorded, the same reason for the same source stays quiet for 5 minutes (`notifyInterval`). The reasons are tracked separately, so a failover that starts waiting and times out within 5 minutes reports both. A stand-down marks `FailoverFailed` as already sent, since the cluster has its primary back. `FailoverForced` isn't deduplicated: each one follows a single decision to promote.
+Orchestrator retries a blocked recovery every few seconds, and each retry runs the hook again. So `FailoverBlocked` and `FailoverFailed` are deduplicated per source and per reason: once one is recorded, the same reason for the same source stays quiet for 5 minutes (`notifyInterval`). The reasons are tracked separately. `FailoverWaiting` is recorded only when the candidate in the source's mark changes, so retries that pick the same replica stay quiet. A stand-down marks `FailoverFailed` as already sent, since the cluster has its primary back. `FailoverForced` isn't deduplicated: each one follows a single decision to promote.
 
 The dedup marks live under `orc-handler/notified/<reason>/<source>` on the leader's emptyDir, so a raft leader change can repeat an event (see [clock restart](#clock-restart-on-a-raft-leader-change)).
 

@@ -47,8 +47,8 @@ commands:
       wait_cluster_consistency_async "${cluster}" 3 3
 
       primary_before=$(get_primary_from_label)
-      echo "${primary_before}" > "${TEMP_DIR}/dead-primary"
-      run_mysql "SELECT @@server_id" "-h ${primary_before}.${cluster}-mysql" > "${TEMP_DIR}/dead-primary-server-id"
+      echo "${primary_before}" >"${TEMP_DIR}/dead-primary"
+      run_mysql "SELECT @@server_id" "-h ${primary_before}.${cluster}-mysql" >"${TEMP_DIR}/dead-primary-server-id"
 
       # A quota of zero pods leaves the running ones alone and refuses every new
       # one, so the StatefulSet cannot bring the primary back: this is a node
@@ -75,6 +75,52 @@ commands:
 
       kubectl -n "${NAMESPACE}" delete pod "${primary_before}" --force --grace-period=0
 
+      # Within the 1m budget the failover is reported as running, not aborted.
+      retry=0
+      until [[ $(get_cluster_condition "${cluster}" FailoverInProgress) == "True" ]]; do
+          if [[ ${retry} -ge 30 ]]; then
+              echo "FailoverInProgress never became True within the timeout"
+              kubectl -n "${NAMESPACE}" get ps "${cluster}" -o jsonpath='{.status.conditions}'
+              exit 1
+          fi
+          sleep 2
+          retry=$((retry + 1))
+      done
+      reason=$(get_cluster_condition_reason "${cluster}" PrimaryWritable)
+      if [[ ${reason} != "Recovering" ]]; then
+          echo "PrimaryWritable reason is '${reason}' while the failover is running, expected Recovering"
+          exit 1
+      fi
+
+      # The first attempt names the replica it picked, in the condition and in
+      # the event. Both carry the host name orchestrator knows, the pod's FQDN.
+      retry=0
+      until kubectl -n "${NAMESPACE}" get ps "${cluster}" \
+          -o jsonpath='{.status.conditions[?(@.type=="FailoverInProgress")].message}' \
+          | grep -qE "before ${cluster}-mysql-[0-9]+[.a-z0-9-]* is promoted"; do
+          if [[ ${retry} -ge 30 ]]; then
+              echo "FailoverInProgress never named the candidate"
+              kubectl -n "${NAMESPACE}" get ps "${cluster}" -o jsonpath='{.status.conditions}'
+              exit 1
+          fi
+          sleep 2
+          retry=$((retry + 1))
+      done
+      candidate=$(kubectl -n "${NAMESPACE}" get ps "${cluster}" \
+          -o jsonpath='{.status.conditions[?(@.type=="FailoverInProgress")].message}' \
+          | grep -oE "before ${cluster}-mysql-[0-9]+" | awk '{print $2}')
+      if [[ ${candidate} == "${primary_before}" ]]; then
+          echo "FailoverInProgress names the dead primary ${candidate} as the candidate"
+          exit 1
+      fi
+      if ! kubectl -n "${NAMESPACE}" get events \
+          --field-selector "reason=FailoverWaiting,involvedObject.name=${cluster}" \
+          -o jsonpath='{.items[*].message}' | grep -qE "stranded on ${primary_before}[.a-z0-9-]* onto ${candidate}[. ]"; then
+          echo "no FailoverWaiting event names ${candidate}"
+          kubectl -n "${NAMESPACE}" get events --field-selector "involvedObject.name=${cluster}"
+          exit 1
+      fi
+
       # The hook waits the whole budget for the pod to come back, then the
       # next attempt finds the budget spent and aborts.
       retry=0
@@ -90,10 +136,12 @@ commands:
           retry=$((retry + 1))
       done
 
+      # The operator gives the last attempt the time it may still take past
+      # the timeout before it reports the abort.
       retry=0
-      until [[ $(get_cluster_condition "${cluster}" AsyncFailoverBlocked) == "True" ]]; do
-          if [[ ${retry} -ge 24 ]]; then
-              echo "AsyncFailoverBlocked never became True"
+      until [[ $(get_cluster_condition_reason "${cluster}" PrimaryWritable) == "FailoverAborted" ]]; do
+          if [[ ${retry} -ge 60 ]]; then
+              echo "PrimaryWritable never became False/FailoverAborted"
               kubectl -n "${NAMESPACE}" get ps "${cluster}" -o jsonpath='{.status.conditions}'
               exit 1
           fi

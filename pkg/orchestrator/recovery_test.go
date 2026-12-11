@@ -44,6 +44,28 @@ func TestParseClaims(t *testing.T) {
 	assert.Empty(t, parseClaims(""))
 }
 
+func TestParseFailovers(t *testing.T) {
+	got, err := parseFailovers("cluster1-mysql-0 2026-12-09T10:00:00.5Z\n\ncluster1-mysql-1 2026-12-09T11:00:00Z cluster1-mysql-2\n")
+	require.NoError(t, err)
+	assert.Equal(t, map[string]Failover{
+		"cluster1-mysql-0": {FirstSeen: time.Date(2026, 12, 9, 10, 0, 0, 5e8, time.UTC)},
+		"cluster1-mysql-1": {FirstSeen: time.Date(2026, 12, 9, 11, 0, 0, 0, time.UTC), Candidate: "cluster1-mysql-2"},
+	}, got)
+
+	got, err = parseFailovers("")
+	require.NoError(t, err)
+	assert.Empty(t, got)
+
+	_, err = parseFailovers("cluster1-mysql-0\n")
+	assert.EqualError(t, err, `unexpected line "cluster1-mysql-0"`)
+
+	_, err = parseFailovers("cluster1-mysql-0 2026-12-09T10:00:00Z cluster1-mysql-1 extra\n")
+	assert.EqualError(t, err, `unexpected line "cluster1-mysql-0 2026-12-09T10:00:00Z cluster1-mysql-1 extra"`)
+
+	_, err = parseFailovers("cluster1-mysql-0 yesterday\n")
+	assert.EqualError(t, err, `parse first seen of cluster1-mysql-0: parsing time "yesterday" as "2006-01-02T15:04:05.999999999Z07:00": cannot parse "yesterday" as "2006"`)
+}
+
 func TestUnacknowledgedRecoveriesEndpoint(t *testing.T) {
 	assert.Equal(t, "api/audit-recovery/alias/cluster1.ps-18299?unacknowledged=true", unacknowledgedRecoveriesEndpoint("cluster1.ps-18299"))
 }
