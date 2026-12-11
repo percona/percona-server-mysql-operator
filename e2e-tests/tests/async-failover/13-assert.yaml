@@ -8,11 +8,13 @@ commands:
       source ../../functions
 
       cluster=$(get_cluster_name)
+      held=$(cat "${TEMP_DIR}/restart-all-held")
 
       wait_cluster_consistency_async "${cluster}" 3 3
       primary=$(wait_for_primary "changed:" 300)
       echo "primary after restarting every mysqld: ${primary}"
 
+      waited=0
       for pod in $(get_mysql_pods); do
           before=$(cat "${TEMP_DIR}/restart-all-${pod}-restarts")
           after=$(kubectl -n "${NAMESPACE}" get pod "${pod}" \
@@ -25,12 +27,23 @@ commands:
               echo "${log}"
               exit 1
           fi
+          if echo "${log}" | grep -q "Waiting for peers"; then
+              waited=$((waited + 1))
+          fi
+          if [[ ${pod} == "${held}" ]]; then
+              continue
+          fi
           if [[ $((after - before)) -ne 1 ]]; then
               echo "${pod} restarted $((after - before)) times, expected once"
               echo "${log}"
               exit 1
           fi
       done
+
+      if [[ ${waited} -eq 0 ]]; then
+          echo "no pod waited for ${held}, the restart did not exercise an unreachable peer"
+          exit 1
+      fi
 
       run_mysql "INSERT myDB.myTable (id) VALUES (101300)" "-h $(get_haproxy_svc "${cluster}")"
       check_gtids_match_primary "${cluster}"
