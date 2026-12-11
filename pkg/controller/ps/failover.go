@@ -166,7 +166,9 @@ func (r *PerconaServerMySQLReconciler) reconcileFailoverConditions(ctx context.C
 }
 
 // updateFailoverConditions writes the status only when update changes the
-// conditions.
+// conditions. update runs again on the status writeStatus reads, so a write
+// keeps the conditions others changed meanwhile; it must not depend on the
+// time it runs at.
 func (r *PerconaServerMySQLReconciler) updateFailoverConditions(ctx context.Context, cr *apiv1.PerconaServerMySQL, update func(*[]metav1.Condition)) error {
 	conds := slices.Clone(cr.Status.Conditions)
 	update(&conds)
@@ -232,9 +234,11 @@ func (r *PerconaServerMySQLReconciler) reconcileAsyncFailoverBlocked(
 // setFailoverConditions keeps PrimaryWritable up to date and sets
 // FailoverInProgress only while the hook is still within its timeout.
 func setFailoverConditions(conds *[]metav1.Condition, generation int64, spec *apiv1.FailoverSpec, obs failoverObservation, now time.Time) {
+	transition := metav1.NewTime(now)
 	writable := metav1.Condition{
 		Type:               apiv1.ConditionPrimaryWritable,
 		ObservedGeneration: generation,
+		LastTransitionTime: transition,
 	}
 
 	// an abort stays reported until a primary is writable again: a read that
@@ -285,6 +289,7 @@ func setFailoverConditions(conds *[]metav1.Condition, generation int64, spec *ap
 			Status:             metav1.ConditionUnknown,
 			Reason:             reasonFailoverUnknown,
 			ObservedGeneration: generation,
+			LastTransitionTime: transition,
 			Message:            "Could not read the failover timing from the orchestrator raft leader",
 		})
 		return
@@ -326,6 +331,7 @@ func setFailoverConditions(conds *[]metav1.Condition, generation int64, spec *ap
 		Status:             metav1.ConditionTrue,
 		Reason:             reasonRecovering,
 		ObservedGeneration: generation,
+		LastTransitionTime: transition,
 		Message: fmt.Sprintf("Recovering the transactions stranded on %s before %s is promoted."+
 			" The cluster has no writable primary until that is done or until %s, when the %s policy applies.",
 			primary.Key.Hostname, promotedReplica(obs.failover), deadline.UTC().Format(time.RFC3339), spec.OnTimeout),

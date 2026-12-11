@@ -140,8 +140,8 @@ type Failover struct {
 	Candidate string
 }
 
-// Failovers returns the failovers whose timeout is still running on the
-// orchestrator in pod, by source.
+// Failovers returns the failovers whose timeout is still running, by source,
+// as the orchestrator running in pod reports them.
 func Failovers(ctx context.Context, cliCmd clientcmd.Client, pod *corev1.Pod) (map[string]Failover, error) {
 	var outb, errb bytes.Buffer
 	c := []string{handlerBinary, "failovers"}

@@ -157,7 +157,12 @@ func TestSetFailoverConditions(t *testing.T) {
 
 			setFailoverConditions(&conds, 3, spec, tt.obs, now)
 
-			pw := meta.FindStatusCondition(conds, apiv1.ConditionPrimaryWritable)
+			// updateFailoverConditions diffs one run and writes another
+			again := append([]metav1.Condition(nil), tt.existing...)
+			setFailoverConditions(&again, 3, spec, tt.obs, now)
+			assert.Equal(t, conds, again)
+
+			pw :=meta.FindStatusCondition(conds, apiv1.ConditionPrimaryWritable)
 			require.NotNil(t, pw)
 			assert.Equal(t, tt.want.writable, pw.Status)
 			assert.Equal(t, tt.want.reason, pw.Reason)
@@ -907,7 +912,7 @@ func TestReplicationLagCondition(t *testing.T) {
 
 // Only the leader runs the hook, so only its mark is the hook's clock; a pod
 // that is not ready is never asked.
-func TestFailoverOfReadsTheLeader(t *testing.T) {
+func TestFailoverOfReadsFromLeader(t *testing.T) {
 	cr, err := readDefaultCR("async-failover", "leader")
 	require.NoError(t, err)
 
