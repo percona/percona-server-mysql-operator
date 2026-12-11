@@ -8,6 +8,7 @@ import (
 
 	"github.com/go-ini/ini"
 	"github.com/percona/percona-server-mysql-operator/pkg/config"
+	"github.com/percona/percona-server-mysql-operator/pkg/mysql"
 	"github.com/pkg/errors"
 )
 
@@ -64,9 +65,9 @@ func (o *createClusterOpts) String() string {
 // MYSQL communication stack uses the server port, XCOM its own port.
 func grLocalAddress(host, communicationStack string) string {
 	if strings.EqualFold(communicationStack, "XCOM") {
-		return host + ":33061"
+		return fmt.Sprintf("%s:%d", host, mysql.DefaultGRPort)
 	}
-	return host + ":3306"
+	return fmt.Sprintf("%s:%d", host, mysql.DefaultPort)
 }
 
 type configureInstanceOpts struct {
