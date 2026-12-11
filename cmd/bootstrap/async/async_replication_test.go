@@ -3,7 +3,9 @@ package async
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -580,6 +582,109 @@ func TestReadTopology(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, tt.wantPrimary, primary)
 			assert.Equal(t, tt.wantDonors, donors)
+		})
+	}
+}
+
+func TestWaitForTopology(t *testing.T) {
+	errLookup := errors.New("lookup failed")
+	errQuery := errors.New("query failed")
+	peers := sets.New("mysql-0", "mysql-1", "mysql-2")
+
+	tests := map[string]struct {
+		lookupErrs    []error
+		topologyErrs  []error
+		cancel        bool
+		wantPrimary   string
+		wantReplicas  []string
+		wantErr       error
+		wantTopoCalls int
+	}{
+		"resolves on first attempt": {
+			topologyErrs:  []error{nil},
+			wantPrimary:   "mysql-0",
+			wantReplicas:  []string{"mysql-1", "mysql-2"},
+			wantTopoCalls: 1,
+		},
+		"retries while peers are unreachable": {
+			topologyErrs:  []error{errIncompleteTopology, errIncompleteTopology, nil},
+			wantPrimary:   "mysql-0",
+			wantReplicas:  []string{"mysql-1", "mysql-2"},
+			wantTopoCalls: 3,
+		},
+		"wrapped incomplete topology is retried": {
+			topologyErrs:  []error{fmt.Errorf("mysql-2 unreachable: %w", errIncompleteTopology), nil},
+			wantPrimary:   "mysql-0",
+			wantReplicas:  []string{"mysql-1", "mysql-2"},
+			wantTopoCalls: 2,
+		},
+		"other topology errors are not retried": {
+			topologyErrs:  []error{errQuery},
+			wantErr:       errQuery,
+			wantTopoCalls: 1,
+		},
+		"diverged peers are not retried": {
+			topologyErrs:  []error{errDivergedPeers},
+			wantErr:       errDivergedPeers,
+			wantTopoCalls: 1,
+		},
+		"lookup error stops the wait": {
+			lookupErrs:    []error{nil, errLookup},
+			topologyErrs:  []error{errIncompleteTopology},
+			wantErr:       errLookup,
+			wantTopoCalls: 1,
+		},
+		"context canceled while waiting": {
+			topologyErrs:  []error{errIncompleteTopology},
+			cancel:        true,
+			wantErr:       context.Canceled,
+			wantTopoCalls: 1,
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+
+			lookupCalls := 0
+			lookup := func() (sets.Set[string], error) {
+				defer func() { lookupCalls++ }()
+				if lookupCalls < len(tc.lookupErrs) && tc.lookupErrs[lookupCalls] != nil {
+					return nil, tc.lookupErrs[lookupCalls]
+				}
+				return peers, nil
+			}
+
+			topoCalls := 0
+			topology := func(_ context.Context, got sets.Set[string]) (string, []string, error) {
+				assert.Equal(t, peers, got)
+				require.Less(t, topoCalls, len(tc.topologyErrs), "unexpected topology call")
+				err := tc.topologyErrs[topoCalls]
+				topoCalls++
+				if tc.cancel {
+					cancel()
+				}
+				if err != nil {
+					return "", nil, err
+				}
+				return "mysql-0", []string{"mysql-1", "mysql-2"}, nil
+			}
+
+			interval := time.Millisecond
+			if tc.cancel {
+				interval = time.Hour
+			}
+
+			primary, replicas, err := waitForTopology(ctx, lookup, topology, interval)
+			assert.Equal(t, tc.wantTopoCalls, topoCalls)
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantPrimary, primary)
+			assert.Equal(t, tc.wantReplicas, replicas)
 		})
 	}
 }

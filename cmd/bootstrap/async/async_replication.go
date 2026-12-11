@@ -5,6 +5,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/pkg/errors"
 	"github.com/sjmudd/stopwatch"
@@ -32,19 +33,25 @@ func Bootstrap(ctx context.Context) error {
 
 	svc := os.Getenv("SERVICE_NAME_UNREADY")
 	mysqlSvc := os.Getenv("SERVICE_NAME")
-	peers, err := utils.Lookup(svc)
-	if err != nil {
-		return errors.Wrap(err, "lookup")
-	}
-	log.Printf("Peers: %v", sets.List(peers))
-
 	fqdn, err := utils.GetFQDN(mysqlSvc)
 	if err != nil {
 		return errors.Wrap(err, "get FQDN")
 	}
 	log.Printf("FQDN: %s", fqdn)
 
-	primary, replicas, err := getTopology(ctx, fqdn, peers)
+	lookup := func() (sets.Set[string], error) {
+		peers, err := utils.Lookup(svc)
+		if err != nil {
+			return nil, errors.Wrap(err, "lookup")
+		}
+		log.Printf("Peers: %v", sets.List(peers))
+		return peers, nil
+	}
+	topology := func(ctx context.Context, peers sets.Set[string]) (string, []string, error) {
+		return getTopology(ctx, fqdn, peers)
+	}
+
+	primary, replicas, err := waitForTopology(ctx, lookup, topology, topologyRetryInterval)
 	if err != nil {
 		return errors.Wrap(err, "get topology")
 	}
@@ -270,6 +277,34 @@ func Bootstrap(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+const topologyRetryInterval = 5 * time.Second
+
+func waitForTopology(
+	ctx context.Context,
+	lookup func() (sets.Set[string], error),
+	topology func(ctx context.Context, peers sets.Set[string]) (string, []string, error),
+	interval time.Duration,
+) (string, []string, error) {
+	for {
+		peers, err := lookup()
+		if err != nil {
+			return "", nil, err
+		}
+
+		primary, replicas, err := topology(ctx, peers)
+		if !errors.Is(err, errIncompleteTopology) {
+			return primary, replicas, err
+		}
+		log.Printf("Waiting for peers: %v", err)
+
+		select {
+		case <-ctx.Done():
+			return "", nil, errors.Wrap(ctx.Err(), "wait for peers")
+		case <-time.After(interval):
+		}
+	}
 }
 
 func getTopology(ctx context.Context, fqdn string, peers sets.Set[string]) (string, []string, error) {
