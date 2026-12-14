@@ -347,7 +347,11 @@ func isBackupRunning(ctx context.Context) (bool, error) {
 	if backupsEnabled != "true" {
 		return false, nil
 	}
-	sc := xtrabackup.NewSidecarClient("localhost")
+	pass, err := getSecret(apiv1.UserXtraBackup)
+	if err != nil {
+		return false, errors.Wrapf(err, "get %s password", apiv1.UserXtraBackup)
+	}
+	sc := xtrabackup.NewSidecarClient("localhost", pass)
 	bcp, err := sc.GetRunningBackupConfig(ctx)
 	if err != nil {
 		return false, errors.Wrap(err, "get running backup config")
