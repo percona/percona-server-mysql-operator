@@ -87,8 +87,15 @@ func (r *PerconaServerMySQLReconciler) reconcileFailoverConditions(ctx context.C
 	return r.writeFailoverConditions(ctx, cr, r.observeFailover(ctx, cr))
 }
 
+// observeFailoverTimeout bounds the look at orchestrator, so a stalled one
+// shows up as Unknown conditions instead of holding the reconcile
+const observeFailoverTimeout = 30 * time.Second
+
 func (r *PerconaServerMySQLReconciler) observeFailover(ctx context.Context, cr *apiv1.PerconaServerMySQL) failoverObservation {
 	var obs failoverObservation
+
+	ctx, cancel := context.WithTimeout(ctx, observeFailoverTimeout)
+	defer cancel()
 
 	orcPod, err := getReadyOrcPod(ctx, r.Client, cr)
 	if err != nil {

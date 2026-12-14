@@ -1060,3 +1060,53 @@ func (c *podRecordingClient) Exec(ctx context.Context, pod *corev1.Pod, containe
 	c.pods = append(c.pods, pod.Name)
 	return c.fakeClient.Exec(ctx, pod, container, command, stdin, stdout, stderr, tty)
 }
+
+// deadlineClient records the deadline of every exec and fails it
+type deadlineClient struct {
+	*fakeClient
+	deadlines []time.Time
+}
+
+func (c *deadlineClient) Exec(ctx context.Context, _ *corev1.Pod, _ string, _ []string, _ io.Reader, _, _ io.Writer, _ bool) error {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return errors.New("exec without a deadline")
+	}
+	c.deadlines = append(c.deadlines, deadline)
+	return context.DeadlineExceeded
+}
+
+// A stalled orchestrator must not hold the reconcile: every exec of the
+// observation runs under its own deadline, not the reconcile's.
+func TestObserveFailoverIsBounded(t *testing.T) {
+	cr, err := readDefaultCR("async-failover", "bounded")
+	require.NoError(t, err)
+
+	orcPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      orchestrator.PodName(cr, 0),
+			Namespace: cr.Namespace,
+			Labels:    orchestrator.MatchLabels(cr),
+		},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning,
+			Conditions: []corev1.PodCondition{
+				{Type: corev1.ContainersReady, Status: corev1.ConditionTrue},
+				{Type: corev1.PodReady, Status: corev1.ConditionTrue},
+			},
+		},
+	}
+
+	cmd := &deadlineClient{fakeClient: &fakeClient{}}
+	r := &PerconaServerMySQLReconciler{
+		Client:    fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(orcPod).Build(),
+		ClientCmd: cmd,
+	}
+
+	start := time.Now()
+	obs := r.observeFailover(t.Context(), cr)
+
+	assert.Nil(t, obs.primary)
+	require.Len(t, cmd.deadlines, 1)
+	assert.WithinDuration(t, start.Add(observeFailoverTimeout), cmd.deadlines[0], 5*time.Second)
+}
