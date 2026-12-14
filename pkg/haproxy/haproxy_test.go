@@ -218,6 +218,36 @@ func TestStatefulset(t *testing.T) {
 		})
 	})
 
+	t.Run("mysql-monit peer service", func(t *testing.T) {
+		peerService := func(cluster *apiv1.PerconaServerMySQL) string {
+			sts := StatefulSet(cluster, initImage, configHash, tlsHash, secret)
+			for _, c := range sts.Spec.Template.Spec.Containers {
+				if c.Name != "mysql-monit" {
+					continue
+				}
+				for _, e := range c.Env {
+					if e.Name == "MYSQL_SERVICE" {
+						return e.Value
+					}
+				}
+			}
+			t.Fatal("MYSQL_SERVICE is not found in mysql-monit")
+			return ""
+		}
+
+		t.Run("cr < 1.4.0 uses the proxy service", func(t *testing.T) {
+			cluster := cr.DeepCopy()
+			cluster.Spec.CRVersion = "1.3.0"
+			assert.Equal(t, "cluster-mysql-proxy", peerService(cluster))
+		})
+
+		t.Run("cr >= 1.4.0 uses the headless service", func(t *testing.T) {
+			cluster := cr.DeepCopy()
+			cluster.Spec.CRVersion = "1.4.0"
+			assert.Equal(t, "cluster-mysql", peerService(cluster))
+		})
+	})
+
 	t.Run("volumes", func(t *testing.T) {
 		volumeNames := func(sts *appsv1.StatefulSet) []string {
 			names := make([]string, 0, len(sts.Spec.Template.Spec.Volumes))

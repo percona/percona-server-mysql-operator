@@ -127,7 +127,7 @@ spec:
         - /opt/percona/haproxy-entrypoint.sh
         env:
         - name: MYSQL_SERVICE
-          value: haproxy-mysql-proxy
+          value: haproxy-mysql
         - name: CLUSTER_TYPE
           value: async
         - name: CLUSTER_NAME
