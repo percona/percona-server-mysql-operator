@@ -131,11 +131,12 @@ func hasWritablePrimary(primary *orchestrator.Instance) bool {
 // primaryNeedsWriteable reports whether the operator has to clear a live
 // primary's read-only itself. Orchestrator doesn't for a single pod, and its
 // recovery filters gate RecoverNonWriteableMaster, so it doesn't with
-// autoRecovery off either. A downtimed primary is mid-switchover and must stay
-// read-only. Like orchestrator, it leaves alone a primary nothing replicates
-// from: that is an old primary orphaned by a forced takeover.
+// autoRecovery off either. A primary downtimed for a takeover must stay
+// read-only; other downtimes, such as a backup's, don't matter. Like
+// orchestrator, it leaves alone a primary nothing replicates from: that is an
+// old primary orphaned by a forced takeover.
 func primaryNeedsWriteable(cr *apiv1.PerconaServerMySQL, primary *orchestrator.Instance) bool {
-	if !primary.ReadOnly || !primary.IsLastCheckValid || primary.IsDowntimed {
+	if !primary.ReadOnly || !primary.IsLastCheckValid || inTakeover(primary) {
 		return false
 	}
 
@@ -144,6 +145,15 @@ func primaryNeedsWriteable(cr *apiv1.PerconaServerMySQL, primary *orchestrator.I
 	}
 
 	return orchestrator.AutoRecoveryOff(cr) && len(primary.Replicas) > 0
+}
+
+func inTakeover(primary *orchestrator.Instance) bool {
+	if !primary.IsDowntimed {
+		return false
+	}
+
+	return primary.DowntimeReason == orchestrator.DowntimeReasonSwitchover ||
+		primary.DowntimeReason == orchestrator.DowntimeReasonForcePromote
 }
 
 func isSwitchover(primary *orchestrator.Instance) bool {

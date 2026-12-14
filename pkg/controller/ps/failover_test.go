@@ -56,6 +56,12 @@ func TestPrimaryNeedsWriteable(t *testing.T) {
 	readOnly := orchestrator.Instance{
 		Alias: "cluster1-mysql-0", IsLastCheckValid: true, ReadOnly: true, Replicas: replicas,
 	}
+	downtimed := func(reason string) orchestrator.Instance {
+		i := readOnly
+		i.IsDowntimed = true
+		i.DowntimeReason = reason
+		return i
+	}
 
 	tests := map[string]struct {
 		crVersion    string
@@ -112,9 +118,30 @@ func TestPrimaryNeedsWriteable(t *testing.T) {
 		"downtimed for a switchover": {
 			crVersion: "1.4.0",
 			size:      3,
-			primary: orchestrator.Instance{
-				Alias: "cluster1-mysql-0", IsLastCheckValid: true, ReadOnly: true, IsDowntimed: true, Replicas: replicas,
-			},
+			primary:   downtimed(orchestrator.DowntimeReasonSwitchover),
+		},
+		"downtimed for a forced promotion": {
+			crVersion: "1.4.0",
+			size:      3,
+			primary:   downtimed(orchestrator.DowntimeReasonForcePromote),
+		},
+		"single pod downtimed for a switchover": {
+			crVersion: "1.4.0",
+			size:      1,
+			primary:   downtimed(orchestrator.DowntimeReasonSwitchover),
+		},
+		"downtimed for a backup with autoRecovery off": {
+			crVersion: "1.4.0",
+			size:      3,
+			primary:   downtimed("ps-backup-backup1"),
+			expected:  true,
+		},
+		"single pod downtimed for a backup": {
+			crVersion:    "1.4.0",
+			size:         1,
+			autoRecovery: true,
+			primary:      downtimed("ps-backup-backup1"),
+			expected:     true,
 		},
 	}
 
