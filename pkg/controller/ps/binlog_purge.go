@@ -41,6 +41,9 @@ const (
 	eventBinlogPurgePartiallyFailed = "BinlogPurgePartiallyFailed"
 	eventBinlogPurgeInvalidRequest  = "BinlogPurgeInvalidRequest"
 	eventBinlogPurgeCanceled        = "BinlogPurgeCanceled"
+	// eventBinlogPurgeResultUnknown means that the purge Job completed, but its
+	// result is not available, so the purge may have been partial.
+	eventBinlogPurgeResultUnknown = "BinlogPurgeResultUnknown"
 )
 
 // purgeOutcome is the outcome of a finished purge.
@@ -62,6 +65,7 @@ var (
 	outcomeFailed          = purgeOutcome{event: eventBinlogPurgeFailed, eventType: corev1.EventTypeWarning, failureReason: apiv1.BinlogPurgeReasonFailed}
 	outcomePartiallyFailed = purgeOutcome{event: eventBinlogPurgePartiallyFailed, eventType: corev1.EventTypeWarning, failureReason: apiv1.BinlogPurgeReasonPartiallyFailed}
 	outcomeInvalidRequest  = purgeOutcome{event: eventBinlogPurgeInvalidRequest, eventType: corev1.EventTypeWarning, failureReason: apiv1.BinlogPurgeReasonInvalidRequest}
+	outcomeResultUnknown   = purgeOutcome{event: eventBinlogPurgeResultUnknown, eventType: corev1.EventTypeWarning, failureReason: apiv1.BinlogPurgeReasonResultUnknown}
 )
 
 var binlogNameRegexp = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
@@ -109,6 +113,8 @@ var binlogNameRegexp = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 // while the purge is in progress. Once the purge is finished, the outcome is
 // reported in an event and the condition is removed, unless the purge failed:
 // then it is set to False with the failure reason until the next purge starts.
+// A purge whose Job completed without a readable result is reported as
+// PurgeResultUnknown, not as a success, since it may have been partial.
 // The Job is kept until the next purge, so its logs contain the full output.
 func (r *PerconaServerMySQLReconciler) reconcileBinlogPurge(ctx context.Context, cr *apiv1.PerconaServerMySQL) error {
 	log := logf.FromContext(ctx).WithName("BinlogPurge")
@@ -508,10 +514,14 @@ func (r *PerconaServerMySQLReconciler) finishCanceledBinlogPurge(ctx context.Con
 func binlogPurgeOutcome(req binlogPurgeRequest, jobName string, finished *batchv1.JobCondition, output string) (purgeOutcome, string) {
 	result, err := binlogserver.ParsePurgeResult(output)
 	if err != nil {
-		// The helper didn't report the result: rely on the Job status.
+		// The result of the helper is not available. A completed Job doesn't
+		// prove that all binary logs were purged: the helper also exits
+		// successfully when only some of them were purged, so a success
+		// can't be reported without the result.
 		if finished.Type == batchv1.JobComplete {
-			return outcomeSucceeded,
-				fmt.Sprintf("Purged binary logs %s. See logs of job %s for details", req, jobName)
+			return outcomeResultUnknown,
+				fmt.Sprintf("Purge job %s completed, but its result is not available: binary logs %s "+
+					"may have been purged fully or partially. See logs of job %s for the result", jobName, req, jobName)
 		}
 		return outcomeFailed, purgeErrorMessage(output, jobName, finished.Message)
 	}
@@ -1015,8 +1025,10 @@ func (r *PerconaServerMySQLReconciler) deletePreviousBinlogPurgeJob(ctx context.
 // binlogPurgeJobOutput returns the termination message of the purge container
 // of the newest Job pod. It holds the PurgeResult written by the purge helper or,
 // if the helper failed without writing it, the tail of the container logs.
+// The pods are read from the API server: a stale cache could miss the
+// terminated container and lose the result.
 func (r *PerconaServerMySQLReconciler) binlogPurgeJobOutput(ctx context.Context, job *batchv1.Job) (string, error) {
-	pods, err := binlogPurgeJobPods(ctx, r.Client, job)
+	pods, err := binlogPurgeJobPods(ctx, r.APIReader, job)
 	if err != nil {
 		return "", err
 	}

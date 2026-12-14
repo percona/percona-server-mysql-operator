@@ -68,6 +68,17 @@ func runningPurgePod(cr *apiv1.PerconaServerMySQL, name string) *corev1.Pod {
 	return pod
 }
 
+// terminatedPurgePod is a succeeded purge pod whose purge container
+// terminated with the given termination message.
+func terminatedPurgePod(cr *apiv1.PerconaServerMySQL, name, message string) *corev1.Pod {
+	pod := purgePod(cr, name, corev1.PodSucceeded)
+	pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
+		Name:  binlogserver.PurgeContainerName,
+		State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{Message: message}},
+	}}
+	return pod
+}
+
 func purgeCondition(t *testing.T, cl client.Client, cr *apiv1.PerconaServerMySQL) (*metav1.Condition, map[string]string) {
 	t.Helper()
 	actual := new(apiv1.PerconaServerMySQL)
@@ -229,11 +240,25 @@ func TestReconcileBinlogPurgePendingJob(t *testing.T) {
 		cr := purgeClusterWithCondition(t, apiv1.BinlogPurgeReasonCanceling)
 		cr.SetAnnotations(nil)
 		job := purgeJob(cr, batchv1.JobCondition{Type: batchv1.JobComplete, Status: corev1.ConditionTrue})
-		r, cl := newPurgeReconciler(t, cr, job, purgePod(cr, "purge-1", corev1.PodSucceeded))
+		r, cl := newPurgeReconciler(t, cr, job, terminatedPurgePod(cr, "purge-1",
+			`{"status":"success","up_to":"binlog.000002","first":"binlog.000001","purged":2}`))
 
 		require.NoError(t, r.reconcileBinlogPurge(t.Context(), cr))
 
-		assertPurgeFinished(t, r, cl, cr, "Normal BinlogPurgeSucceeded", "")
+		assertPurgeFinished(t, r, cl, cr, "Normal BinlogPurgeSucceeded", "Purged 2 binary logs")
+	})
+
+	t.Run("a completed job without result is not reported as success", func(t *testing.T) {
+		cr := purgeClusterWithCondition(t, apiv1.BinlogPurgeReasonRunning)
+		job := purgeJob(cr, batchv1.JobCondition{Type: batchv1.JobComplete, Status: corev1.ConditionTrue})
+		r, cl := newPurgeReconciler(t, cr, job, terminatedPurgePod(cr, "purge-1", ""))
+
+		require.NoError(t, r.reconcileBinlogPurge(t.Context(), cr))
+
+		assertPurgeFailed(t, r, cl, cr, apiv1.BinlogPurgeReasonResultUnknown, eventBinlogPurgeResultUnknown,
+			"may have been purged fully or partially")
+		_, annotations := purgeCondition(t, cl, cr)
+		assert.NotContains(t, annotations, toKey, "the purge must not be triggered again")
 	})
 
 	t.Run("failed job waits for its pod to terminate", func(t *testing.T) {

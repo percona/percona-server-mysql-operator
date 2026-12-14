@@ -67,8 +67,15 @@ func TestBinlogPurgeOutcome(t *testing.T) {
 		"complete without result": {
 			req:             to,
 			finished:        complete,
-			expectedOutcome: outcomeSucceeded,
-			expectedMsg:     []string{"Purged binary logs before binlog.000003"},
+			expectedOutcome: outcomeResultUnknown,
+			expectedMsg:     []string{"result is not available", "before binlog.000003", "fully or partially", "cluster-binlog-purger"},
+		},
+		"complete with unparsable result": {
+			req:             to,
+			finished:        complete,
+			output:          `{"status":"warn`,
+			expectedOutcome: outcomeResultUnknown,
+			expectedMsg:     []string{"result is not available"},
 		},
 		"failed with binlog_server response in logs": {
 			req:             to,

@@ -1209,6 +1209,10 @@ const (
 	// some of the binary logs. Deleted binary logs can't be restored.
 	BinlogPurgeReasonPartiallyFailed = "PurgePartiallyFailed"
 	BinlogPurgeReasonInvalidRequest  = "InvalidRequest"
+	// BinlogPurgeReasonResultUnknown means that the purge Job completed, but the
+	// result of the purge helper is not available, so the binary logs may have
+	// been purged fully or partially. The purge Job logs contain the result.
+	BinlogPurgeReasonResultUnknown = "PurgeResultUnknown"
 )
 
 // PerconaServerMySQL is the Schema for the perconaservermysqls API
