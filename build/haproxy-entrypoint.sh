@@ -11,8 +11,14 @@ MYSQL_ADMIN_PORT=33062
 MAX_SLOTS="${HA_MAX_SLOTS:-9}"
 
 path_to_haproxy_cfg='/etc/haproxy/mysql'
+# ordinals of the current peers, written by haproxy_add_mysql_nodes.sh
+path_to_slots="${path_to_haproxy_cfg}/slots"
 
-SERVER_OPTIONS=${HA_SERVER_OPTIONS:-'resolvers kubernetes inter 10000 rise 1 fall 2 check weight 1'}
+# haproxy resolvers don't use the resolv.conf search list, so servers need the full name
+DOMAIN=$(awk '/^search/ { print $2; exit }' /etc/resolv.conf)
+
+# fastinter/downinter: confirm a failure and recheck a down server quickly
+SERVER_OPTIONS=${HA_SERVER_OPTIONS:-'resolvers kubernetes inter 2000 fastinter 1000 downinter 2000 rise 1 fall 2 check weight 1'}
 
 send_proxy=''
 if [[ ${IS_PROXY_PROTOCOL} == "yes" ]]; then
@@ -32,9 +38,11 @@ emit_backend() {
 	local check_script=$3
 	local extra=$4
 	local tracked=$5
+	local fqdn_suffix="${CLUSTER_NAME}-mysql${DOMAIN:+.${DOMAIN}}"
 
-	# servers tracking another backend mirror its state instead of running their own checks
-	local options=$SERVER_OPTIONS
+	# servers tracking another backend mirror its state instead of running their own checks.
+	# the others start down (also when leaving maint) until their first check passes
+	local options="${SERVER_OPTIONS} init-state down"
 	if [ -n "$tracked" ]; then
 		options="${SERVER_OPTIONS// check / }"
 	fi
@@ -49,12 +57,16 @@ emit_backend() {
 		  default-server ${options} init-addr none on-marked-down shutdown-sessions ${extra}
 	EOF
 
-	# pre-provisioned slots; disabled == start in MAINT, no checks until
-	# peer-list script sets a real fqdn and flips them to ready
-	local i server
+	# one slot per pod ordinal; slots of pods that aren't peers start disabled
+	# (MAINT) until haproxy_add_mysql_nodes.sh flips them to ready
+	local i server disabled
 	for i in $(seq 0 $((MAX_SLOTS - 1))); do
 		server="${CLUSTER_NAME}-mysql-${i}"
-		echo "  server ${server} ${server}.${CLUSTER_NAME}-mysql:${port} disabled${tracked:+ track ${tracked}/${server}}"
+		disabled=' disabled'
+		if [ -f "$path_to_slots" ] && grep -qx "$i" "$path_to_slots"; then
+			disabled=''
+		fi
+		echo "  server ${server} ${server}.${fqdn_suffix}:${port}${disabled}${tracked:+ track ${tracked}/${server}}"
 	done
 }
 
