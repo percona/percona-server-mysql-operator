@@ -51,7 +51,7 @@ func Bootstrap(ctx context.Context) error {
 		return getTopology(ctx, fqdn, peers)
 	}
 
-	primary, replicas, err := waitForTopology(ctx, lookup, topology, topologyRetryInterval)
+	primary, replicas, err := waitForTopology(ctx, lookup, topology, topologyRetryInterval, topologyWaitTimeout)
 	if err != nil {
 		return errors.Wrap(err, "get topology")
 	}
@@ -279,14 +279,22 @@ func Bootstrap(ctx context.Context) error {
 	return nil
 }
 
-const topologyRetryInterval = 5 * time.Second
+const (
+	topologyRetryInterval = 5 * time.Second
+	topologyWaitTimeout   = 10 * time.Minute
+)
 
 func waitForTopology(
 	ctx context.Context,
 	lookup func() (sets.Set[string], error),
 	topology func(ctx context.Context, peers sets.Set[string]) (string, []string, error),
 	interval time.Duration,
+	timeout time.Duration,
 ) (string, []string, error) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	lastReason := ""
 	for {
 		peers, err := lookup()
 		if err != nil {
@@ -297,11 +305,14 @@ func waitForTopology(
 		if !errors.Is(err, errIncompleteTopology) {
 			return primary, replicas, err
 		}
-		log.Printf("Waiting for peers: %v", err)
+		if reason := err.Error(); reason != lastReason {
+			log.Printf("Waiting for peers (giving up after %s): %s", timeout, reason)
+			lastReason = reason
+		}
 
 		select {
 		case <-ctx.Done():
-			return "", nil, errors.Wrap(ctx.Err(), "wait for peers")
+			return "", nil, errors.Wrapf(ctx.Err(), "wait for peers: %v", err)
 		case <-time.After(interval):
 		}
 	}

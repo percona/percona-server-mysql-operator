@@ -595,6 +595,7 @@ func TestWaitForTopology(t *testing.T) {
 		lookupErrs    []error
 		topologyErrs  []error
 		cancel        bool
+		neverResolves bool
 		wantPrimary   string
 		wantReplicas  []string
 		wantErr       error
@@ -640,6 +641,10 @@ func TestWaitForTopology(t *testing.T) {
 			wantErr:       context.Canceled,
 			wantTopoCalls: 1,
 		},
+		"gives up when peers never come back": {
+			neverResolves: true,
+			wantErr:       context.DeadlineExceeded,
+		},
 	}
 
 	for name, tc := range tests {
@@ -659,6 +664,10 @@ func TestWaitForTopology(t *testing.T) {
 			topoCalls := 0
 			topology := func(_ context.Context, got sets.Set[string]) (string, []string, error) {
 				assert.Equal(t, peers, got)
+				if tc.neverResolves {
+					topoCalls++
+					return "", nil, errIncompleteTopology
+				}
 				require.Less(t, topoCalls, len(tc.topologyErrs), "unexpected topology call")
 				err := tc.topologyErrs[topoCalls]
 				topoCalls++
@@ -676,8 +685,17 @@ func TestWaitForTopology(t *testing.T) {
 				interval = time.Hour
 			}
 
-			primary, replicas, err := waitForTopology(ctx, lookup, topology, interval)
-			assert.Equal(t, tc.wantTopoCalls, topoCalls)
+			timeout := time.Hour
+			if tc.neverResolves {
+				timeout = 20 * time.Millisecond
+			}
+
+			primary, replicas, err := waitForTopology(ctx, lookup, topology, interval, timeout)
+			if tc.neverResolves {
+				assert.Greater(t, topoCalls, 1)
+			} else {
+				assert.Equal(t, tc.wantTopoCalls, topoCalls)
+			}
 			if tc.wantErr != nil {
 				require.ErrorIs(t, err, tc.wantErr)
 				return
