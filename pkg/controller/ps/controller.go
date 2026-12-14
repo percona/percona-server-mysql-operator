@@ -654,6 +654,12 @@ func (r *PerconaServerMySQLReconciler) doReconcile(
 		log.Error(err, "failed to reconcile cluster type change")
 		return nil
 	}
+	// The regular five-second requeue will retry the switch. Don't apply the GR
+	// configuration while async replication is still catching up.
+	if !cr.Spec.Pause && cr.AppliedIsAsync() && cr.MySQLSpec().IsGR() &&
+		meta.IsStatusConditionTrue(cr.Status.Conditions, apiv1.ConditionClusterTypeSwitchInProgress) {
+		return nil
+	}
 	userSecret, err := r.ensureUserSecrets(ctx, cr)
 	if err != nil {
 		return errors.Wrap(err, "users secret")
@@ -815,6 +821,8 @@ func (r *PerconaServerMySQLReconciler) getObservedClusterType(
 	return apiv1.ClusterType(currentClusterType), nil
 }
 
+const asyncReplicationReset = "AsyncReplicationReset"
+
 func (r *PerconaServerMySQLReconciler) reconcileClusterTypeChange(
 	ctx context.Context,
 	cr *apiv1.PerconaServerMySQL,
@@ -867,8 +875,10 @@ func (r *PerconaServerMySQLReconciler) reconcileClusterTypeChange(
 
 	// Mark before the first destructive step so a teardown that fails partway is
 	// retried regardless of the state the half-torn-down cluster reports.
-	if err := r.markClusterTypeSwitchInProgress(ctx, cr, observedType, desiredType); err != nil {
-		return errors.Wrap(err, "mark cluster type switch in progress")
+	if !switchInProgress || observedType == apiv1.ClusterTypeGR {
+		if err := r.markClusterTypeSwitchInProgress(ctx, cr, observedType, desiredType, "TeardownStarted"); err != nil {
+			return errors.Wrap(err, "mark cluster type switch in progress")
+		}
 	}
 
 	switch observedType {
@@ -884,8 +894,21 @@ func (r *PerconaServerMySQLReconciler) reconcileClusterTypeChange(
 			return nil
 		}
 
-		if err := r.teardownAsync(ctx, cr); err != nil {
+		// Once the StatefulSet has been deleted a retry can no longer query
+		// all the pods. Record successful teardown before deleting it.
+		cond := meta.FindStatusCondition(cr.Status.Conditions, apiv1.ConditionClusterTypeSwitchInProgress)
+		if cond.Reason == asyncReplicationReset {
+			break
+		}
+		done, err := r.teardownAsync(ctx, cr)
+		if err != nil {
 			return errors.Wrap(err, "teardown async")
+		}
+		if !done {
+			return nil
+		}
+		if err := r.markClusterTypeSwitchInProgress(ctx, cr, observedType, desiredType, asyncReplicationReset); err != nil {
+			return errors.Wrap(err, "record async replication reset")
 		}
 	case apiv1.ClusterTypeGR:
 		if err := r.teardownGR(ctx, cr); err != nil {
@@ -953,11 +976,12 @@ func (r *PerconaServerMySQLReconciler) markClusterTypeSwitchInProgress(
 	ctx context.Context,
 	cr *apiv1.PerconaServerMySQL,
 	from, to apiv1.ClusterType,
+	reason string,
 ) error {
 	cond := metav1.Condition{
 		Type:    apiv1.ConditionClusterTypeSwitchInProgress,
 		Status:  metav1.ConditionTrue,
-		Reason:  "TeardownStarted",
+		Reason:  reason,
 		Message: fmt.Sprintf("Switching clusterType from %s to %s", from, to),
 	}
 
@@ -1085,9 +1109,9 @@ func (r *PerconaServerMySQLReconciler) ensureOrchestratorRemoved(
 func (r *PerconaServerMySQLReconciler) teardownAsync(
 	ctx context.Context,
 	cr *apiv1.PerconaServerMySQL,
-) error {
+) (bool, error) {
 	if cr.Spec.Orchestrator.Enabled {
-		return errors.New("cannot switch clusterType from async while orchestrator is enabled; set spec.orchestrator.enabled=false first")
+		return false, errors.New("cannot switch clusterType from async while orchestrator is enabled; set spec.orchestrator.enabled=false first")
 	}
 
 	cr = cr.DeepCopy()
@@ -1095,12 +1119,28 @@ func (r *PerconaServerMySQLReconciler) teardownAsync(
 
 	pods, err := k8s.PodsByLabels(ctx, r.Client, mysql.MatchLabels(cr), cr.Namespace)
 	if err != nil {
-		return errors.Wrap(err, "get pods")
+		return false, errors.Wrap(err, "get pods")
+	}
+
+	log := logf.FromContext(ctx)
+	if len(pods) == 0 || len(pods) != int(cr.MySQLSpec().Size) {
+		log.Info("Waiting for all MySQL pods before switching to GR", "pods", len(pods), "expected", cr.MySQLSpec().Size)
+		return false, nil
+	}
+	for i := range pods {
+		if !pods[i].DeletionTimestamp.IsZero() {
+			return false, nil
+		}
 	}
 
 	operatorPass, err := k8s.UserPassword(ctx, r.Client, cr, apiv1.UserOperator)
 	if err != nil {
-		return errors.Wrap(err, "get operator password")
+		return false, errors.Wrap(err, "get operator password")
+	}
+
+	synced, err := r.checkAsyncReplicasSynced(ctx, cr, pods, operatorPass)
+	if err != nil || !synced {
+		return false, err
 	}
 
 	resetReplication := func(pod *corev1.Pod) error {
@@ -1123,10 +1163,51 @@ func (r *PerconaServerMySQLReconciler) teardownAsync(
 
 	for i, pod := range pods {
 		if err := resetReplication(&pods[i]); err != nil {
-			return errors.Wrapf(err, "reset replication on pod %s", pod.Name)
+			return false, errors.Wrapf(err, "reset replication on pod %s", pod.Name)
 		}
 	}
-	return nil
+	return true, nil
+}
+
+// checkAsyncReplicasSynced returns true if all replicas of an async cluster have the same GTID executed.
+func (r *PerconaServerMySQLReconciler) checkAsyncReplicasSynced(
+	ctx context.Context,
+	cr *apiv1.PerconaServerMySQL,
+	pods []corev1.Pod,
+	operatorPass string,
+) (bool, error) {
+	// Fence every writer before sampling any GTIDs. SET GLOBAL leaves the
+	// replication appliers running and doesn't persist across the GR restart.
+	for i := range pods {
+		pod := &pods[i]
+		admin := database.NewAdminManager(pod, r.ClientCmd, apiv1.UserOperator, operatorPass, mysql.PodFQDN(cr, pod))
+		if err := admin.SetGlobalVariable(ctx, "super_read_only", "ON"); err != nil {
+			return false, errors.Wrapf(err, "enable super_read_only on %s", pod.Name)
+		}
+	}
+
+	// Any member can be the reference because we require equality in both
+	// directions. Orchestrator is already gone and the primary may be nonzero.
+	ref := &pods[0]
+	db := database.NewReplicationManager(ref, r.ClientCmd, apiv1.UserOperator, operatorPass, mysql.PodFQDN(cr, ref))
+	executed, err := db.ExecutedGTIDSet(ctx)
+	if err != nil {
+		return false, errors.Wrapf(err, "get executed GTIDs on %s", ref.Name)
+	}
+	for i := 1; i < len(pods); i++ {
+		pod := &pods[i]
+		db := database.NewReplicationManager(pod, r.ClientCmd, apiv1.UserOperator, operatorPass, mysql.PodFQDN(cr, pod))
+		equal, err := db.ExecutedGTIDSetEquals(ctx, executed)
+		if err != nil {
+			return false, errors.Wrapf(err, "compare executed GTIDs on %s", pod.Name)
+		}
+		if !equal {
+			logf.FromContext(ctx).Info("Waiting for async replication to catch up before switching to GR", "reference", ref.Name, "pod", pod.Name)
+			return false, nil
+		}
+	}
+
+	return true, nil
 }
 
 func (r *PerconaServerMySQLReconciler) reconcileDatabase(ctx context.Context, cr *apiv1.PerconaServerMySQL) error {
