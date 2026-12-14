@@ -600,6 +600,9 @@ func validateBinlogPurgeRequest(cr *apiv1.PerconaServerMySQL, requested map[nami
 	if cr.CompareVersion("1.4.0") < 0 {
 		return binlogPurgeRequest{}, errors.Errorf("binlog purge requires crVersion 1.4.0 or newer, current crVersion is %s", cr.Spec.CRVersion)
 	}
+	if cr.Spec.Backup == nil || cr.Spec.Backup.PiTR.BinlogServer == nil {
+		return binlogPurgeRequest{}, errors.New("spec.backup.pitr.binlogServer is not configured")
+	}
 
 	to, hasTo := requested[naming.AnnotationPurgeBinlogsTo]
 	before, hasBefore := requested[naming.AnnotationPurgeBinlogsBefore]
@@ -629,9 +632,6 @@ func validateBinlogPurgeRequest(cr *apiv1.PerconaServerMySQL, requested map[nami
 		return req, errors.New("no purge annotation is set")
 	}
 
-	if cr.Spec.Backup == nil || cr.Spec.Backup.PiTR.BinlogServer == nil {
-		return req, errors.New("spec.backup.pitr.binlogServer is not configured")
-	}
 	return req, nil
 }
 

@@ -62,6 +62,11 @@ func TestValidateBinlogPurgeRequest(t *testing.T) {
 			modify:      func(cr *apiv1.PerconaServerMySQL) { cr.Spec.Backup.PiTR.BinlogServer = nil },
 			expectedErr: "binlogServer is not configured",
 		},
+		"binlog server is not configured is reported before an invalid annotation": {
+			requested:   map[naming.AnnotationKey]string{to: "../binlog.000003"},
+			modify:      func(cr *apiv1.PerconaServerMySQL) { cr.Spec.Backup.PiTR.BinlogServer = nil },
+			expectedErr: "binlogServer is not configured",
+		},
 		"binlog name doesn't require s3 storage": {
 			requested: map[naming.AnnotationKey]string{to: "binlog.000003"},
 			modify:    func(cr *apiv1.PerconaServerMySQL) { cr.Spec.Backup.PiTR.BinlogServer.Storage.S3 = nil },
