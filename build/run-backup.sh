@@ -3,6 +3,8 @@
 set -e
 
 SIDECAR_PORT="6450"
+SIDECAR_USER="xtrabackup"
+SIDECAR_PASS_FILE="/etc/mysql/mysql-users-secret/${SIDECAR_USER}"
 
 log() {
 	echo "$(date -u +'%Y-%m-%dT%H:%M:%SZ') $*"
@@ -74,6 +76,10 @@ request_data() {
 	esac
 }
 
+sidecar_curl() {
+	printf 'user = "%s:%s"\n' "${SIDECAR_USER}" "$(json_escape "$(<"${SIDECAR_PASS_FILE}")")" | curl -K - "$@"
+}
+
 # json_escape takes a string and replaces `\` to `\\` and `"` to `\"` to make it safe to insert provided argument into a json string
 json_escape() {
 	escaped_backslash=${1//\\/\\\\}
@@ -83,11 +89,12 @@ json_escape() {
 
 request_backup() {
 	local sleep_duration=$1
+	local auth_retries=${2:-5}
 	local http_code
 
 	log "Trying to run backup ${BACKUP_NAME} on ${SRC_NODE}"
 	http_code=$(
-		curl -s -o /dev/null \
+		sidecar_curl -s -o /dev/null \
 			-d "$(request_data)" \
 			-H "Content-Type: application/json" \
 			-w "httpcode=%{http_code}" \
@@ -99,6 +106,9 @@ request_backup() {
 	fi
 	if [ "${http_code}" -eq 409 ]; then
 		log "Backup is already running on ${SRC_NODE}"
+	elif [ "${http_code}" -eq 401 ] && [ "${auth_retries}" -gt 0 ]; then
+		log "Sidecar on ${SRC_NODE} rejected the credentials"
+		auth_retries=$((auth_retries - 1))
 	else
 		log "Backup ${BACKUP_NAME} failed. Check logs to troubleshoot:"
 		log "kubectl logs ${SRC_NODE%%.*} xtrabackup"
@@ -110,14 +120,18 @@ request_backup() {
 	if [ "${sleep_duration}" -lt 600 ]; then
 		sleep_duration=$((sleep_duration * 2))
 	fi
-	request_backup "${sleep_duration}"
+	request_backup "${sleep_duration}" "${auth_retries}"
 }
 
 request_logs() {
-	curl -s http://"${SRC_NODE}":${SIDECAR_PORT}/logs/"${BACKUP_NAME}"
+	sidecar_curl -sf http://"${SRC_NODE}":${SIDECAR_PORT}/logs/"${BACKUP_NAME}"
 }
 
 main() {
+	if [ ! -r "${SIDECAR_PASS_FILE}" ]; then
+		log "ERROR: ${SIDECAR_PASS_FILE} is missing, cannot authenticate to the sidecar"
+		exit 1
+	fi
 	request_backup 10
 	request_logs || log "WARNING: Could not get logs from source node ${SRC_NODE}"
 
