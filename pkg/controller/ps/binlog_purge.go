@@ -188,16 +188,16 @@ func (r *PerconaServerMySQLReconciler) reconcileBinlogPurge(ctx context.Context,
 	}
 
 	if k8serrors.IsNotFound(err) {
+		// The cluster condition and Job cache may both lag behind their writes.
+		exists, err := r.binlogPurgeJobExists(ctx, cr)
+		if err != nil {
+			return err
+		}
+		if exists {
+			log.V(1).Info("Waiting for the purge job to appear in the cache")
+			return nil
+		}
 		if c := meta.FindStatusCondition(cr.Status.Conditions, apiv1.ConditionBinlogPurgeInProgress); c != nil && binlogPurgeJobMayExist(c.Reason) {
-			// The Job may have been created already and not be in the cache yet.
-			exists, err := r.binlogPurgeJobExists(ctx, cr)
-			if err != nil {
-				return err
-			}
-			if exists {
-				log.V(1).Info("Waiting for the purge job to appear in the cache")
-				return nil
-			}
 			if c.Reason == apiv1.BinlogPurgeReasonCanceling {
 				// The operator deleted the Job before the purge started.
 				return r.finishCanceledBinlogPurge(ctx, cr, jobName)
