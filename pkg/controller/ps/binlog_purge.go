@@ -207,9 +207,20 @@ func (r *PerconaServerMySQLReconciler) reconcileBinlogPurge(ctx context.Context,
 				"Binlog purge is canceled: the purge annotation was removed")
 		}
 
-		// The annotation can be changed while the binlog server is stopping.
+		// The annotation can be changed while the binlog server is stopping
+		// or after the user deleted a running purge Job.
 		req, err := validateBinlogPurgeRequest(cr, requested)
 		if err != nil {
+			// Finishing the purge starts the binlog server again, so a pod of
+			// a deleted purge Job, which may still be purging, must be gone first.
+			podsRunning, perr := r.binlogPurgePodsRunning(ctx, cr)
+			if perr != nil {
+				return perr
+			}
+			if podsRunning {
+				log.Info("Invalid purge request, waiting for pods of the previous purge job to terminate", "error", err.Error())
+				return nil
+			}
 			return r.finishBinlogPurge(ctx, cr, requested, outcomeInvalidRequest,
 				fmt.Sprintf("Invalid request to purge binary logs: %s", err))
 		}

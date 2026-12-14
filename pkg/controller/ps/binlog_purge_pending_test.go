@@ -297,6 +297,30 @@ func TestReconcileBinlogPurgePendingJob(t *testing.T) {
 		require.NotNil(t, cond)
 		assert.Equal(t, apiv1.BinlogPurgeReasonRunning, cond.Reason)
 	})
+
+	t.Run("invalid replacement request waits for pods of the deleted job", func(t *testing.T) {
+		cr := purgeClusterWithCondition(t, apiv1.BinlogPurgeReasonRunning)
+		cr.SetAnnotations(map[string]string{toKey: "../invalid"})
+		pod := runningPurgePod(cr, "purge-1")
+		r, cl := newPurgeReconciler(t, cr, pod)
+
+		// The binlog server stays stopped while the old helper may still be purging.
+		require.NoError(t, r.reconcileBinlogPurge(t.Context(), cr))
+		cond, annotations := purgeCondition(t, cl, cr)
+		require.NotNil(t, cond)
+		assert.Equal(t, metav1.ConditionTrue, cond.Status)
+		assert.Equal(t, apiv1.BinlogPurgeReasonRunning, cond.Reason)
+		assert.Contains(t, annotations, toKey)
+		assert.True(t, cr.BinlogPurgeInProgress())
+		assert.Empty(t, purgeEvents(r))
+
+		// Once the pod is gone, the invalid request is reported.
+		require.NoError(t, cl.Delete(t.Context(), pod))
+		require.NoError(t, r.reconcileBinlogPurge(t.Context(), cr))
+		assertPurgeFailed(t, r, cl, cr, apiv1.BinlogPurgeReasonInvalidRequest, eventBinlogPurgeInvalidRequest, "invalid binary log name")
+		_, annotations = purgeCondition(t, cl, cr)
+		assert.NotContains(t, annotations, toKey)
+	})
 }
 
 func TestBinlogPurgeJobState(t *testing.T) {
