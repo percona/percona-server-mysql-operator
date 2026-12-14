@@ -1680,16 +1680,13 @@ func (r *PerconaServerMySQLReconciler) reconcileReplication(ctx context.Context,
 		return nil
 	}
 
+	writable := hasWritablePrimary(primary)
 	if primaryNeedsWriteable(cr, primary) {
 		log.Info("Making primary writable", "primary", primary.Key.Hostname)
 		if err := orchestrator.SetWriteable(ctx, r.ClientCmd, pod, primary.Key.Hostname, int(primary.Key.Port)); err != nil {
 			return errors.Wrapf(err, "set %s writeable", primary.Key.Hostname)
 		}
-
-		log.Info("Labelling primary pod", "primary", primary.Alias)
-		if err := r.assignPrimaryLabel(ctx, &corev1.Pod{Name: primary.Alias, Namespace: cr.Namespace}); err != nil {
-			return errors.Wrap(err, "assign primary label")
-		}
+		writable = true
 	}
 
 	clusterInstances, err := orchestrator.Cluster(ctx, r.ClientCmd, pod, cluster)
@@ -1700,6 +1697,14 @@ func (r *PerconaServerMySQLReconciler) reconcileReplication(ctx context.Context,
 	mysqlPods, err := k8s.PodsByLabels(ctx, r.Client, mysql.MatchLabels(cr), cr.Namespace)
 	if err != nil {
 		return errors.Wrap(err, "get mysql pods")
+	}
+
+	// orchestrator's hooks label a promoted primary, but nothing labels a
+	// primary that restarted in place, e.g. with autoRecovery off
+	if writable && !inTakeover(primary) {
+		if err := r.ensurePrimaryLabel(ctx, mysqlPods, primary.Alias); err != nil {
+			return errors.Wrap(err, "ensure primary label")
+		}
 	}
 
 	r.discoverMissingInstances(ctx, cr, pod, clusterInstances, mysqlPods)

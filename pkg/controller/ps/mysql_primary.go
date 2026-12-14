@@ -124,6 +124,24 @@ func (r *PerconaServerMySQLReconciler) removePrimaryLabel(ctx context.Context, p
 	})
 }
 
+// ensurePrimaryLabel labels the pod named primary unless it already is. It never
+// removes the label from other pods: moving it is left to orchestrator's hooks.
+func (r *PerconaServerMySQLReconciler) ensurePrimaryLabel(ctx context.Context, pods []corev1.Pod, primary string) error {
+	for i := range pods {
+		if pods[i].Name != primary {
+			continue
+		}
+		if pods[i].Labels[naming.LabelMySQLPrimary] == "true" {
+			return nil
+		}
+
+		logf.FromContext(ctx).Info("Labelling primary pod", "primary", primary)
+		return r.assignPrimaryLabel(ctx, &pods[i])
+	}
+
+	return nil
+}
+
 // assignPrimaryLabel assigns the primary label to a pod
 func (r *PerconaServerMySQLReconciler) assignPrimaryLabel(ctx context.Context, pod *corev1.Pod) error {
 	return k8sretry.RetryOnConflict(k8sretry.DefaultRetry, func() error {
