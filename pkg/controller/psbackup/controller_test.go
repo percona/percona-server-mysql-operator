@@ -971,8 +971,8 @@ func TestRunningState(t *testing.T) {
 				Namespace: tt.cr.Namespace,
 			}
 			internalSecret := &corev1.Secret{
-				ObjectMeta: metav1.ObjectMeta{Name: tt.cluster.InternalSecretName(), Namespace: tt.cr.Namespace},
-				Data:       map[string][]byte{string(apiv1.UserXtraBackup): []byte("xtrabackup-pass")},
+				Name: tt.cluster.InternalSecretName(), Namespace: tt.cr.Namespace,
+				Data: map[string][]byte{string(apiv1.UserXtraBackup): []byte("xtrabackup-pass")},
 			}
 			cb := fake.NewClientBuilder().WithScheme(scheme).WithObjects(tt.cr, tt.cluster, job, pod, internalSecret).WithStatusSubresource(tt.cr, tt.cluster, job)
 
