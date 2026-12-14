@@ -1159,9 +1159,14 @@ const (
 
 	// ConditionBinlogPurgeInProgress reports the binlog purge requested with the
 	// percona.com/purge-binlogs-to or percona.com/purge-binlogs-before annotation.
-	// True means the purge is in progress (or waits for a restore to finish, reason WaitingForRestore).
-	// False means no purge is in progress: the reason and the message report
-	// the outcome of the last purge (e.g. PurgeSucceeded or PurgeFailed).
+	// It is True while the purge is in progress (or waits for a restore to finish,
+	// reason WaitingForRestore). Once the purge is finished, the outcome is reported
+	// in an event (e.g. BinlogPurgeSucceeded or BinlogPurgeFailed) and the condition
+	// is removed, unless the purge failed: then it is False with the failure reason
+	// (PurgeFailed, PurgePartiallyFailed or InvalidRequest) until the next purge
+	// starts. ObservedGeneration is the generation of the cluster when the condition
+	// was written. Annotations don't change the generation, so it identifies the
+	// spec the purge ran with, not the purge request.
 	ConditionBinlogPurgeInProgress string = "BinlogPurgeInProgress"
 
 	// Deprecated, preserved only for backward compatibility
@@ -1186,15 +1191,12 @@ const (
 	BinlogPurgeReasonPending = "PurgeJobPending"
 	// BinlogPurgeReasonCanceling means that the purge annotation was removed
 	// before the purge started, and the operator is deleting the purge Job.
-	BinlogPurgeReasonCanceling      = "Canceling"
-	BinlogPurgeReasonSucceeded      = "PurgeSucceeded"
-	BinlogPurgeReasonNothingToPurge = "NothingToPurge"
-	BinlogPurgeReasonFailed         = "PurgeFailed"
+	BinlogPurgeReasonCanceling = "Canceling"
+	BinlogPurgeReasonFailed    = "PurgeFailed"
 	// BinlogPurgeReasonPartiallyFailed means that binlog_server failed to delete
 	// some of the binary logs. Deleted binary logs can't be restored.
 	BinlogPurgeReasonPartiallyFailed = "PurgePartiallyFailed"
 	BinlogPurgeReasonInvalidRequest  = "InvalidRequest"
-	BinlogPurgeReasonCanceled        = "Canceled"
 )
 
 // PerconaServerMySQL is the Schema for the perconaservermysqls API

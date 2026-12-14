@@ -134,7 +134,6 @@ func TestBinlogPurgeInProgress(t *testing.T) {
 		"waiting for restore": {status: metav1.ConditionTrue, reason: apiv1.BinlogPurgeReasonWaitingForRestore, waiting: true},
 		"stopping":            {status: metav1.ConditionTrue, reason: apiv1.BinlogPurgeReasonStopping, inProgress: true},
 		"running":             {status: metav1.ConditionTrue, reason: apiv1.BinlogPurgeReasonRunning, inProgress: true},
-		"succeeded":           {status: metav1.ConditionFalse, reason: apiv1.BinlogPurgeReasonSucceeded},
 		"failed":              {status: metav1.ConditionFalse, reason: apiv1.BinlogPurgeReasonFailed},
 	}
 
@@ -258,9 +257,7 @@ func TestReconcileBinlogPurgeRestoreLease(t *testing.T) {
 
 		require.NoError(t, r.reconcileBinlogPurge(t.Context(), cr))
 
-		cond := purgeCondition(t, cl, cr)
-		require.NotNil(t, cond)
-		assert.Equal(t, metav1.ConditionFalse, cond.Status)
-		assert.Equal(t, apiv1.BinlogPurgeReasonCanceled, cond.Reason)
+		assert.Nil(t, purgeCondition(t, cl, cr))
+		assert.Contains(t, purgeEvents(r), "Warning BinlogPurgeCanceled Binlog purge is canceled: the purge annotation was removed")
 	})
 }

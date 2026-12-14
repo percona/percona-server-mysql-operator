@@ -136,11 +136,8 @@ func TestReconcileBinlogPurgeJobCreateError(t *testing.T) {
 
 		require.NoError(t, r.reconcileBinlogPurge(t.Context(), cr))
 
-		cond, annotations := purgeCondition(t, cl, cr)
-		require.NotNil(t, cond)
-		assert.Equal(t, metav1.ConditionFalse, cond.Status)
-		assert.Equal(t, apiv1.BinlogPurgeReasonFailed, cond.Reason)
-		assert.Contains(t, cond.Message, "Failed to create purge job")
+		assertPurgeFailed(t, r, cl, cr, apiv1.BinlogPurgeReasonFailed, eventBinlogPurgeFailed, "Failed to create purge job")
+		_, annotations := purgeCondition(t, cl, cr)
 		assert.NotContains(t, annotations, toKey)
 		assert.False(t, purgeJobExists(t, cl, cr))
 	})

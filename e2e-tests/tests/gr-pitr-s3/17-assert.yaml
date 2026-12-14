@@ -7,6 +7,8 @@ collectors:
   - type: command
     command: kubectl get ps gr-pitr-s3 -n "${NAMESPACE}" -o yaml
   - type: command
+    command: kubectl get events -n "${NAMESPACE}" --field-selector involvedObject.name=gr-pitr-s3
+  - type: command
     command: kubectl get jobs,pods -n "${NAMESPACE}" -o wide
   - type: command
     command: kubectl logs job/gr-pitr-s3-binlog-purger -n "${NAMESPACE}" --all-containers
@@ -28,11 +30,10 @@ commands:
       # sh implementations (e.g. macOS) expand escape sequences like \n in echo.
       cr=$(kubectl -n "${NAMESPACE}" get ps "${cluster_name}" -o json)
 
-      # The purge succeeded and is reported in the BinlogPurgeInProgress condition.
-      printf '%s\n' "${cr}" | jq -e '.status.conditions[] | select(.type == "BinlogPurgeInProgress") | select(.status == "False" and .reason == "PurgeSucceeded")'
-      message=$(printf '%s\n' "${cr}" | jq -r '.status.conditions[] | select(.type == "BinlogPurgeInProgress") | .message')
-      printf '%s\n' "${message}" | grep -F "${up_to}"
-      printf '%s\n' "${message}" | grep -F "before ${next}"
+      # The purge is finished: the condition is removed and the result is reported in an event.
+      printf '%s\n' "${cr}" | jq -e '[.status.conditions[]? | select(.type == "BinlogPurgeInProgress")] | length == 0'
+      events=$(kubectl -n "${NAMESPACE}" get events --field-selector "involvedObject.name=${cluster_name},reason=BinlogPurgeSucceeded" -o json)
+      printf '%s\n' "${events}" | jq -e --arg upTo "${up_to}" --arg next "${next}" '[.items[] | select(.type == "Normal" and (.message | contains($upTo) and contains("before " + $next)))] | length > 0'
 
       # The annotation is consumed.
       printf '%s\n' "${cr}" | jq -e '.metadata.annotations["percona.com/purge-binlogs-to"] == null'

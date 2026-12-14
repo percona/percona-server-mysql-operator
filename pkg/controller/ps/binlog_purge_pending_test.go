@@ -1,6 +1,8 @@
 package ps
 
 import (
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -71,6 +73,67 @@ func purgeCondition(t *testing.T, cl client.Client, cr *apiv1.PerconaServerMySQL
 	actual := new(apiv1.PerconaServerMySQL)
 	require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(cr), actual))
 	return meta.FindStatusCondition(actual.Status.Conditions, apiv1.ConditionBinlogPurgeInProgress), actual.GetAnnotations()
+}
+
+// purgeEvents returns the events recorded by the reconciler since the last call.
+func purgeEvents(r *PerconaServerMySQLReconciler) []string {
+	recorder := r.Recorder.(*record.FakeRecorder)
+	var events []string
+	for {
+		select {
+		case e := <-recorder.Events:
+			events = append(events, e)
+		default:
+			return events
+		}
+	}
+}
+
+// assertPurgeFinished asserts that the purge is finished: the condition is removed
+// and the outcome is reported in an event, e.g. "Normal BinlogPurgeSucceeded".
+func assertPurgeFinished(t *testing.T, r *PerconaServerMySQLReconciler, cl client.Client, cr *apiv1.PerconaServerMySQL, event, msg string) {
+	t.Helper()
+	cond, _ := purgeCondition(t, cl, cr)
+	assert.Nil(t, cond, "the condition must be removed once the purge is finished")
+	assert.False(t, cr.BinlogPurgeInProgress())
+	events := purgeEvents(r)
+	assert.True(t, slices.ContainsFunc(events, func(e string) bool {
+		return strings.HasPrefix(e, event+" ") && strings.Contains(e, msg)
+	}), "event %q with message %q not found in %v", event, msg, events)
+}
+
+// assertPurgeFailed asserts that the purge failed: the condition is False with
+// the failure reason and the generation of the cluster, and the failure is
+// reported in a Warning event.
+func assertPurgeFailed(t *testing.T, r *PerconaServerMySQLReconciler, cl client.Client, cr *apiv1.PerconaServerMySQL, reason, event, msg string) {
+	t.Helper()
+	cond, _ := purgeCondition(t, cl, cr)
+	require.NotNil(t, cond, "the condition must stay once the purge failed")
+	assert.Equal(t, metav1.ConditionFalse, cond.Status)
+	assert.Equal(t, reason, cond.Reason)
+	assert.Contains(t, cond.Message, msg)
+	assert.Equal(t, cr.Generation, cond.ObservedGeneration)
+	assert.False(t, cr.BinlogPurgeInProgress(), "a failed purge must not keep the binlog server stopped")
+	events := purgeEvents(r)
+	assert.True(t, slices.ContainsFunc(events, func(e string) bool {
+		return strings.HasPrefix(e, "Warning "+event+" ") && strings.Contains(e, msg)
+	}), "event %q with message %q not found in %v", event, msg, events)
+}
+
+func TestFinishBinlogPurgeCondition(t *testing.T) {
+	cr := purgeClusterWithCondition(t, apiv1.BinlogPurgeReasonRunning)
+	cr.Generation = 7
+	r, cl := newPurgeReconciler(t, cr)
+
+	// A failure is kept in the condition with the generation of the cluster.
+	require.NoError(t, r.finishBinlogPurge(t.Context(), cr, nil, outcomeFailed, "binlog_server failed"))
+	assertPurgeFailed(t, r, cl, cr, apiv1.BinlogPurgeReasonFailed, eventBinlogPurgeFailed, "binlog_server failed")
+	cond, _ := purgeCondition(t, cl, cr)
+	assert.Equal(t, int64(7), cond.ObservedGeneration)
+
+	// The next successful purge removes it.
+	require.NoError(t, r.finishBinlogPurge(t.Context(), cr, nil, outcomeSucceeded, "purged"))
+	assertPurgeFinished(t, r, cl, cr, "Normal "+eventBinlogPurgeSucceeded, "purged")
 }
 
 func purgeJobExists(t *testing.T, cl client.Client, cr *apiv1.PerconaServerMySQL) bool {
@@ -145,12 +208,7 @@ func TestReconcileBinlogPurgePendingJob(t *testing.T) {
 		// Once the pod is gone, the purge is canceled.
 		require.NoError(t, cl.Delete(t.Context(), pod))
 		require.NoError(t, r.reconcileBinlogPurge(t.Context(), cr))
-		cond, _ = purgeCondition(t, cl, cr)
-		require.NotNil(t, cond)
-		assert.Equal(t, metav1.ConditionFalse, cond.Status)
-		assert.Equal(t, apiv1.BinlogPurgeReasonCanceled, cond.Reason)
-		assert.Contains(t, cond.Message, "No binary logs were purged")
-		assert.False(t, cr.BinlogPurgeInProgress())
+		assertPurgeFinished(t, r, cl, cr, "Warning BinlogPurgeCanceled", "No binary logs were purged")
 	})
 
 	t.Run("removing the annotation doesn't interrupt a running purge", func(t *testing.T) {
@@ -175,10 +233,7 @@ func TestReconcileBinlogPurgePendingJob(t *testing.T) {
 
 		require.NoError(t, r.reconcileBinlogPurge(t.Context(), cr))
 
-		cond, _ := purgeCondition(t, cl, cr)
-		require.NotNil(t, cond)
-		assert.Equal(t, metav1.ConditionFalse, cond.Status)
-		assert.Equal(t, apiv1.BinlogPurgeReasonSucceeded, cond.Reason)
+		assertPurgeFinished(t, r, cl, cr, "Normal BinlogPurgeSucceeded", "")
 	})
 
 	t.Run("failed job waits for its pod to terminate", func(t *testing.T) {
@@ -197,10 +252,8 @@ func TestReconcileBinlogPurgePendingJob(t *testing.T) {
 		require.NoError(t, cl.Status().Update(t.Context(), pod))
 
 		require.NoError(t, r.reconcileBinlogPurge(t.Context(), cr))
-		cond, annotations = purgeCondition(t, cl, cr)
-		require.NotNil(t, cond)
-		assert.Equal(t, metav1.ConditionFalse, cond.Status)
-		assert.Equal(t, apiv1.BinlogPurgeReasonFailed, cond.Reason)
+		assertPurgeFailed(t, r, cl, cr, apiv1.BinlogPurgeReasonFailed, eventBinlogPurgeFailed, "")
+		_, annotations = purgeCondition(t, cl, cr)
 		assert.NotContains(t, annotations, toKey)
 	})
 
@@ -218,10 +271,7 @@ func TestReconcileBinlogPurgePendingJob(t *testing.T) {
 		require.NoError(t, cl.Delete(t.Context(), pod))
 
 		require.NoError(t, r.reconcileBinlogPurge(t.Context(), cr))
-		cond, _ = purgeCondition(t, cl, cr)
-		require.NotNil(t, cond)
-		assert.Equal(t, apiv1.BinlogPurgeReasonCanceled, cond.Reason)
-		assert.Contains(t, cond.Message, "was deleted before it finished")
+		assertPurgeFinished(t, r, cl, cr, "Warning BinlogPurgeCanceled", "was deleted before it finished")
 	})
 
 	t.Run("job missing only in the cache is not treated as deleted", func(t *testing.T) {
