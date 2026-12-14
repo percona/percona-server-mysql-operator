@@ -1169,7 +1169,7 @@ func (r *PerconaServerMySQLReconciler) teardownAsync(
 	return true, nil
 }
 
-// checkAsyncReplicasSynced returns true if all replicas of an async cluster have the same GTID executed.
+// checkAsyncReplicasSynced fences writes and checks that all members have the same executed GTIDs.
 func (r *PerconaServerMySQLReconciler) checkAsyncReplicasSynced(
 	ctx context.Context,
 	cr *apiv1.PerconaServerMySQL,
@@ -1203,6 +1203,21 @@ func (r *PerconaServerMySQLReconciler) checkAsyncReplicasSynced(
 		}
 		if !equal {
 			logf.FromContext(ctx).Info("Waiting for async replication to catch up before switching to GR", "reference", ref.Name, "pod", pod.Name)
+			return false, nil
+		}
+	}
+
+	// A mysqld restart can clear SET GLOBAL. Recheck every member before
+	// stopping any replication channel, once the GTID sets match.
+	for i := range pods {
+		pod := &pods[i]
+		admin := database.NewAdminManager(pod, r.ClientCmd, apiv1.UserOperator, operatorPass, mysql.PodFQDN(cr, pod))
+		readOnly, err := admin.GetGlobalVariable(ctx, "super_read_only")
+		if err != nil {
+			return false, errors.Wrapf(err, "check super_read_only on %s", pod.Name)
+		}
+		if readOnly != "1" {
+			logf.FromContext(ctx).Info("Retrying switch to GR because super_read_only is no longer enabled", "pod", pod.Name)
 			return false, nil
 		}
 	}

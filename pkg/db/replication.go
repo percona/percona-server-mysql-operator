@@ -100,17 +100,16 @@ func (m *ReplicationDBManager) ChangeReplicationSource(ctx context.Context, host
 	return nil
 }
 
-// ExecutedGTIDSet reads the reference set for an async-to-GR switch. Require
-// the write fence to still be in place in case mysqld restarted.
+// ExecutedGTIDSet returns the GTIDs executed on this instance.
 func (m *ReplicationDBManager) ExecutedGTIDSet(ctx context.Context) (string, error) {
 	var out, stderr bytes.Buffer
-	const query = "SELECT @@GLOBAL.gtid_executed WHERE @@GLOBAL.super_read_only"
+	const query = "SELECT @@GLOBAL.gtid_executed"
 	// --raw preserves newlines between UUIDs instead of escaping them as \n.
 	if err := m.db.execWithArgs(ctx, query, &out, &stderr, "--skip-column-names", "--raw"); err != nil {
 		return "", err
 	}
 	if out.Len() == 0 {
-		return "", errors.New("expected a super_read_only instance")
+		return "", sql.ErrNoRows
 	}
 	return strings.TrimSpace(out.String()), nil
 }
@@ -119,7 +118,7 @@ func (m *ReplicationDBManager) ExecutedGTIDSet(ctx context.Context) (string, err
 // depending on UUID order. A hex literal safely carries the other pod's GTIDs.
 func (m *ReplicationDBManager) ExecutedGTIDSetEquals(ctx context.Context, set string) (bool, error) {
 	var out, stderr bytes.Buffer
-	query := fmt.Sprintf("SET @ref = X'%x'; SELECT GTID_SUBSET(@ref, @@GLOBAL.gtid_executed) AND GTID_SUBSET(@@GLOBAL.gtid_executed, @ref) WHERE @@GLOBAL.super_read_only", set)
+	query := fmt.Sprintf("SET @ref = X'%x'; SELECT GTID_SUBSET(@ref, @@GLOBAL.gtid_executed) AND GTID_SUBSET(@@GLOBAL.gtid_executed, @ref)", set)
 	if err := m.db.execValues(ctx, query, &out, &stderr); err != nil {
 		return false, err
 	}
@@ -129,7 +128,7 @@ func (m *ReplicationDBManager) ExecutedGTIDSetEquals(ctx context.Context, set st
 	case "0":
 		return false, nil
 	default:
-		return false, errors.New("expected a GTID comparison from a super_read_only instance")
+		return false, errors.Errorf("unexpected GTID comparison result: %q", out.String())
 	}
 }
 

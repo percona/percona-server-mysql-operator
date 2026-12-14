@@ -248,10 +248,10 @@ func TestReconcileClusterTypeChange(t *testing.T) {
 			fc := &fakeClient{}
 			fc.scripts = append(fc.scripts, fence...)
 			cmd := mysqlCmd("pass", hosts[0], "")
-			cmd = append(cmd[:len(cmd)-2], "--skip-column-names", "--raw", "-e", "SELECT @@GLOBAL.gtid_executed WHERE @@GLOBAL.super_read_only")
+			cmd = append(cmd[:len(cmd)-2], "--skip-column-names", "--raw", "-e", "SELECT @@GLOBAL.gtid_executed")
 			fc.scripts = append(fc.scripts, fakeClientScript{cmd: cmd, stdout: []byte(set + "\n")})
 			for i, match := range matches {
-				query := fmt.Sprintf("SET @ref = X'%x'; SELECT GTID_SUBSET(@ref, @@GLOBAL.gtid_executed) AND GTID_SUBSET(@@GLOBAL.gtid_executed, @ref) WHERE @@GLOBAL.super_read_only", set)
+				query := fmt.Sprintf("SET @ref = X'%x'; SELECT GTID_SUBSET(@ref, @@GLOBAL.gtid_executed) AND GTID_SUBSET(@@GLOBAL.gtid_executed, @ref)", set)
 				cmd := mysqlCmd("pass", hosts[i+1], "")
 				cmd = append(cmd[:len(cmd)-2], "--skip-column-names", "-e", query)
 				fc.scripts = append(fc.scripts, fakeClientScript{cmd: cmd, stdout: []byte(match + "\n")})
@@ -279,7 +279,25 @@ func TestReconcileClusterTypeChange(t *testing.T) {
 		require.Equal(t, len(fc.scripts), fc.execCount)
 		require.Equal(t, apiv1.ClusterTypeAsync, cr.Status.ClusterType)
 
-		fc = check(caughtUp, "1", "1")
+		checkReadOnly := func(values ...string) *fakeClient {
+			fc := check(caughtUp, "1", "1")
+			for i, value := range values {
+				cmd := mysqlCmd("pass", hosts[i], "")
+				cmd = append(cmd[:len(cmd)-2], "--skip-column-names", "-e", "SELECT @@GLOBAL.super_read_only")
+				fc.scripts = append(fc.scripts, fakeClientScript{cmd: cmd, stdout: []byte(value + "\n")})
+			}
+			return fc
+		}
+
+		// GTIDs match, but mysql-1 restarted and is writable again.
+		fc = checkReadOnly("1", "0")
+		r.ClientCmd = fc
+		require.NoError(t, r.reconcileClusterTypeChange(t.Context(), cr))
+		require.Equal(t, len(fc.scripts), fc.execCount)
+		require.Equal(t, apiv1.ClusterTypeAsync, cr.Status.ClusterType)
+		require.NoError(t, cli.Get(t.Context(), client.ObjectKeyFromObject(sts), &appsv1.StatefulSet{}))
+
+		fc = checkReadOnly("1", "1", "1")
 		fc.disableCheck = true
 		replica := fakeClientScript{stdout: []byte("conn_state\tapplier_state\thost\nON\tON\tmysql-1\n")}
 		// Each replica needs a status query, STOP, RESET. The primary has no channel.
