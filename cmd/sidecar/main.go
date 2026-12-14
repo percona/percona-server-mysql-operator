@@ -24,10 +24,10 @@ func startServer() *http.Server {
 	mux.HandleFunc("/health/", func(w http.ResponseWriter, req *http.Request) {
 		fmt.Fprintf(w, "OK")
 	})
-	mux.Handle("/backup/", handler.Backup())
-	mux.HandleFunc("/backup/checkpoint-info", handler.GetBackupInfoFunc) // Deprecated: use /backup/info instead
-	mux.HandleFunc("/backup/info", handler.GetBackupInfoFunc)
-	mux.HandleFunc("/logs/", handler.LogsHandlerFunc)
+	mux.Handle("/backup/", handler.RequireBackupAuth(handler.Backup()))
+	mux.Handle("/backup/checkpoint-info", handler.RequireBackupAuth(http.HandlerFunc(handler.GetBackupInfoFunc))) // Deprecated: use /backup/info instead
+	mux.Handle("/backup/info", handler.RequireBackupAuth(http.HandlerFunc(handler.GetBackupInfoFunc)))
+	mux.Handle("/logs/", handler.RequireBackupAuth(http.HandlerFunc(handler.LogsHandlerFunc)))
 	mux.Handle("/failover/stream", handler.FailoverStream())
 
 	srv := &http.Server{

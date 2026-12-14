@@ -970,13 +970,18 @@ func TestRunningState(t *testing.T) {
 				Name:      "ps-cluster1-mysql-0",
 				Namespace: tt.cr.Namespace,
 			}
-			cb := fake.NewClientBuilder().WithScheme(scheme).WithObjects(tt.cr, tt.cluster, job, pod).WithStatusSubresource(tt.cr, tt.cluster, job)
+			internalSecret := &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: tt.cluster.InternalSecretName(), Namespace: tt.cr.Namespace},
+				Data:       map[string][]byte{string(apiv1.UserXtraBackup): []byte("xtrabackup-pass")},
+			}
+			cb := fake.NewClientBuilder().WithScheme(scheme).WithObjects(tt.cr, tt.cluster, job, pod, internalSecret).WithStatusSubresource(tt.cr, tt.cluster, job)
 
 			r := PerconaServerMySQLBackupReconciler{
 				Client:        cb.Build(),
 				Scheme:        scheme,
 				ServerVersion: &platform.ServerVersion{Platform: platform.Kubernetes},
-				NewSidecarClient: func(srcNode string) xtrabackup.SidecarClient {
+				NewSidecarClient: func(srcNode, password string) xtrabackup.SidecarClient {
+					assert.Equal(t, "xtrabackup-pass", password)
 					return tt.sidecarClient
 				},
 			}

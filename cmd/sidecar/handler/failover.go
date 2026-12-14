@@ -3,7 +3,6 @@ package handler
 import (
 	"archive/tar"
 	"bufio"
-	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -165,20 +164,7 @@ func (h *FailoverHandler) copyFirstBinlogToTar(logName string, position int64, w
 }
 
 func (h *FailoverHandler) authorized(req *http.Request) (bool, error) {
-	want, err := h.Password()
-	if err != nil {
-		return false, err
-	}
-	if want == "" {
-		return false, errors.New("the operator password is empty")
-	}
-
-	user, pass, ok := req.BasicAuth()
-	if !ok || user != string(apiv1.UserOperator) {
-		return false, nil
-	}
-
-	return subtle.ConstantTimeCompare([]byte(pass), []byte(want)) == 1, nil
+	return checkBasicAuth(req, apiv1.UserOperator, h.Password)
 }
 
 func (h *FailoverHandler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
