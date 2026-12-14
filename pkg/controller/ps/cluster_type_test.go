@@ -49,6 +49,7 @@ func mysqlStsWithClusterType(cr *apiv1.PerconaServerMySQL, clusterType apiv1.Clu
 		Name:      mysql.Name(cr),
 		Namespace: cr.Namespace,
 		Spec: appsv1.StatefulSetSpec{
+			Replicas: new(cr.MySQLSpec().Size),
 			Template: corev1.PodTemplateSpec{
 				Spec: corev1.PodSpec{
 					Containers: []corev1.Container{
@@ -181,6 +182,51 @@ func TestReconcileClusterTypeChange(t *testing.T) {
 		require.NoError(t, r.reconcileClusterTypeChange(t.Context(), cr))
 		assert.Equal(t, apiv1.ClusterTypeAsync, cr.Status.ClusterType)
 		require.NoError(t, cli.Get(t.Context(), client.ObjectKeyFromObject(sts), &appsv1.StatefulSet{}))
+	})
+
+	t.Run("a smaller GR target cannot hide a missing async member", func(t *testing.T) {
+		cr := clusterTypeCR("cluster1", "ns", apiv1.ClusterTypeGR)
+		cr.Status.ClusterType = apiv1.ClusterTypeAsync
+		cr.Status.State = apiv1.StateReady
+		sts := mysqlStsWithClusterType(cr, apiv1.ClusterTypeAsync)
+		sts.Spec.Replicas = new(int32(4))
+		cli := fake.NewClientBuilder().WithScheme(newScheme(t)).
+			WithObjects(cr, sts, mysqlPod(cr, 0, true), mysqlPod(cr, 1, true), mysqlPod(cr, 2, true)).
+			WithStatusSubresource(cr).Build()
+		r := &PerconaServerMySQLReconciler{Client: cli}
+
+		require.NoError(t, r.reconcileClusterTypeChange(t.Context(), cr))
+		require.Equal(t, apiv1.ClusterTypeAsync, cr.Status.ClusterType)
+		require.NoError(t, cli.Get(t.Context(), client.ObjectKeyFromObject(sts), &appsv1.StatefulSet{}))
+	})
+
+	t.Run("switches two async members to three GR members without waiting for a third async pod", func(t *testing.T) {
+		cr := clusterTypeCR("cluster1", "ns", apiv1.ClusterTypeGR)
+		cr.Status.ClusterType = apiv1.ClusterTypeAsync
+		cr.Status.State = apiv1.StateReady
+		sts := mysqlStsWithClusterType(cr, apiv1.ClusterTypeAsync)
+		sts.Spec.Replicas = new(int32(2))
+		secret := &corev1.Secret{
+			Name:      cr.InternalSecretName(),
+			Namespace: cr.Namespace,
+			Data:      map[string][]byte{string(apiv1.UserOperator): []byte("pass")},
+		}
+		cli := fake.NewClientBuilder().WithScheme(newScheme(t)).
+			WithObjects(cr, sts, secret, mysqlPod(cr, 0, true), mysqlPod(cr, 1, true)).WithStatusSubresource(cr).Build()
+		fc := &fakeClient{disableCheck: true, scripts: []fakeClientScript{
+			{}, {}, // Fence both async members.
+			{stdout: []byte("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa:1-10\n")}, {stdout: []byte("1\n")},
+			{stdout: []byte("1\n")}, {stdout: []byte("1\n")}, // Both remain read-only.
+			{}, // Primary has no replication channel.
+			{stdout: []byte("conn_state\tapplier_state\thost\nON\tON\tmysql-0\n")}, {}, {}, // Stop and reset the replica.
+		}}
+		r := &PerconaServerMySQLReconciler{Client: cli, ClientCmd: fc}
+
+		require.NoError(t, r.reconcileClusterTypeChange(t.Context(), cr))
+		require.Equal(t, apiv1.ClusterTypeGR, cr.Status.ClusterType)
+		require.Equal(t, int32(3), cr.MySQLSpec().Size)
+		require.Equal(t, len(fc.scripts), fc.execCount)
+		require.True(t, k8serrors.IsNotFound(cli.Get(t.Context(), client.ObjectKeyFromObject(sts), &appsv1.StatefulSet{})))
 	})
 
 	t.Run("removes orchestrator before tearing down async replication", func(t *testing.T) {

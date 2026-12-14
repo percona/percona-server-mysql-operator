@@ -1117,14 +1117,25 @@ func (r *PerconaServerMySQLReconciler) teardownAsync(
 	cr = cr.DeepCopy()
 	cr.Spec.MySQL.ClusterType = apiv1.ClusterTypeAsync
 
+	// A switch can also resize the cluster. The requested size applies to the
+	// new GR StatefulSet, so wait for all members of the existing async one.
+	sts := &appsv1.StatefulSet{}
+	if err := r.Get(ctx, client.ObjectKey{Namespace: cr.Namespace, Name: mysql.Name(cr)}, sts); err != nil {
+		return false, errors.Wrap(err, "get async MySQL StatefulSet")
+	}
+	if sts.Spec.Replicas == nil || !sts.DeletionTimestamp.IsZero() {
+		return false, nil
+	}
+	expected := int(*sts.Spec.Replicas)
+
 	pods, err := k8s.PodsByLabels(ctx, r.Client, mysql.MatchLabels(cr), cr.Namespace)
 	if err != nil {
 		return false, errors.Wrap(err, "get pods")
 	}
 
 	log := logf.FromContext(ctx)
-	if len(pods) == 0 || len(pods) != int(cr.MySQLSpec().Size) {
-		log.Info("Waiting for all MySQL pods before switching to GR", "pods", len(pods), "expected", cr.MySQLSpec().Size)
+	if len(pods) == 0 || len(pods) != expected {
+		log.Info("Waiting for all MySQL pods before switching to GR", "pods", len(pods), "expected", expected)
 		return false, nil
 	}
 	for i := range pods {
