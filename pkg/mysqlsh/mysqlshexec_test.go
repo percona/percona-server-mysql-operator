@@ -1,22 +1,48 @@
 package mysqlsh
 
 import (
+	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestCreateReplicaClusterCmd(t *testing.T) {
-	cmd := createReplicaClusterCmd("clusterset:p%40ss@cluster1-host", "34.93.71.0", 3306, "pscluster2", "clone")
-
-	for _, want := range []string{
-		"shell.options['dba.connectivityChecks'] = false;",
-		"var target = mysql.getClassicSession('clusterset:p%40ss@34.93.71.0:3306');",
-		"throw new Error('34.93.71.0:3306 advertises ' + reportHost + ' but has not set group_replication_local_address yet');",
-		"var opts = {recoveryMethod: 'clone', manualStartOnBoot: true};",
-		"dba.getCluster().getClusterSet().createReplicaCluster('34.93.71.0:3306', 'pscluster2', opts);",
-	} {
-		assert.Contains(t, cmd, want)
+	tests := map[string]struct {
+		uri           string
+		wantTargetURI string
+	}{
+		"credentials from the session URI": {
+			uri:           "clusterset:p%40ss@cluster1-host",
+			wantTargetURI: "clusterset:p%40ss@34.93.71.0:3306",
+		},
+		"an @ in the password is percent-encoded, so the last @ splits off the host": {
+			uri:           "clusterset:a%40b%40c@cluster1-host:3306",
+			wantTargetURI: "clusterset:a%40b%40c@34.93.71.0:3306",
+		},
+		"URI without credentials": {
+			uri:           "cluster1-host",
+			wantTargetURI: "34.93.71.0:3306",
+		},
 	}
-	assert.NotContains(t, cmd, "%!", "fmt verb mismatch in script template")
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			cmd := createReplicaClusterCmd(tt.uri, "34.93.71.0", 3306, "pscluster2", "clone")
+
+			firstLine, _, ok := strings.Cut(cmd, "\n")
+			require.True(t, ok)
+			var params map[string]string
+			require.NoError(t, json.Unmarshal([]byte(strings.TrimSuffix(strings.TrimPrefix(firstLine, "var params = "), ";")), &params))
+
+			assert.Equal(t, map[string]string{
+				"target":         "34.93.71.0:3306",
+				"targetURI":      tt.wantTargetURI,
+				"clusterName":    "pscluster2",
+				"recoveryMethod": "clone",
+			}, params)
+		})
+	}
 }
