@@ -153,6 +153,7 @@ func buildFakeClient(t *testing.T, objs ...runtime.Object) client.Client {
 func reconciler(cl client.Client) *PerconaServerMySQLRestoreReconciler {
 	return &PerconaServerMySQLRestoreReconciler{
 		Client:           cl,
+		APIReader:        cl,
 		Scheme:           cl.Scheme(),
 		NewStorageClient: fakestorage.NewFakeClient,
 	}

@@ -63,24 +63,17 @@ type PerconaServerMySQLRestoreReconciler struct {
 	ClientCmd        clientcmd.Client
 	NewStorageClient storage.NewClientFunc
 	// APIReader reads directly from the API server, bypassing the cache.
-	// It is used where a stale read is unsafe. Defaults to Client if nil.
+	// It is used where a stale read is unsafe and must be set.
 	APIReader client.Reader
 
 	sm sync.Map
-}
-
-func (r *PerconaServerMySQLRestoreReconciler) apiReader() client.Reader {
-	if r.APIReader != nil {
-		return r.APIReader
-	}
-	return r.Client
 }
 
 // binlogPurgeInProgress reports whether the binlog server of the cluster is
 // stopped for a binlog purge, reading the cluster directly from the API server.
 func (r *PerconaServerMySQLRestoreReconciler) binlogPurgeInProgress(ctx context.Context, cluster *apiv1.PerconaServerMySQL) (bool, error) {
 	actual := new(apiv1.PerconaServerMySQL)
-	if err := r.apiReader().Get(ctx, client.ObjectKeyFromObject(cluster), actual); err != nil {
+	if err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(cluster), actual); err != nil {
 		return false, errors.Wrapf(err, "get cluster %s", cluster.Name)
 	}
 	return actual.BinlogPurgeInProgress(), nil

@@ -74,7 +74,7 @@ type PerconaServerMySQLReconciler struct {
 	ClientCmd     clientcmd.Client
 	Crons         CronRegistry
 	// APIReader reads directly from the API server, bypassing the cache.
-	// It is used where a stale read is unsafe. Defaults to Client if nil.
+	// It is used where a stale read is unsafe and must be set.
 	APIReader client.Reader
 
 	CertWaitPoll    time.Duration

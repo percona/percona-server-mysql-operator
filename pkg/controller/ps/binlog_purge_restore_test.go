@@ -173,7 +173,7 @@ func TestReconcileBinlogPurgeRestoreLease(t *testing.T) {
 		cr := binlogPurgeTestCluster(t)
 		objects := append(binlogServerObjects(cr), cr, restoreLease(cr, "restore1"), testRestore(cr, "restore1", apiv1.RestoreRunning))
 		cl := fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(objects...).WithStatusSubresource(cr).Build()
-		r := &PerconaServerMySQLReconciler{Client: cl, Scheme: cl.Scheme(), Recorder: record.NewFakeRecorder(10)}
+		r := &PerconaServerMySQLReconciler{Client: cl, APIReader: cl, Scheme: cl.Scheme(), Recorder: record.NewFakeRecorder(10)}
 
 		require.NoError(t, r.reconcileBinlogPurge(t.Context(), cr))
 
@@ -191,7 +191,7 @@ func TestReconcileBinlogPurgeRestoreLease(t *testing.T) {
 		cr := binlogPurgeTestCluster(t)
 		objects := append(binlogServerObjects(cr), cr, restoreLease(cr, "deleted-restore"))
 		cl := fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(objects...).WithStatusSubresource(cr).Build()
-		r := &PerconaServerMySQLReconciler{Client: cl, Scheme: cl.Scheme(), Recorder: record.NewFakeRecorder(10)}
+		r := &PerconaServerMySQLReconciler{Client: cl, APIReader: cl, Scheme: cl.Scheme(), Recorder: record.NewFakeRecorder(10)}
 
 		require.NoError(t, r.reconcileBinlogPurge(t.Context(), cr))
 
@@ -250,7 +250,7 @@ func TestReconcileBinlogPurgeRestoreLease(t *testing.T) {
 			Reason: apiv1.BinlogPurgeReasonWaitingForRestore,
 		})
 		cl := fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(cr).WithStatusSubresource(cr).Build()
-		r := &PerconaServerMySQLReconciler{Client: cl, Scheme: cl.Scheme(), Recorder: record.NewFakeRecorder(10)}
+		r := &PerconaServerMySQLReconciler{Client: cl, APIReader: cl, Scheme: cl.Scheme(), Recorder: record.NewFakeRecorder(10)}
 
 		require.NoError(t, r.reconcileBinlogPurge(t.Context(), cr))
 

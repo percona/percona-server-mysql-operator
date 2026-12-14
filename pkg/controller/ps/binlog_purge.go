@@ -181,7 +181,7 @@ func (r *PerconaServerMySQLReconciler) reconcileBinlogPurge(ctx context.Context,
 		// condition moves to Running (before the Job is created), the restore
 		// can't start anymore and the check is no longer needed.
 		if c := meta.FindStatusCondition(cr.Status.Conditions, apiv1.ConditionBinlogPurgeInProgress); c != nil && c.Reason == apiv1.BinlogPurgeReasonStopping {
-			restore, err := activeRestore(ctx, r.apiReader(), cr)
+			restore, err := activeRestore(ctx, r.APIReader, cr)
 			if err != nil {
 				return errors.Wrap(err, "check running restore")
 			}
@@ -298,7 +298,7 @@ func (r *PerconaServerMySQLReconciler) reconcileUnfinishedBinlogPurgeJob(
 
 	// The pods are read from the API server: the decision to cancel must not
 	// be based on a stale pod state.
-	pods, err := binlogPurgeJobPods(ctx, r.apiReader(), job)
+	pods, err := binlogPurgeJobPods(ctx, r.APIReader, job)
 	if err != nil {
 		return err
 	}
@@ -733,17 +733,10 @@ func (r *PerconaServerMySQLReconciler) waitForRestore(ctx context.Context, cr *a
 		fmt.Sprintf("Waiting for restore %s to finish before purging binary logs %s", restore, req))
 }
 
-func (r *PerconaServerMySQLReconciler) apiReader() client.Reader {
-	if r.APIReader != nil {
-		return r.APIReader
-	}
-	return r.Client
-}
-
 // binlogPurgeJobExists checks the purge Job in the API server, bypassing the cache.
 func (r *PerconaServerMySQLReconciler) binlogPurgeJobExists(ctx context.Context, cr *apiv1.PerconaServerMySQL) (bool, error) {
 	name := binlogserver.PurgeJobName(cr)
-	err := r.apiReader().Get(ctx, types.NamespacedName{Name: name, Namespace: cr.Namespace}, new(batchv1.Job))
+	err := r.APIReader.Get(ctx, types.NamespacedName{Name: name, Namespace: cr.Namespace}, new(batchv1.Job))
 	if k8serrors.IsNotFound(err) {
 		return false, nil
 	}
@@ -758,7 +751,7 @@ func (r *PerconaServerMySQLReconciler) binlogPurgeJobExists(ctx context.Context,
 // Pods are listed in the API server, since a stale cache could miss a running pod.
 func (r *PerconaServerMySQLReconciler) binlogPurgePodsRunning(ctx context.Context, cr *apiv1.PerconaServerMySQL) (bool, error) {
 	pods := new(corev1.PodList)
-	if err := r.apiReader().List(ctx, pods,
+	if err := r.APIReader.List(ctx, pods,
 		client.InNamespace(cr.Namespace),
 		client.MatchingLabels(cr.Labels(binlogserver.PurgeAppName, naming.ComponentPITR)),
 	); err != nil {

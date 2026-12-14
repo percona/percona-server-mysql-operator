@@ -87,7 +87,7 @@ func newPurgeReconciler(t *testing.T, cr *apiv1.PerconaServerMySQL, objects ...c
 	t.Helper()
 	cl := fake.NewClientBuilder().WithScheme(newScheme(t)).
 		WithObjects(append(objects, cr)...).WithStatusSubresource(cr).Build()
-	return &PerconaServerMySQLReconciler{Client: cl, Scheme: cl.Scheme(), Recorder: record.NewFakeRecorder(10)}, cl
+	return &PerconaServerMySQLReconciler{Client: cl, APIReader: cl, Scheme: cl.Scheme(), Recorder: record.NewFakeRecorder(10)}, cl
 }
 
 func TestReconcileBinlogPurgePendingJob(t *testing.T) {
@@ -360,7 +360,7 @@ func TestBinlogPurgePodsRunning(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			cr := binlogPurgeTestCluster(t)
 			cl := fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(tt.pods(cr)...).Build()
-			r := &PerconaServerMySQLReconciler{Client: cl}
+			r := &PerconaServerMySQLReconciler{Client: cl, APIReader: cl}
 
 			running, err := r.binlogPurgePodsRunning(t.Context(), cr)
 			require.NoError(t, err)
