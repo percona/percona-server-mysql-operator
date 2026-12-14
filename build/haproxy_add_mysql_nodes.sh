@@ -20,6 +20,29 @@ resolve() {
 	getent ahosts "$1" | awk 'NR == 1 { print $1 }'
 }
 
+# peer names carry the pod IP (10-244-3-21.<svc>...); a just-ready pod's name may
+# not resolve yet, so read IPv4 straight from the name
+peer_ip() {
+	local label=${1%%.*}
+	if [[ $label =~ ^[0-9]+-[0-9]+-[0-9]+-[0-9]+$ ]]; then
+		echo "${label//-/.}"
+	else
+		resolve "$1"
+	fi
+}
+
+# a fresh pod runs this before haproxy has opened its socket
+wait_for_haproxy() {
+	local i
+	for i in $(seq 1 30); do
+		if echo 'show info' | socat -t 2 stdio "$SOCK" 2>/dev/null | grep -q '^Name:'; then
+			return 0
+		fi
+		sleep 1
+	done
+	return 1
+}
+
 haproxy_socket_cmd() {
 	local cmd=$1
 	local out
@@ -69,7 +92,7 @@ main() {
 	local -A peer_ips=() present=()
 	local ip i unmatched=0
 	for mysql_host in "${peers[@]}"; do
-		ip=$(resolve "$mysql_host")
+		ip=$(peer_ip "$mysql_host")
 		if [ -z "$ip" ]; then
 			log "ERROR: can't resolve peer ${mysql_host}"
 			unmatched=$((unmatched + 1))
@@ -78,11 +101,23 @@ main() {
 		peer_ips[$ip]=$mysql_host
 	done
 
-	# a recreated pod's new IP can take a few seconds to show up under its name
-	for _ in $(seq 1 10); do
+	# a recreated pod's name can resolve to its old IP until the DNS cache expires (30s)
+	local -A slot_ip=() ip_slots=()
+	for _ in $(seq 1 40); do
+		slot_ip=()
+		ip_slots=()
 		for i in $(seq 0 $((MAX_SLOTS - 1))); do
 			ip=$(resolve "${CLUSTER_NAME}-mysql-${i}.${CLUSTER_NAME}-mysql${DOMAIN:+.${DOMAIN}}")
-			if [ -n "$ip" ] && [ -n "${peer_ips[$ip]}" ]; then
+			[ -n "$ip" ] || continue
+			slot_ip[$i]=$ip
+			ip_slots[$ip]=$((${ip_slots[$ip]:-0} + 1))
+		done
+
+		# a deleted pod's cached address can be reused by another pod;
+		# an IP that two slots resolve to tells nothing about either
+		for i in "${!slot_ip[@]}"; do
+			ip=${slot_ip[$i]}
+			if [ -n "${peer_ips[$ip]}" ] && [ "${ip_slots[$ip]}" -eq 1 ]; then
 				present[$i]=1
 				unset "peer_ips[$ip]"
 			fi
@@ -97,8 +132,19 @@ main() {
 		log "ERROR: no slot for peer ${peer_ips[$ip]} (${ip}); HA_MAX_SLOTS=${MAX_SLOTS}"
 	done
 
-	printf '%s\n' "${!present[@]}" | sort -n >"${SLOTS_FILE}.tmp"
+	# with unmatched peers, keep the slots already recorded: one of them is that peer's
+	{
+		printf '%s\n' "${!present[@]}"
+		if [ "$unmatched" -gt 0 ] && [ -f "$SLOTS_FILE" ]; then
+			cat "$SLOTS_FILE"
+		fi
+	} | sort -nu >"${SLOTS_FILE}.tmp"
 	mv "${SLOTS_FILE}.tmp" "$SLOTS_FILE"
+
+	if ! wait_for_haproxy; then
+		log "ERROR: haproxy is not answering on ${SOCK}"
+		exit 1
+	fi
 
 	local be server state
 	for be in $BACKENDS; do
@@ -116,6 +162,7 @@ main() {
 			fi
 		done
 	done
+
 }
 
 main

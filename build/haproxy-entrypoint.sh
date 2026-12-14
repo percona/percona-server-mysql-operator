@@ -32,6 +32,13 @@ log() {
 	echo "{\"time\":\"${date}\", \"message\": \"${message}\"}"
 }
 
+# init-state is available since haproxy 3.1
+supports_init_state() {
+	local version
+	version=$(haproxy -v | awk '/version/ { print $3; exit }')
+	[ "$(printf '%s\n' 3.1 "${version%%-*}" | sort -V | head -n1)" = 3.1 ]
+}
+
 emit_backend() {
 	local name=$1
 	local port=$2
@@ -42,16 +49,22 @@ emit_backend() {
 
 	# servers tracking another backend mirror its state instead of running their own checks.
 	# the others start down (also when leaving maint) until their first check passes
-	local options="${SERVER_OPTIONS} init-state down"
+	local options="${SERVER_OPTIONS}${INIT_STATE:+ ${INIT_STATE}}"
 	if [ -n "$tracked" ]; then
 		options="${SERVER_OPTIONS// check / }"
+	fi
+
+	# writes must go to a single server even if two pass the primary check
+	local balance=first
+	if [ "$name" = mysql-replicas ]; then
+		balance=roundrobin
 	fi
 
 	cat <<-EOF
 		backend ${name}
 		  mode tcp
 		  option srvtcpka
-		  balance roundrobin
+		  balance ${balance}
 		  option external-check
 		  external-check command /opt/percona/${check_script}
 		  default-server ${options} init-addr none on-marked-down shutdown-sessions ${extra}
@@ -76,6 +89,11 @@ if [ "$1" = 'haproxy' ]; then
   if [ ! -f '/etc/haproxy/mysql/haproxy.cfg' ]; then
     cp /opt/percona/haproxy.cfg /etc/haproxy/mysql
   fi
+
+	INIT_STATE=''
+	if supports_init_state; then
+		INIT_STATE='init-state down'
+	fi
 
 	{
 		emit_backend mysql-primary "$MYSQL_PORT" haproxy_check_primary.sh "$send_proxy"
