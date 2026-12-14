@@ -12,6 +12,10 @@
 // Then "binlog_server purge_binlogs" is run up to the resolved binary log.
 // The result is printed as the last line of the output and written to the
 // termination message of the container, so the operator can report it.
+//
+// A termination signal received before "binlog_server purge_binlogs" starts
+// cancels the purge. Once the purge has started, it is never interrupted by
+// the helper: signals are ignored until it finishes.
 package main
 
 import (
@@ -25,6 +29,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"sync"
 	"syscall"
 
 	"github.com/pkg/errors"
@@ -45,16 +50,82 @@ func main() {
 	terminationLog := flag.String("termination-log", "/dev/termination-log", "file to write the result to")
 	flag.Parse()
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 
-	result := purge(ctx, runBinlogServer, *configPath, *to, *before)
+	gate := &purgeGate{cancelList: cancel}
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
+	go func() {
+		for sig := range signals {
+			if gate.cancel() {
+				log.Printf("received %s before the purge started, canceling", sig)
+			} else {
+				log.Printf("received %s while purging binary logs, the purge is not interrupted", sig)
+			}
+		}
+	}()
+
+	result := purge(ctx, gate, runBinlogServer, *configPath, *to, *before)
 	if err := writeResult(result, *terminationLog); err != nil {
 		log.Printf("write result: %v", err)
 	}
 
 	if result.Status == binlogserver.PurgeStatusError {
 		os.Exit(1)
+	}
+}
+
+// purgeGate makes starting the purge and canceling it mutually exclusive.
+// Binlog and index operations of binlog_server are not atomic, so once
+// "binlog_server purge_binlogs" is started, it must not be interrupted:
+// a termination signal received before the purge starts cancels it, and a
+// signal received after that is ignored, letting the purge finish (the purge
+// pod has a long termination grace period).
+type purgeGate struct {
+	mu       sync.Mutex
+	canceled bool
+	started  bool
+	// cancelList interrupts "binlog_server list", which is read-only.
+	cancelList context.CancelFunc
+}
+
+// cancel cancels the purge unless it has started. It reports whether the purge is canceled.
+func (g *purgeGate) cancel() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.started {
+		return false
+	}
+	g.canceled = true
+	if g.cancelList != nil {
+		g.cancelList()
+	}
+	return true
+}
+
+// start marks the purge as started unless it is canceled. It reports whether the purge may start.
+func (g *purgeGate) start() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.canceled {
+		return false
+	}
+	g.started = true
+	return true
+}
+
+func (g *purgeGate) isCanceled() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.canceled
+}
+
+// canceledResult is reported when the purge is canceled before binlog_server purge_binlogs started.
+func canceledResult() binlogserver.PurgeResult {
+	return binlogserver.PurgeResult{
+		Status:  binlogserver.PurgeStatusError,
+		Message: "purge is canceled before it started: no binary logs were purged",
 	}
 }
 
@@ -69,7 +140,10 @@ func writeResult(result binlogserver.PurgeResult, terminationLog string) error {
 	return errors.Wrap(os.WriteFile(terminationLog, data, 0o644), "write termination log")
 }
 
-func purge(ctx context.Context, run runFn, configPath, to, before string) binlogserver.PurgeResult {
+// purge resolves the request and purges the binary logs. The purge doesn't
+// start if gate is canceled, and once it has started, ctx cancellation doesn't
+// interrupt it.
+func purge(ctx context.Context, gate *purgeGate, run runFn, configPath, to, before string) binlogserver.PurgeResult {
 	fail := func(err error) binlogserver.PurgeResult {
 		return binlogserver.PurgeResult{
 			Status:  binlogserver.PurgeStatusError,
@@ -85,6 +159,9 @@ func purge(ctx context.Context, run runFn, configPath, to, before string) binlog
 	}
 
 	upTo, err := resolveUpTo(ctx, run, configPath, to, before)
+	if gate.isCanceled() {
+		return canceledResult()
+	}
 	if errors.Is(err, binlogserver.ErrNothingToPurge) {
 		msg := fmt.Sprintf("%s is the oldest binary log", to)
 		if before != "" {
@@ -96,8 +173,12 @@ func purge(ctx context.Context, run runFn, configPath, to, before string) binlog
 		return fail(err)
 	}
 
+	if !gate.start() {
+		return canceledResult()
+	}
+
 	log.Printf("purging binary logs up to %s", upTo)
-	output, runErr := run(ctx, binlogserver.PurgeCommand, configPath, upTo)
+	output, runErr := run(context.WithoutCancel(ctx), binlogserver.PurgeCommand, configPath, upTo)
 	resp, err := binlogserver.ParsePurgeResponse(output)
 	if err != nil {
 		if runErr != nil {

@@ -33,6 +33,11 @@ const (
 	// "binlog_server purge_binlogs". It is copied from the operator image
 	// by the init container.
 	PurgerBinary = apiv1.BinVolumePath + "/binlog-purger"
+
+	// PurgeTerminationGracePeriodSeconds is the minimum termination grace period
+	// of purge pods. A purge that has started is not interrupted by the helper
+	// when the pod is deleted, it is only killed once the grace period expires.
+	PurgeTerminationGracePeriodSeconds int64 = 3600
 )
 
 // PurgeConfigSecretName returns the name of the secret holding the binlog server
@@ -168,6 +173,11 @@ func PurgeJob(cr *apiv1.PerconaServerMySQL, spec *apiv1.BinlogServerSpec, initIm
 
 	podSpec := spec.Core(labels, volumes, []corev1.Container{initContainer}, []corev1.Container{container})
 	podSpec.RestartPolicy = corev1.RestartPolicyNever
+	// The purge helper doesn't interrupt a purge that has started when the pod
+	// is deleted: give the purge enough time to finish before it is killed.
+	if gp := podSpec.TerminationGracePeriodSeconds; gp == nil || *gp < PurgeTerminationGracePeriodSeconds {
+		podSpec.TerminationGracePeriodSeconds = new(PurgeTerminationGracePeriodSeconds)
+	}
 
 	return &batchv1.Job{
 		APIVersion:  "batch/v1",

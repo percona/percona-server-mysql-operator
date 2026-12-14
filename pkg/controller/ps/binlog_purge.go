@@ -63,8 +63,12 @@ var binlogNameRegexp = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 // progress) or its pod can't start (PurgeJobPending, with the reason, e.g.
 // Unschedulable or ImagePullBackOff). A purge that hasn't started is canceled by
 // removing the annotation: the operator deletes the Job (Canceling) and starts
-// the binlog server again. A purge that has started is never interrupted by the
-// operator; it can only be stopped by deleting the Job manually.
+// the binlog server again once its pod is gone. A purge that has started is
+// never interrupted: the operator doesn't delete its Job, and the purge helper
+// ignores termination signals once "binlog_server purge_binlogs" has started
+// (the pod has a long termination grace period). Starting the purge and
+// canceling it are mutually exclusive in the helper, so a Job deleted right
+// when the purge starts either doesn't purge anything or completes the purge.
 //
 // The progress is reported in the BinlogPurgeInProgress condition: True while
 // the purge is in progress, False once it is finished. When False, the reason
@@ -311,11 +315,19 @@ func (r *PerconaServerMySQLReconciler) reconcileUnfinishedBinlogPurgeJob(
 	}
 	state := binlogPurgeJobState(pods)
 
+	if canceling && state.started && job.DeletionTimestamp == nil {
+		// The purge started before the Job was deleted (e.g. the deletion
+		// failed on the previous reconcile). A started purge is never interrupted.
+		log.Info("Purge started before the purge job was deleted, the purge is not canceled", "job", job.Name)
+		canceling = false
+	}
+
 	if canceling || (annotationRemoved && !state.started) {
 		if state.started {
-			// The purge started right before the Job was deleted. Its
-			// result is reported once the Job is gone.
-			log.Info("Purge started while being canceled", "job", job.Name)
+			// The purge started right before the Job was deleted. The helper
+			// doesn't interrupt it, and the binlog server stays stopped until
+			// the pod is gone.
+			log.Info("Purge started while being canceled, waiting for it to finish", "job", job.Name)
 		}
 		if !canceling {
 			log.Info("Purge annotation was removed before the purge started, deleting the purge job", "job", job.Name)
@@ -439,7 +451,8 @@ func (r *PerconaServerMySQLReconciler) finishCanceledBinlogPurge(ctx context.Con
 
 	return r.finishBinlogPurge(ctx, cr, nil, false, apiv1.BinlogPurgeReasonCanceled,
 		fmt.Sprintf("Binlog purge is canceled: the purge annotation was removed before purge job %s started. "+
-			"No binary logs were purged", jobName))
+			"No binary logs were purged, unless the purge had started right before the job was deleted: "+
+			"a started purge is never interrupted and was completed", jobName))
 }
 
 // binlogPurgeOutcome returns the outcome of a finished purge Job: whether the
@@ -790,7 +803,7 @@ func (r *PerconaServerMySQLReconciler) cancelDeletedBinlogPurgeJob(ctx context.C
 
 	return r.finishBinlogPurge(ctx, cr, nil, false, apiv1.BinlogPurgeReasonCanceled,
 		fmt.Sprintf("Binlog purge is canceled: purge job %s was deleted before it finished. "+
-			"Some of the binary logs may have been purged", jobName))
+			"A purge that had started is not interrupted, so the binary logs may have been purged", jobName))
 }
 
 // stopBinlogServer deletes the binlog server StatefulSet and reports

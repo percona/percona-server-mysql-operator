@@ -222,7 +222,7 @@ func TestPurge(t *testing.T) {
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
 			runner := &fakeRunner{t: t, calls: tt.calls}
-			result := purge(t.Context(), runner.run, config, tt.to, tt.before)
+			result := purge(t.Context(), &purgeGate{}, runner.run, config, tt.to, tt.before)
 			if tt.expected.Status == binlogserver.PurgeStatusNothingToPurge {
 				assert.Equal(t, tt.expected.Status, result.Status)
 				assert.Empty(t, result.UpTo)
@@ -251,7 +251,7 @@ func TestPurgeResultIsParsable(t *testing.T) {
 			output: `{"status":"warning","result":[{"name":"binlog.000001"},{"name":"binlog.000002"}],"message":"` + strings.Repeat("x", 10000) + `"}`,
 		},
 	}}
-	got := purge(t.Context(), runner.run, "config.json", "binlog.000003", "")
+	got := purge(t.Context(), &purgeGate{}, runner.run, "config.json", "binlog.000003", "")
 	require.NoError(t, writeResult(got, path))
 
 	data, err := os.ReadFile(path)
