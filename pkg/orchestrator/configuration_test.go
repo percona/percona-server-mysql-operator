@@ -226,7 +226,7 @@ func TestConfigMapDataUserConfiguration(t *testing.T) {
 
 	t.Run("automated recovery is off without autoRecovery", func(t *testing.T) {
 		cr := &apiv1.PerconaServerMySQL{}
-		cr.Spec.CRVersion = "1.3.0"
+		cr.Spec.CRVersion = "1.4.0"
 		cr.Spec.Orchestrator.Configuration = `{"RecoverMasterClusterFilters": [".*"], "RecoverIntermediateMasterClusterFilters": [".*"]}`
 
 		data, err := ConfigMapData(cr)
@@ -238,7 +238,7 @@ func TestConfigMapDataUserConfiguration(t *testing.T) {
 
 	t.Run("automated recovery follows the baked filters with autoRecovery", func(t *testing.T) {
 		cr := &apiv1.PerconaServerMySQL{}
-		cr.Spec.CRVersion = "1.3.0"
+		cr.Spec.CRVersion = "1.4.0"
 		cr.Spec.MySQL.AutoRecovery = true
 
 		cfg := parse(t, cr)
@@ -250,7 +250,7 @@ func TestConfigMapDataUserConfiguration(t *testing.T) {
 
 	t.Run("recovery filters stay user-tunable with autoRecovery", func(t *testing.T) {
 		cr := &apiv1.PerconaServerMySQL{}
-		cr.Spec.CRVersion = "1.3.0"
+		cr.Spec.CRVersion = "1.4.0"
 		cr.Spec.MySQL.AutoRecovery = true
 		cr.Spec.Orchestrator.Configuration = `{"RecoverMasterClusterFilters": ["cluster1"]}`
 
@@ -258,9 +258,9 @@ func TestConfigMapDataUserConfiguration(t *testing.T) {
 		assert.Equal(t, []any{"cluster1"}, cfg["RecoverMasterClusterFilters"])
 	})
 
-	t.Run("recovery filters are left alone before 1.3.0", func(t *testing.T) {
+	t.Run("recovery filters are left alone before 1.4.0", func(t *testing.T) {
 		cr := &apiv1.PerconaServerMySQL{}
-		cr.Spec.CRVersion = "1.2.0"
+		cr.Spec.CRVersion = "1.3.0"
 		cr.Spec.Orchestrator.Configuration = `{"RecoverMasterClusterFilters": ["cluster1"]}`
 
 		cfg := parse(t, cr)

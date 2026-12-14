@@ -65,52 +65,52 @@ func TestPrimaryNeedsWriteable(t *testing.T) {
 		expected     bool
 	}{
 		"read only with autoRecovery off": {
-			crVersion: "1.3.0",
+			crVersion: "1.4.0",
 			size:      3,
 			primary:   readOnly,
 			expected:  true,
 		},
 		"read only with autoRecovery on": {
-			crVersion:    "1.3.0",
+			crVersion:    "1.4.0",
 			size:         3,
 			autoRecovery: true,
 			primary:      readOnly,
 		},
-		"read only with autoRecovery off before 1.3.0": {
-			crVersion: "1.2.0",
+		"read only with autoRecovery off before 1.4.0": {
+			crVersion: "1.3.0",
 			size:      3,
 			primary:   readOnly,
 		},
 		"read only single pod with autoRecovery on": {
-			crVersion:    "1.3.0",
+			crVersion:    "1.4.0",
 			size:         1,
 			autoRecovery: true,
 			primary:      readOnly,
 			expected:     true,
 		},
 		"read only without replicas with autoRecovery off": {
-			crVersion: "1.3.0",
+			crVersion: "1.4.0",
 			size:      3,
 			primary:   orchestrator.Instance{Alias: "cluster1-mysql-0", IsLastCheckValid: true, ReadOnly: true},
 		},
 		"read only single pod without replicas": {
-			crVersion: "1.3.0",
+			crVersion: "1.4.0",
 			size:      1,
 			primary:   orchestrator.Instance{Alias: "cluster1-mysql-0", IsLastCheckValid: true, ReadOnly: true},
 			expected:  true,
 		},
 		"writable": {
-			crVersion: "1.3.0",
+			crVersion: "1.4.0",
 			size:      3,
 			primary:   orchestrator.Instance{Alias: "cluster1-mysql-0", IsLastCheckValid: true},
 		},
 		"dead and remembered as read only": {
-			crVersion: "1.3.0",
+			crVersion: "1.4.0",
 			size:      3,
 			primary:   orchestrator.Instance{Alias: "cluster1-mysql-0", ReadOnly: true, Replicas: replicas},
 		},
 		"downtimed for a switchover": {
-			crVersion: "1.3.0",
+			crVersion: "1.4.0",
 			size:      3,
 			primary: orchestrator.Instance{
 				Alias: "cluster1-mysql-0", IsLastCheckValid: true, ReadOnly: true, IsDowntimed: true, Replicas: replicas,

@@ -583,7 +583,7 @@ var autoRecoveryConfigKeys = map[string]bool{
 // AutoRecoveryOff reports whether orchestrator is kept from recovering the
 // cluster on its own.
 func AutoRecoveryOff(cr *apiv1.PerconaServerMySQL) bool {
-	return cr.CompareVersion("1.3.0") >= 0 && !cr.Spec.MySQL.AutoRecovery
+	return cr.CompareVersion("1.4.0") >= 0 && !cr.Spec.MySQL.AutoRecovery
 }
 
 const handlerBinary = "/opt/percona/orc-handler"

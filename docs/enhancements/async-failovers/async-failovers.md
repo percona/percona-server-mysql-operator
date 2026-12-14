@@ -296,7 +296,7 @@ With the default `1h` timeout, the shipped `build/orchestrator.conf.json` alread
 
 ### Disabling automated failover (`spec.mysql.autoRecovery`)
 
-From `crVersion` 1.3.0 on, `spec.mysql.autoRecovery: false` (or leaving it out) stops orchestrator from failing over on its own. The operator renders `RecoverMasterClusterFilters` and `RecoverIntermediateMasterClusterFilters` as `[]` and ignores any user override of them while `autoRecovery` is off. With `autoRecovery: true` they aren't rendered, so the baked `[".*"]` applies and they stay user-tunable.
+From `crVersion` 1.4.0 on, `spec.mysql.autoRecovery: false` (or leaving it out) stops orchestrator from failing over on its own. The operator renders `RecoverMasterClusterFilters` and `RecoverIntermediateMasterClusterFilters` as `[]` and ignores any user override of them while `autoRecovery` is off. With `autoRecovery: true` they aren't rendered, so the baked `[".*"]` applies and they stay user-tunable.
 
 Orchestrator checks the filters only for recoveries it starts itself. Graceful switchovers and forced takeovers bypass them, so the `percona.com/force-promote-with-possible-data-loss` annotation still promotes a replica. `RecoverNonWriteableMaster` isn't gated by the filters either, so a primary that restarts still gets its read-only cleared. When the primary is dead, `PrimaryWritable` is `False` with reason `AutoRecoveryDisabled`.
 
