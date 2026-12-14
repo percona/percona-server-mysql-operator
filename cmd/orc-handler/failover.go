@@ -64,10 +64,13 @@ func runFailover(ctx context.Context, args []string) error {
 		return errors.Errorf("on-timeout must be %s or %s, got %q", apiv1.FailoverPolicyAbort, apiv1.FailoverPolicyForce, *onTimeout)
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, hookTimeout(*timeout))
-	defer cancel()
-
 	g := newGate()
+
+	// a retry runs under the timeout its failover pinned, which can be longer
+	// than its own flag; the flag still counts for a mark replaced before the
+	// attempt reads it
+	ctx, cancel := context.WithTimeout(ctx, hookTimeout(max(*timeout, pinnedTimeout(g, *source))))
+	defer cancel()
 
 	err := guardedFailover(ctx, g, *source, *uid, func(ctx context.Context) error {
 		c, err := connect(ctx)
@@ -220,6 +223,17 @@ func retry(ctx context.Context, wait time.Duration, fn func() error) error {
 		case <-time.After(ackPoll):
 		}
 	}
+}
+
+// pinnedTimeout returns the timeout the running failover of source pinned,
+// zero when none is timed
+func pinnedTimeout(g *gate, source string) time.Duration {
+	mark, ok, _, err := g.readSeen(source)
+	if err != nil || !ok {
+		return 0
+	}
+
+	return mark.timeout
 }
 
 // budget returns the failover's first-seen mark and what is left of its

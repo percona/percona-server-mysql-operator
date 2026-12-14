@@ -245,6 +245,28 @@ func TestBudget(t *testing.T) {
 	})
 }
 
+func TestPinnedTimeout(t *testing.T) {
+	t.Run("nothing timed", func(t *testing.T) {
+		assert.Zero(t, pinnedTimeout(testGate(t), source))
+	})
+
+	t.Run("the timeout of the first attempt", func(t *testing.T) {
+		g := testGate(t)
+		_, _, err := budget(g, source, 2*time.Hour, apiv1.FailoverPolicyAbort)
+		require.NoError(t, err)
+
+		assert.Equal(t, 2*time.Hour, pinnedTimeout(g, source))
+	})
+
+	t.Run("an idle mark pins nothing", func(t *testing.T) {
+		g := testGate(t)
+		markSeen(t, g, source)
+		require.NoError(t, backdate(t, g, seenDir, source, seenIdle+time.Minute))
+
+		assert.Zero(t, pinnedTimeout(g, source))
+	})
+}
+
 // timedOut needs a cluster to talk to for anything beyond the abort path, and
 // there is none in a unit test. What can be pinned down here is that aborting
 // stays the outcome that needs no cluster at all, and that it reports why.
