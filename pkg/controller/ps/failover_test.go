@@ -232,7 +232,7 @@ func TestFailoverConditionsDropAsyncFailoverBlocked(t *testing.T) {
 	}
 
 	writable := &orchestrator.Instance{Alias: "upgraded-mysql-0", IsLastCheckValid: true}
-	require.NoError(t, r.reconcileFailoverConditions(t.Context(), cr, failoverObservation{primary: writable, seenKnown: true}))
+	require.NoError(t, r.writeFailoverConditions(t.Context(), cr, failoverObservation{primary: writable, seenKnown: true}))
 
 	got := new(apiv1.PerconaServerMySQL)
 	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(cr), got))
@@ -251,7 +251,7 @@ func TestFailoverConditionsBefore140(t *testing.T) {
 	}
 
 	dead := &orchestrator.Instance{Alias: "legacy-mysql-0", ReadOnly: true}
-	require.NoError(t, r.reconcileFailoverConditions(t.Context(), cr, failoverObservation{primary: dead}))
+	require.NoError(t, r.writeFailoverConditions(t.Context(), cr, failoverObservation{primary: dead}))
 
 	got := new(apiv1.PerconaServerMySQL)
 	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(cr), got))
@@ -274,7 +274,10 @@ func TestFailoverConditionsBefore140(t *testing.T) {
 func TestFailoverConditionsSinglePod(t *testing.T) {
 	cr, err := readDefaultCR("async-failover", "single")
 	require.NoError(t, err)
+	cr.Spec.MySQL.ClusterType = apiv1.ClusterTypeAsync
 	cr.Spec.MySQL.Size = 1
+	cr.Spec.Orchestrator.Enabled = true
+	cr.Spec.Orchestrator.Size = 3
 	cr.Status.Conditions = []metav1.Condition{{
 		Type: apiv1.ConditionPrimaryWritable, Status: metav1.ConditionFalse, Reason: reasonNoWritablePrimary,
 		LastTransitionTime: metav1.Now(),
@@ -285,8 +288,7 @@ func TestFailoverConditionsSinglePod(t *testing.T) {
 		Client: fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(cr).WithStatusSubresource(cr).Build(),
 	}
 
-	dead := &orchestrator.Instance{Alias: "single-mysql-0", ReadOnly: true}
-	require.NoError(t, r.reconcileFailoverConditions(t.Context(), cr, failoverObservation{primary: dead, seenKnown: true}))
+	require.NoError(t, r.reconcileFailoverConditions(t.Context(), cr))
 
 	got := new(apiv1.PerconaServerMySQL)
 	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(cr), got))
@@ -721,10 +723,6 @@ func TestReconcileAsyncFailoverAcksStaleRecoveryOfRenamedCluster(t *testing.T) {
 			cmd:    orcURL(fmt.Sprintf("api/ack-recovery/uid/%s?comment=%s", uid, url.QueryEscape(staleRecoveryComment))),
 			stdout: acked,
 		},
-		{
-			cmd: orcURL("api/master/async-failover-mysql-2:3306"),
-			err: errors.New("stop here"),
-		},
 	}}
 	r := &PerconaServerMySQLReconciler{
 		Client:    fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(cr, orcPod).WithStatusSubresource(cr).Build(),
@@ -733,13 +731,71 @@ func TestReconcileAsyncFailoverAcksStaleRecoveryOfRenamedCluster(t *testing.T) {
 	}
 
 	require.NoError(t, r.reconcileAsyncFailover(t.Context(), cr))
-	assert.Equal(t, len(fc.scripts), fc.execCount)
+	assert.Equal(t, len(fc.scripts), fc.execCount, "no primary read without the force-promote annotation")
+}
+
+// The conditions are kept up to date without acting on the cluster, even with
+// the force-promote annotation set.
+func TestReconcileFailoverConditionsReplacesStaleConditions(t *testing.T) {
+	cr, err := readDefaultCR("async-failover", "report")
+	require.NoError(t, err)
+	cr.Spec.MySQL.ClusterType = apiv1.ClusterTypeAsync
+	cr.Spec.MySQL.Size = 3
+	cr.Spec.Orchestrator.Enabled = true
+	cr.Spec.Orchestrator.Size = 3
+	cr.Annotations = map[string]string{naming.AnnotationForcePromote.String(): "true"}
+	cr.Status.Conditions = []metav1.Condition{{
+		Type:   apiv1.ConditionPrimaryWritable,
+		Status: metav1.ConditionTrue,
+		Reason: reasonPrimaryWritable,
+	}}
+
+	orcPod := &corev1.Pod{
+		Name:      orchestrator.PodName(cr, 0),
+		Namespace: cr.Namespace,
+		Labels:    orchestrator.MatchLabels(cr),
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning,
+			Conditions: []corev1.PodCondition{
+				{Type: corev1.ContainersReady, Status: corev1.ConditionTrue},
+				{Type: corev1.PodReady, Status: corev1.ConditionTrue},
+			},
+		},
+	}
+
+	instances, err := json.Marshal([]orchestrator.Instance{
+		{Alias: "async-failover-mysql-0", ClusterName: "async-failover-mysql-0:3306"},
+		{Alias: "async-failover-mysql-1", ClusterName: "async-failover-mysql-0:3306", IsLastCheckValid: true},
+		{Alias: "async-failover-mysql-2", ClusterName: "async-failover-mysql-0:3306", IsLastCheckValid: true},
+	})
+	require.NoError(t, err)
+
+	fc := &fakeClient{scripts: []fakeClientScript{
+		allInstancesScriptWith(instances),
+		{
+			cmd: orcURL("api/master/async-failover-mysql-0:3306"),
+			err: errors.New("orchestrator is down"),
+		},
+	}}
+	recorder := record.NewFakeRecorder(10)
+	r := &PerconaServerMySQLReconciler{
+		Client:    fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(cr, orcPod).WithStatusSubresource(cr).Build(),
+		ClientCmd: fc,
+		Recorder:  recorder,
+	}
+
+	require.NoError(t, r.reconcileFailoverConditions(t.Context(), cr))
+	assert.Equal(t, len(fc.scripts), fc.execCount, "no recovery sweep")
 
 	got := new(apiv1.PerconaServerMySQL)
 	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(cr), got))
+	assert.Contains(t, got.Annotations, naming.AnnotationForcePromote.String())
+	assert.Empty(t, recorder.Events)
+
 	pw := meta.FindStatusCondition(got.Status.Conditions, apiv1.ConditionPrimaryWritable)
 	require.NotNil(t, pw)
 	assert.Equal(t, metav1.ConditionUnknown, pw.Status)
+	assert.Equal(t, reasonOrchestratorUnavailable, pw.Reason)
 }
 
 func TestStaleRecoveries(t *testing.T) {

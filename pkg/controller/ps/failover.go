@@ -38,23 +38,21 @@ const (
 	reasonFailoverUnknown         = "FailoverUnknown"
 )
 
-// reconcileAsyncFailover keeps the cluster's failover state visible and serves
-// the break-glass annotation.
+// reconcileAsyncFailover clears stale recoveries and serves the break-glass
+// annotation. The conditions are kept by reconcileFailoverConditions.
 func (r *PerconaServerMySQLReconciler) reconcileAsyncFailover(ctx context.Context, cr *apiv1.PerconaServerMySQL) error {
 	if !cr.Spec.MySQL.IsAsync() || !cr.OrchestratorEnabled() || cr.Spec.Orchestrator.Size <= 0 {
-		return r.removeFailoverConditions(ctx, cr)
+		return nil
 	}
 
 	_, forcePromote := cr.GetAnnotations()[naming.AnnotationForcePromote.String()]
 	if cr.MySQLSpec().Size <= 1 && !forcePromote {
-		return r.removeFailoverConditions(ctx, cr)
+		return nil
 	}
-
-	var obs failoverObservation
 
 	orcPod, err := getReadyOrcPod(ctx, r.Client, cr)
 	if err != nil {
-		return r.reconcileFailoverConditions(ctx, cr, obs)
+		return nil
 	}
 
 	cluster, err := orchestrator.ResolveCluster(ctx, r.ClientCmd, orcPod, cr.ClusterHint())
@@ -62,23 +60,49 @@ func (r *PerconaServerMySQLReconciler) reconcileAsyncFailover(ctx context.Contex
 		if forcePromote {
 			return r.refuseForcePromote(ctx, cr, err)
 		}
-
-		return r.reconcileFailoverConditions(ctx, cr, obs)
+		return nil
 	}
 
 	r.reconcileStaleRecoveries(ctx, cr, orcPod)
 
-	primary, err := orchestrator.ClusterPrimary(ctx, r.ClientCmd, orcPod, cluster)
-	if err != nil {
-		if forcePromote {
-			return r.refuseForcePromote(ctx, cr, errors.Wrap(err, "orchestrator does not know the cluster's primary"))
-		}
-
-		return r.reconcileFailoverConditions(ctx, cr, obs)
+	if !forcePromote {
+		return nil
 	}
 
-	if err := r.reconcileForcePromote(ctx, cr, orcPod, cluster, primary); err != nil {
-		return err
+	primary, err := orchestrator.ClusterPrimary(ctx, r.ClientCmd, orcPod, cluster)
+	if err != nil {
+		return r.refuseForcePromote(ctx, cr, errors.Wrap(err, "orchestrator does not know the cluster's primary"))
+	}
+
+	return r.reconcileForcePromote(ctx, cr, orcPod, cluster, primary)
+}
+
+// reconcileFailoverConditions keeps the cluster's failover state visible. It
+// only reads orchestrator, so it runs before replication can fail on it.
+func (r *PerconaServerMySQLReconciler) reconcileFailoverConditions(ctx context.Context, cr *apiv1.PerconaServerMySQL) error {
+	if !cr.Spec.MySQL.IsAsync() || !cr.OrchestratorEnabled() || cr.Spec.Orchestrator.Size <= 0 || cr.MySQLSpec().Size <= 1 {
+		return r.removeFailoverConditions(ctx, cr)
+	}
+
+	return r.writeFailoverConditions(ctx, cr, r.observeFailover(ctx, cr))
+}
+
+func (r *PerconaServerMySQLReconciler) observeFailover(ctx context.Context, cr *apiv1.PerconaServerMySQL) failoverObservation {
+	var obs failoverObservation
+
+	orcPod, err := getReadyOrcPod(ctx, r.Client, cr)
+	if err != nil {
+		return obs
+	}
+
+	cluster, err := orchestrator.ResolveCluster(ctx, r.ClientCmd, orcPod, cr.ClusterHint())
+	if err != nil {
+		return obs
+	}
+
+	primary, err := orchestrator.ClusterPrimary(ctx, r.ClientCmd, orcPod, cluster)
+	if err != nil {
+		return obs
 	}
 
 	obs.primary = primary
@@ -86,7 +110,7 @@ func (r *PerconaServerMySQLReconciler) reconcileAsyncFailover(ctx context.Contex
 		obs.failover, obs.seenKnown = r.failoverOf(ctx, cr, primary.Key.Hostname)
 	}
 
-	return r.reconcileFailoverConditions(ctx, cr, obs)
+	return obs
 }
 
 // hasWritablePrimary reports whether the cluster can take writes right now.
@@ -142,16 +166,10 @@ func (r *PerconaServerMySQLReconciler) failoverOf(ctx context.Context, cr *apiv1
 	return failovers[source], true
 }
 
-func (r *PerconaServerMySQLReconciler) reconcileFailoverConditions(ctx context.Context, cr *apiv1.PerconaServerMySQL, obs failoverObservation) error {
+func (r *PerconaServerMySQLReconciler) writeFailoverConditions(ctx context.Context, cr *apiv1.PerconaServerMySQL, obs failoverObservation) error {
 	// older orc-handlers can't tell whether a failover is running
 	if cr.CompareVersion("1.4.0") < 0 {
 		return r.reconcileAsyncFailoverBlocked(ctx, cr, obs.primary)
-	}
-
-	// a single-pod cluster gets here only to serve the force-promote
-	// annotation, and has nothing to fail over to
-	if cr.MySQLSpec().Size <= 1 {
-		return r.removeFailoverConditions(ctx, cr)
 	}
 
 	spec := cr.FailoverSpec()
