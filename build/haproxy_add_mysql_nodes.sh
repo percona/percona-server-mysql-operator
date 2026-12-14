@@ -14,22 +14,6 @@ MAX_SLOTS="${HA_MAX_SLOTS:-9}"
 BACKENDS='mysql-primary mysql-replicas mysql-x mysql-admin'
 # read by haproxy-entrypoint.sh, so a restarted haproxy comes up with the same slots
 SLOTS_FILE='/etc/haproxy/mysql/slots'
-DOMAIN=$(awk '/^search/ { print $2; exit }' /etc/resolv.conf)
-
-resolve() {
-	getent ahosts "$1" | awk 'NR == 1 { print $1 }'
-}
-
-# peer names carry the pod IP (10-244-3-21.<svc>...); a just-ready pod's name may
-# not resolve yet, so read IPv4 straight from the name
-peer_ip() {
-	local label=${1%%.*}
-	if [[ $label =~ ^[0-9]+-[0-9]+-[0-9]+-[0-9]+$ ]]; then
-		echo "${label//-/.}"
-	else
-		resolve "$1"
-	fi
-}
 
 # a fresh pod runs this before haproxy has opened its socket
 wait_for_haproxy() {
@@ -87,58 +71,31 @@ main() {
 		exit 0
 	fi
 
-	# peers are the ready pods, named by IP (10-244-3-21.<cluster>-mysql-proxy...).
-	# a slot is a pod ordinal, so find the slot whose pod name resolves to the peer's IP
-	local -A peer_ips=() present=()
-	local ip i unmatched=0
+	# peers are every pod of the statefulset, ready or not, by name
+	# (<cluster>-mysql-N.<cluster>-mysql...). a slot exists for each pod; whether it
+	# takes traffic is up to the health checks, so a restarting pod keeps its slot
+	local -A present=()
+	local pod ordinal i
 	for mysql_host in "${peers[@]}"; do
-		ip=$(peer_ip "$mysql_host")
-		if [ -z "$ip" ]; then
-			log "ERROR: can't resolve peer ${mysql_host}"
-			unmatched=$((unmatched + 1))
+		pod=${mysql_host%%.*}
+		ordinal=${pod##*-}
+		if [[ ${pod} != "${CLUSTER_NAME}-mysql-${ordinal}" || ! ${ordinal} =~ ^[0-9]+$ ]]; then
+			log "ERROR: unexpected peer ${mysql_host}"
 			continue
 		fi
-		peer_ips[$ip]=$mysql_host
-	done
-
-	# a recreated pod's name can resolve to its old IP until the DNS cache expires (30s)
-	local -A slot_ip=() ip_slots=()
-	for _ in $(seq 1 40); do
-		slot_ip=()
-		ip_slots=()
-		for i in $(seq 0 $((MAX_SLOTS - 1))); do
-			ip=$(resolve "${CLUSTER_NAME}-mysql-${i}.${CLUSTER_NAME}-mysql${DOMAIN:+.${DOMAIN}}")
-			[ -n "$ip" ] || continue
-			slot_ip[$i]=$ip
-			ip_slots[$ip]=$((${ip_slots[$ip]:-0} + 1))
-		done
-
-		# a deleted pod's cached address can be reused by another pod;
-		# an IP that two slots resolve to tells nothing about either
-		for i in "${!slot_ip[@]}"; do
-			ip=${slot_ip[$i]}
-			if [ -n "${peer_ips[$ip]}" ] && [ "${ip_slots[$ip]}" -eq 1 ]; then
-				present[$i]=1
-				unset "peer_ips[$ip]"
-			fi
-		done
-		[ "${#peer_ips[@]}" -gt 0 ] || break
-		sleep 1
-	done
-
-	# an unmatched peer may be the pod behind any slot, so don't park slots in this run
-	unmatched=$((unmatched + ${#peer_ips[@]}))
-	for ip in "${!peer_ips[@]}"; do
-		log "ERROR: no slot for peer ${peer_ips[$ip]} (${ip}); HA_MAX_SLOTS=${MAX_SLOTS}"
-	done
-
-	# with unmatched peers, keep the slots already recorded: one of them is that peer's
-	{
-		printf '%s\n' "${!present[@]}"
-		if [ "$unmatched" -gt 0 ] && [ -f "$SLOTS_FILE" ]; then
-			cat "$SLOTS_FILE"
+		if [ "$ordinal" -ge "$MAX_SLOTS" ]; then
+			log "ERROR: ${pod} has no slot, only ${MAX_SLOTS} slots; raise HA_MAX_SLOTS"
+			continue
 		fi
-	} | sort -nu >"${SLOTS_FILE}.tmp"
+		present[$ordinal]=1
+	done
+
+	if [ "${#present[@]}" -eq 0 ]; then
+		log 'No usable peers, leaving slots as they are'
+		exit 0
+	fi
+
+	printf '%s\n' "${!present[@]}" | sort -n >"${SLOTS_FILE}.tmp"
 	mv "${SLOTS_FILE}.tmp" "$SLOTS_FILE"
 
 	if ! wait_for_haproxy; then
@@ -156,13 +113,12 @@ main() {
 				[ "$state" != ready ] || continue
 				# init-state down keeps it out of rotation until a check passes
 				haproxy_socket_cmd "set server ${server} state ready"
-			elif [ "$state" != maint ] && [ "$unmatched" -eq 0 ]; then
+			elif [ "$state" != maint ]; then
 				haproxy_socket_cmd "set server ${server} state maint"
 				haproxy_socket_cmd "shutdown sessions server ${server}"
 			fi
 		done
 	done
-
 }
 
 main

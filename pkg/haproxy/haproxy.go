@@ -415,10 +415,17 @@ func haproxyContainer(cr *apiv1.PerconaServerMySQL) corev1.Container {
 func mysqlMonitContainer(cr *apiv1.PerconaServerMySQL) corev1.Container {
 	spec := cr.Spec.Proxy.HAProxy
 
+	// the headless service lists every pod by name, ready or not: slots follow
+	// pods existing, and health checks decide whether they take traffic
+	peerService := mysql.ProxyServiceName(cr)
+	if cr.CompareVersion("1.4.0") >= 0 {
+		peerService = mysql.ServiceName(cr)
+	}
+
 	env := []corev1.EnvVar{
 		{
 			Name:  "MYSQL_SERVICE",
-			Value: mysql.ProxyServiceName(cr),
+			Value: peerService,
 		},
 	}
 	env = append(env, spec.Env...)
