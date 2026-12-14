@@ -668,23 +668,23 @@ func (r *PerconaServerMySQLReconciler) removeBinlogPurgeAnnotations(
 	}
 
 	actual := new(apiv1.PerconaServerMySQL)
-	if err := r.Get(ctx, client.ObjectKeyFromObject(cr), actual); err != nil {
-		return errors.Wrap(err, "get cluster")
+	if err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(cr), actual); err != nil {
+		return errors.Wrapf(err, "get cluster")
 	}
+	original := actual.DeepCopy()
 
 	for key, requestedValue := range requested {
 		value, ok := actual.GetAnnotations()[key.String()]
 		if !ok || strings.TrimSpace(value) != requestedValue {
 			continue
 		}
-
-		if err := k8s.DeannotateObject(ctx, r.Client, cr, key); err != nil {
-			return errors.Wrapf(err, "remove annotation %s", key)
-		}
-		if a := cr.GetAnnotations(); a != nil {
-			delete(a, key.String())
-		}
+		delete(actual.Annotations, key.String())
 	}
+	if err := r.Patch(ctx, actual, client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{})); err != nil {
+		return errors.Wrapf(err, "remove purge annotations")
+	}
+	cr.SetAnnotations(actual.GetAnnotations())
+
 	return nil
 }
 
