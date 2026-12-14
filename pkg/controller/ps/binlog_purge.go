@@ -817,7 +817,7 @@ func (r *PerconaServerMySQLReconciler) stopBinlogServer(ctx context.Context, cr 
 	}
 
 	pod := new(corev1.Pod)
-	err := r.Get(ctx, types.NamespacedName{Name: binlogserver.Name(cr) + "-0", Namespace: cr.Namespace}, pod)
+	err := r.APIReader.Get(ctx, types.NamespacedName{Name: binlogserver.Name(cr) + "-0", Namespace: cr.Namespace}, pod)
 	if k8serrors.IsNotFound(err) {
 		return true, nil
 	}
