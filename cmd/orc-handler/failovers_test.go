@@ -23,22 +23,24 @@ func TestFailovers(t *testing.T) {
 
 	t.Run("lists when each source was first seen", func(t *testing.T) {
 		g := testGate(t)
-		first, _, err := g.markSeen(source)
+		first, _, err := g.markSeen(source, testTimeout, testPolicy)
 		require.NoError(t, err)
-		_, _, err = g.markSeen(source)
+		_, _, err = g.markSeen(source, testTimeout, testPolicy)
 		require.NoError(t, err)
 
 		got, err := g.failovers()
 
 		require.NoError(t, err)
 		require.Len(t, got, 1)
-		assert.True(t, first.Equal(got[source].first), "want %s, got %s", first, got[source].first)
+		assert.True(t, first.first.Equal(got[source].mark.first), "want %s, got %s", first, got[source].mark)
+		assert.Equal(t, testTimeout, got[source].mark.timeout)
+		assert.Equal(t, testPolicy, got[source].mark.policy)
 		assert.Empty(t, got[source].candidate)
 	})
 
 	t.Run("lists the candidate once an attempt picked one", func(t *testing.T) {
 		g := testGate(t)
-		first, _, err := g.markSeen(source)
+		first, _, err := g.markSeen(source, testTimeout, testPolicy)
 		require.NoError(t, err)
 		_, err = g.recordCandidate(source, "cluster1-mysql-2")
 		require.NoError(t, err)
@@ -47,14 +49,14 @@ func TestFailovers(t *testing.T) {
 
 		require.NoError(t, err)
 		require.Len(t, got, 1)
-		assert.True(t, first.Equal(got[source].first), "want %s, got %s", first, got[source].first)
+		assert.True(t, first.first.Equal(got[source].mark.first), "want %s, got %s", first, got[source].mark)
 		assert.Equal(t, "cluster1-mysql-2", got[source].candidate)
 	})
 
 	t.Run("leaves out a mark gone idle", func(t *testing.T) {
 		g := testGate(t)
 		g.idle = time.Millisecond
-		_, _, err := g.markSeen(source)
+		_, _, err := g.markSeen(source, testTimeout, testPolicy)
 		require.NoError(t, err)
 
 		time.Sleep(10 * time.Millisecond)
@@ -79,7 +81,7 @@ func TestFailovers(t *testing.T) {
 
 	t.Run("leaves out a cleared mark", func(t *testing.T) {
 		g := testGate(t)
-		_, _, err := g.markSeen(source)
+		_, _, err := g.markSeen(source, testTimeout, testPolicy)
 		require.NoError(t, err)
 		require.NoError(t, g.clearSeen(source))
 
@@ -93,7 +95,7 @@ func TestFailovers(t *testing.T) {
 func TestRecordCandidate(t *testing.T) {
 	t.Run("reports the first and a changed candidate", func(t *testing.T) {
 		g := testGate(t)
-		first, _, err := g.markSeen(source)
+		first, _, err := g.markSeen(source, testTimeout, testPolicy)
 		require.NoError(t, err)
 
 		for _, step := range []struct {
@@ -112,7 +114,7 @@ func TestRecordCandidate(t *testing.T) {
 		at, ok, err := g.firstSeen(source)
 		require.NoError(t, err)
 		require.True(t, ok)
-		assert.True(t, first.Equal(at), "the candidate must not move the clock: want %s, got %s", first, at)
+		assert.True(t, first.first.Equal(at.first), "the candidate must not move the clock: want %s, got %s", first, at)
 	})
 
 	t.Run("does not report a candidate it failed to store", func(t *testing.T) {

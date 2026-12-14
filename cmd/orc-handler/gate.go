@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/pkg/errors"
 
+	apiv1 "github.com/percona/percona-server-mysql-operator/api/v1"
 	failoverlock "github.com/percona/percona-server-mysql-operator/cmd/internal/failover"
 	"github.com/percona/percona-server-mysql-operator/pkg/orchestrator"
 )
@@ -231,80 +233,123 @@ func (g *gate) markAge(dir, source string) (time.Duration, bool, error) {
 	return time.Since(fi.ModTime()), true, nil
 }
 
-// firstSeen returns when the failure of this source was first reported. The
-// failover timeout is measured from it, so it spans every retry orchestrator
-// makes rather than a single attempt: the attempts that leave a cluster stuck
-// are the ones that fail in under a second, over and over.
-func (g *gate) firstSeen(source string) (time.Time, bool, error) {
-	first, ok, stale, err := g.readSeen(source)
-	if err != nil {
-		return time.Time{}, false, err
-	}
-	if stale {
-		return time.Time{}, false, g.clearSeen(source)
+// seen is the first-seen mark of a source. the attempt that writes it pins
+// the timeout and policy for the whole failover: the flags only change with
+// orchestrator's config, and a failover judged by two timeouts at once could
+// be reported as aborted while it still runs
+type seen struct {
+	// first is when the failure was first reported; the timeout is measured
+	// from it, so it spans every retry orchestrator makes rather than a single
+	// attempt: the attempts that leave a cluster stuck are the ones that fail
+	// in under a second, over and over
+	first   time.Time
+	timeout time.Duration
+	policy  apiv1.FailoverPolicy
+}
+
+func (s seen) String() string {
+	return fmt.Sprintf("%s %s %s", s.first.Format(time.RFC3339Nano), s.timeout, s.policy)
+}
+
+func parseSeen(content string) (seen, error) {
+	fields := strings.Fields(content)
+	if len(fields) != 3 {
+		return seen{}, errors.Errorf("want 3 fields, got %d", len(fields))
 	}
 
-	return first, ok, nil
+	first, err := time.Parse(time.RFC3339Nano, fields[0])
+	if err != nil {
+		return seen{}, err
+	}
+
+	timeout, err := time.ParseDuration(fields[1])
+	if err != nil {
+		return seen{}, err
+	}
+	if timeout <= 0 {
+		return seen{}, errors.Errorf("timeout must be positive, got %s", timeout)
+	}
+
+	policy := apiv1.FailoverPolicy(fields[2])
+	if !policy.Valid() {
+		return seen{}, errors.Errorf("unknown policy %q", policy)
+	}
+
+	return seen{first: first, timeout: timeout, policy: policy}, nil
+}
+
+// firstSeen returns the first-seen mark of this source
+func (g *gate) firstSeen(source string) (seen, bool, error) {
+	mark, ok, stale, err := g.readSeen(source)
+	if err != nil {
+		return seen{}, false, err
+	}
+	if stale {
+		return seen{}, false, g.clearSeen(source)
+	}
+
+	return mark, ok, nil
 }
 
 // readSeen reads the mark without changing it. A mark gone idle or not written
 // by this binary is reported as stale.
-func (g *gate) readSeen(source string) (first time.Time, ok, stale bool, err error) {
+func (g *gate) readSeen(source string) (mark seen, ok, stale bool, err error) {
 	age, exists, err := g.markAge(seenDir, source)
 	if err != nil || !exists {
-		return time.Time{}, false, false, err
+		return seen{}, false, false, err
 	}
 
 	// The mark's mtime is the last attempt, its content the first one.
 	if age > g.idle {
-		return time.Time{}, false, true, nil
+		return seen{}, false, true, nil
 	}
 
 	path, err := g.markPath(seenDir, source)
 	if err != nil {
-		return time.Time{}, false, false, err
+		return seen{}, false, false, err
 	}
 
 	content, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
 		// cleared since the stat
-		return time.Time{}, false, false, nil
+		return seen{}, false, false, nil
 	}
 	if err != nil {
-		return time.Time{}, false, false, errors.Wrapf(err, "read %s", path)
+		return seen{}, false, false, errors.Wrapf(err, "read %s", path)
 	}
 
-	first, err = time.Parse(time.RFC3339Nano, strings.TrimSpace(string(content)))
+	mark, err = parseSeen(string(content))
 	if err != nil {
 		// Not a mark this binary wrote. Starting over beats timing a failure
 		// from garbage.
-		return time.Time{}, false, true, nil
+		return seen{}, false, true, nil
 	}
 
-	return first, true, false, nil
+	return mark, true, false, nil
 }
 
-// markSeen records an attempt at this source and returns when the first one
-// was made, and whether this is it. The first attempt starts the clock; later
-// ones leave it alone and only keep the mark from going idle, which matters
-// because an attempt may spend most of the budget waiting before it gives up.
-func (g *gate) markSeen(source string) (time.Time, bool, error) {
-	first, ok, err := g.firstSeen(source)
+// markSeen records an attempt at this source and returns the mark of the first
+// one, and whether this is it. the first attempt starts the clock with its own
+// timeout and policy; later ones leave the mark alone and only keep it from
+// going idle, which matters because an attempt may spend most of the budget
+// waiting before it gives up
+func (g *gate) markSeen(source string, timeout time.Duration, policy apiv1.FailoverPolicy) (seen, bool, error) {
+	mark, ok, err := g.firstSeen(source)
 	if err != nil {
-		return time.Time{}, false, err
+		return seen{}, false, err
 	}
 	if ok {
-		return first, false, g.touch(seenDir, source)
+		return mark, false, g.touch(seenDir, source)
 	}
 
 	// a new clock is a new failover, which has picked no candidate yet
 	if err := g.clearCandidate(source); err != nil {
-		return time.Time{}, false, err
+		return seen{}, false, err
 	}
 
-	now := time.Now()
+	mark = seen{first: time.Now(), timeout: timeout, policy: policy}
 
-	return now, true, g.write(seenDir, source, []byte(now.Format(time.RFC3339Nano)))
+	return mark, true, g.write(seenDir, source, []byte(mark.String()))
 }
 
 // recordCandidate stores the replica an attempt picked to promote and reports

@@ -7,6 +7,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	apiv1 "github.com/percona/percona-server-mysql-operator/api/v1"
 )
 
 func TestRecoveryStarted(t *testing.T) {
@@ -45,25 +47,41 @@ func TestParseClaims(t *testing.T) {
 }
 
 func TestParseFailovers(t *testing.T) {
-	got, err := parseFailovers("cluster1-mysql-0 2026-12-09T10:00:00.5Z\n\ncluster1-mysql-1 2026-12-09T11:00:00Z cluster1-mysql-2\n")
+	got, err := parseFailovers("cluster1-mysql-0 2026-12-09T10:00:00.5Z 1h0m0s Abort\n\n" +
+		"cluster1-mysql-1 2026-12-09T11:00:00Z 30m0s ForceWithPossibleDataLoss cluster1-mysql-2\n")
 	require.NoError(t, err)
 	assert.Equal(t, map[string]Failover{
-		"cluster1-mysql-0": {FirstSeen: time.Date(2026, 12, 9, 10, 0, 0, 5e8, time.UTC)},
-		"cluster1-mysql-1": {FirstSeen: time.Date(2026, 12, 9, 11, 0, 0, 0, time.UTC), Candidate: "cluster1-mysql-2"},
+		"cluster1-mysql-0": {
+			FirstSeen: time.Date(2026, 12, 9, 10, 0, 0, 5e8, time.UTC),
+			Timeout:   time.Hour,
+			Policy:    apiv1.FailoverPolicyAbort,
+		},
+		"cluster1-mysql-1": {
+			FirstSeen: time.Date(2026, 12, 9, 11, 0, 0, 0, time.UTC),
+			Timeout:   30 * time.Minute,
+			Policy:    apiv1.FailoverPolicyForce,
+			Candidate: "cluster1-mysql-2",
+		},
 	}, got)
 
 	got, err = parseFailovers("")
 	require.NoError(t, err)
 	assert.Empty(t, got)
 
-	_, err = parseFailovers("cluster1-mysql-0\n")
-	assert.EqualError(t, err, `unexpected line "cluster1-mysql-0"`)
+	_, err = parseFailovers("cluster1-mysql-0 2026-12-09T10:00:00Z\n")
+	assert.EqualError(t, err, `unexpected line "cluster1-mysql-0 2026-12-09T10:00:00Z"`)
 
-	_, err = parseFailovers("cluster1-mysql-0 2026-12-09T10:00:00Z cluster1-mysql-1 extra\n")
-	assert.EqualError(t, err, `unexpected line "cluster1-mysql-0 2026-12-09T10:00:00Z cluster1-mysql-1 extra"`)
+	_, err = parseFailovers("cluster1-mysql-0 2026-12-09T10:00:00Z 1h0m0s Abort cluster1-mysql-1 extra\n")
+	assert.EqualError(t, err, `unexpected line "cluster1-mysql-0 2026-12-09T10:00:00Z 1h0m0s Abort cluster1-mysql-1 extra"`)
 
-	_, err = parseFailovers("cluster1-mysql-0 yesterday\n")
+	_, err = parseFailovers("cluster1-mysql-0 yesterday 1h0m0s Abort\n")
 	assert.EqualError(t, err, `parse first seen of cluster1-mysql-0: parsing time "yesterday" as "2006-01-02T15:04:05.999999999Z07:00": cannot parse "yesterday" as "2006"`)
+
+	_, err = parseFailovers("cluster1-mysql-0 2026-12-09T10:00:00Z forever Abort\n")
+	assert.EqualError(t, err, `parse timeout of cluster1-mysql-0: time: invalid duration "forever"`)
+
+	_, err = parseFailovers("cluster1-mysql-0 2026-12-09T10:00:00Z 1h0m0s Retry\n")
+	assert.EqualError(t, err, `unknown policy "Retry" of cluster1-mysql-0`)
 }
 
 func TestUnacknowledgedRecoveriesEndpoint(t *testing.T) {

@@ -7,15 +7,15 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"time"
 
 	"github.com/pkg/errors"
 )
 
 // runFailovers prints every source whose failover the hook is still timing,
-// one per line, with the moment its failure was first seen and, once an
-// attempt picked one, the replica it promotes. The operator reads it to tell a
-// failover that is still within its timeout from one that gave up.
+// one per line, with the moment its failure was first seen, the timeout and
+// policy the failover runs under and, once an attempt picked one, the replica
+// it promotes. the operator reads it to tell a failover that is still within
+// its timeout from one that gave up
 func runFailovers(_ context.Context, _ []string) error {
 	timed, err := newGate().failovers()
 	if err != nil {
@@ -23,7 +23,7 @@ func runFailovers(_ context.Context, _ []string) error {
 	}
 
 	for _, source := range slices.Sorted(maps.Keys(timed)) {
-		line := source + " " + timed[source].first.Format(time.RFC3339Nano)
+		line := source + " " + timed[source].mark.String()
 		if timed[source].candidate != "" {
 			line += " " + timed[source].candidate
 		}
@@ -35,7 +35,7 @@ func runFailovers(_ context.Context, _ []string) error {
 
 // timedFailover is what the hook keeps about a source it is timing
 type timedFailover struct {
-	first     time.Time
+	mark      seen
 	candidate string
 }
 
@@ -54,7 +54,7 @@ func (g *gate) failovers() (map[string]timedFailover, error) {
 
 	timed := make(map[string]timedFailover, len(entries))
 	for _, e := range entries {
-		first, ok, _, err := g.readSeen(e.Name())
+		mark, ok, _, err := g.readSeen(e.Name())
 		if err != nil {
 			return nil, err
 		}
@@ -66,7 +66,7 @@ func (g *gate) failovers() (map[string]timedFailover, error) {
 		if err != nil {
 			return nil, err
 		}
-		timed[e.Name()] = timedFailover{first: first, candidate: candidate}
+		timed[e.Name()] = timedFailover{mark: mark, candidate: candidate}
 	}
 
 	return timed, nil

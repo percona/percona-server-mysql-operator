@@ -78,16 +78,16 @@ func runFailover(ctx context.Context, args []string) error {
 			return nil
 		}
 
-		remaining, err := budget(g, *source, *timeout)
+		mark, remaining, err := budget(g, *source, *timeout, policy)
 		if err != nil {
 			return err
 		}
 
 		stopSeen := g.keepSeen(ctx, *source)
 		if remaining <= 0 {
-			err = timedOut(ctx, g, *source, *target, *timeout, policy)
+			err = timedOut(ctx, g, *source, *target, mark.timeout, mark.policy)
 		} else {
-			err = failover(ctx, g, *source, *target, remaining, policy)
+			err = failover(ctx, g, *source, *target, remaining, mark.policy)
 		}
 		stopSeen()
 
@@ -222,15 +222,16 @@ func retry(ctx context.Context, wait time.Duration, fn func() error) error {
 	}
 }
 
-// budget returns what is left of the timeout for this source. It is measured
-// from the first attempt rather than per attempt.
-func budget(g *gate, source string, timeout time.Duration) (time.Duration, error) {
-	start, _, err := g.markSeen(source)
+// budget returns the failover's first-seen mark and what is left of its
+// timeout, measured from the first attempt rather than per attempt; the first
+// attempt's timeout and policy hold for the later ones too
+func budget(g *gate, source string, timeout time.Duration, policy apiv1.FailoverPolicy) (seen, time.Duration, error) {
+	mark, _, err := g.markSeen(source, timeout, policy)
 	if err != nil {
-		return 0, err
+		return seen{}, 0, err
 	}
 
-	return timeout - time.Since(start), nil
+	return mark, mark.timeout - time.Since(mark.first), nil
 }
 
 // timedOut applies the configured policy once the whole budget is spent.

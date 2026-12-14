@@ -116,6 +116,11 @@ func TestSetFailoverConditions(t *testing.T) {
 			onTimeout: apiv1.FailoverPolicyForce,
 			want:      want{writable: metav1.ConditionFalse, reason: reasonRecovering, inProgress: metav1.ConditionTrue},
 		},
+		"judged by the timeout the hook pinned": {
+			existing: []metav1.Condition{recovering},
+			obs:      failoverObservation{primary: dead, failover: orchestrator.Failover{FirstSeen: now.Add(-30 * time.Minute), Timeout: time.Minute}, seenKnown: true},
+			want:     want{writable: metav1.ConditionFalse, reason: reasonFailoverAborted},
+		},
 		"nothing timing a failover is not an abort": {
 			obs:  failoverObservation{primary: dead, seenKnown: true},
 			want: want{writable: metav1.ConditionFalse, reason: reasonNoWritablePrimary},
@@ -153,15 +158,22 @@ func TestSetFailoverConditions(t *testing.T) {
 
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
+			// what the hook pins at its first attempt, unless the case does
 			spec := &apiv1.FailoverSpec{OnTimeout: tt.onTimeout}
 			spec.SetDefaults()
+			if f := &tt.obs.failover; !f.FirstSeen.IsZero() {
+				if f.Timeout == 0 {
+					f.Timeout = spec.TimeoutDuration()
+				}
+				f.Policy = spec.OnTimeout
+			}
 			conds := append([]metav1.Condition(nil), tt.existing...)
 
-			setFailoverConditions(&conds, 3, spec, tt.obs, now)
+			setFailoverConditions(&conds, 3, tt.obs, now)
 
 			// updateFailoverConditions diffs one run and writes another
 			again := append([]metav1.Condition(nil), tt.existing...)
-			setFailoverConditions(&again, 3, spec, tt.obs, now)
+			setFailoverConditions(&again, 3, tt.obs, now)
 			assert.Equal(t, conds, again)
 
 			pw := meta.FindStatusCondition(conds, apiv1.ConditionPrimaryWritable)
@@ -204,9 +216,14 @@ func TestSetFailoverConditionsNamesTheDeadline(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			var conds []metav1.Condition
 
-			setFailoverConditions(&conds, 1, spec, failoverObservation{
-				primary:   &orchestrator.Instance{Key: orchestrator.InstanceKey{Hostname: "cluster1-mysql-0"}, Alias: "cluster1-mysql-0"},
-				failover:  orchestrator.Failover{FirstSeen: now.Add(-10 * time.Minute), Candidate: tt.candidate},
+			setFailoverConditions(&conds, 1, failoverObservation{
+				primary: &orchestrator.Instance{Key: orchestrator.InstanceKey{Hostname: "cluster1-mysql-0"}, Alias: "cluster1-mysql-0"},
+				failover: orchestrator.Failover{
+					FirstSeen: now.Add(-10 * time.Minute),
+					Timeout:   spec.TimeoutDuration(),
+					Policy:    spec.OnTimeout,
+					Candidate: tt.candidate,
+				},
 				seenKnown: true,
 			}, now)
 
@@ -1013,7 +1030,7 @@ func TestFailoverOfReadsFromLeader(t *testing.T) {
 		{cmd: orcURL("api/raft-state"), stdout: leader},
 		{
 			cmd:    []string{"/opt/percona/orc-handler", "failovers"},
-			stdout: []byte("leader-mysql-0 " + first.Format(time.RFC3339Nano) + " leader-mysql-2\n"),
+			stdout: []byte("leader-mysql-0 " + first.Format(time.RFC3339Nano) + " 2h0m0s ForceWithPossibleDataLoss leader-mysql-2\n"),
 		},
 	}}
 	cmd := &podRecordingClient{fakeClient: fc}
@@ -1026,6 +1043,8 @@ func TestFailoverOfReadsFromLeader(t *testing.T) {
 	got, known := r.failoverOf(t.Context(), cr, "leader-mysql-0")
 	require.True(t, known)
 	assert.True(t, first.Equal(got.FirstSeen))
+	assert.Equal(t, 2*time.Hour, got.Timeout)
+	assert.Equal(t, apiv1.FailoverPolicyForce, got.Policy)
 	assert.Equal(t, "leader-mysql-2", got.Candidate)
 	assert.Equal(t, len(fc.scripts), fc.execCount)
 	assert.Equal(t, []string{orchestrator.PodName(cr, 1), orchestrator.PodName(cr, 2), orchestrator.PodName(cr, 2)}, cmd.pods)

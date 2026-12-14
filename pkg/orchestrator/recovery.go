@@ -12,6 +12,7 @@ import (
 	"github.com/pkg/errors"
 	corev1 "k8s.io/api/core/v1"
 
+	apiv1 "github.com/percona/percona-server-mysql-operator/api/v1"
 	"github.com/percona/percona-server-mysql-operator/pkg/clientcmd"
 )
 
@@ -138,6 +139,10 @@ func parseClaims(out string) []string {
 type Failover struct {
 	// FirstSeen is when the hook first saw the source fail.
 	FirstSeen time.Time
+	// Timeout and Policy are what the failover runs under: the hook pins
+	// them at its first attempt, so they can differ from the current spec
+	Timeout time.Duration
+	Policy  apiv1.FailoverPolicy
 	// Candidate is the replica the latest attempt picked to promote, empty
 	// until one got that far.
 	Candidate string
@@ -162,7 +167,7 @@ func parseFailovers(out string) (map[string]Failover, error) {
 		if len(fields) == 0 {
 			continue
 		}
-		if len(fields) > 3 || len(fields) < 2 {
+		if len(fields) > 5 || len(fields) < 4 {
 			return nil, errors.Errorf("unexpected line %q", line)
 		}
 
@@ -171,9 +176,19 @@ func parseFailovers(out string) (map[string]Failover, error) {
 			return nil, errors.Wrapf(err, "parse first seen of %s", fields[0])
 		}
 
-		f := Failover{FirstSeen: first}
-		if len(fields) == 3 {
-			f.Candidate = fields[2]
+		timeout, err := time.ParseDuration(fields[2])
+		if err != nil {
+			return nil, errors.Wrapf(err, "parse timeout of %s", fields[0])
+		}
+
+		policy := apiv1.FailoverPolicy(fields[3])
+		if !policy.Valid() {
+			return nil, errors.Errorf("unknown policy %q of %s", policy, fields[0])
+		}
+
+		f := Failover{FirstSeen: first, Timeout: timeout, Policy: policy}
+		if len(fields) == 5 {
+			f.Candidate = fields[4]
 		}
 		failovers[fields[0]] = f
 	}

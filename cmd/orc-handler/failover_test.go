@@ -129,7 +129,7 @@ func TestBudget(t *testing.T) {
 	t.Run("the first attempt gets the whole timeout", func(t *testing.T) {
 		g := testGate(t)
 
-		remaining, err := budget(g, source, timeout)
+		_, remaining, err := budget(g, source, timeout, testPolicy)
 
 		require.NoError(t, err)
 		assert.InDelta(t, timeout, remaining, float64(time.Minute))
@@ -140,7 +140,7 @@ func TestBudget(t *testing.T) {
 		markSeen(t, g, source)
 		backdateSeen(t, g, source, 40*time.Minute)
 
-		remaining, err := budget(g, source, timeout)
+		_, remaining, err := budget(g, source, timeout, testPolicy)
 
 		require.NoError(t, err)
 		assert.InDelta(t, 20*time.Minute, remaining, float64(time.Minute))
@@ -151,7 +151,7 @@ func TestBudget(t *testing.T) {
 		markSeen(t, g, source)
 		backdateSeen(t, g, source, 2*timeout)
 
-		remaining, err := budget(g, source, timeout)
+		_, remaining, err := budget(g, source, timeout, testPolicy)
 
 		require.NoError(t, err)
 		assert.Negative(t, remaining)
@@ -164,14 +164,14 @@ func TestBudget(t *testing.T) {
 		g := testGate(t)
 
 		for range 5 {
-			remaining, err := budget(g, source, timeout)
+			_, remaining, err := budget(g, source, timeout, testPolicy)
 			require.NoError(t, err)
 			require.Positive(t, remaining)
 		}
 
 		backdateSeen(t, g, source, 2*timeout)
 
-		remaining, err := budget(g, source, timeout)
+		_, remaining, err := budget(g, source, timeout, testPolicy)
 		require.NoError(t, err)
 		assert.Negative(t, remaining)
 	})
@@ -182,7 +182,7 @@ func TestBudget(t *testing.T) {
 		markSeen(t, g, source)
 		backdateSeen(t, g, source, timeout+time.Hour)
 
-		remaining, err := budget(g, source, timeout)
+		_, remaining, err := budget(g, source, timeout, testPolicy)
 
 		require.NoError(t, err)
 		assert.Negative(t, remaining)
@@ -197,7 +197,7 @@ func TestBudget(t *testing.T) {
 
 		require.NoError(t, g.refreshSeen(source))
 
-		remaining, err := budget(g, source, timeout)
+		_, remaining, err := budget(g, source, timeout, testPolicy)
 		require.NoError(t, err)
 		assert.Negative(t, remaining)
 	})
@@ -207,7 +207,7 @@ func TestBudget(t *testing.T) {
 		markSeen(t, g, source)
 		require.NoError(t, backdate(t, g, seenDir, source, seenIdle+time.Minute))
 
-		remaining, err := budget(g, source, timeout)
+		_, remaining, err := budget(g, source, timeout, testPolicy)
 		require.NoError(t, err)
 		assert.InDelta(t, timeout, remaining, float64(time.Minute))
 
@@ -215,7 +215,22 @@ func TestBudget(t *testing.T) {
 		at, ok, err := g.firstSeen(source)
 		require.NoError(t, err)
 		require.True(t, ok)
-		assert.WithinDuration(t, time.Now(), at, time.Minute)
+		assert.WithinDuration(t, time.Now(), at.first, time.Minute)
+	})
+
+	// the flags only change with orchestrator's config, which may be reloaded
+	// while a failover is timed; the operator reports it by the pinned values
+	t.Run("later attempts keep the first attempt's timeout and policy", func(t *testing.T) {
+		g := testGate(t)
+		_, _, err := budget(g, source, timeout, apiv1.FailoverPolicyAbort)
+		require.NoError(t, err)
+
+		mark, remaining, err := budget(g, source, time.Minute, apiv1.FailoverPolicyForce)
+
+		require.NoError(t, err)
+		assert.Equal(t, timeout, mark.timeout)
+		assert.Equal(t, apiv1.FailoverPolicyAbort, mark.policy)
+		assert.InDelta(t, timeout, remaining, float64(time.Minute))
 	})
 
 	t.Run("sources are timed apart", func(t *testing.T) {
@@ -223,7 +238,7 @@ func TestBudget(t *testing.T) {
 		markSeen(t, g, source)
 		backdateSeen(t, g, source, 2*timeout)
 
-		remaining, err := budget(g, "other-host", timeout)
+		_, remaining, err := budget(g, "other-host", timeout, testPolicy)
 
 		require.NoError(t, err)
 		assert.Positive(t, remaining)

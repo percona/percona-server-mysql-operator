@@ -172,14 +172,13 @@ func (r *PerconaServerMySQLReconciler) writeFailoverConditions(ctx context.Conte
 		return r.reconcileAsyncFailoverBlocked(ctx, cr, obs.primary)
 	}
 
-	spec := cr.FailoverSpec()
 	now := time.Now()
 
 	return r.updateFailoverConditions(ctx, cr, func(conds *[]metav1.Condition) {
 		// left behind by crVersion < 1.4.0, drop once it's unsupported
 		meta.RemoveStatusCondition(conds, apiv1.ConditionAsyncFailoverBlocked) //nolint:staticcheck
 
-		setFailoverConditions(conds, cr.Generation, spec, obs, now)
+		setFailoverConditions(conds, cr.Generation, obs, now)
 	})
 }
 
@@ -251,7 +250,7 @@ func (r *PerconaServerMySQLReconciler) reconcileAsyncFailoverBlocked(
 
 // setFailoverConditions keeps PrimaryWritable up to date and sets
 // FailoverInProgress only while the hook is still within its timeout.
-func setFailoverConditions(conds *[]metav1.Condition, generation int64, spec *apiv1.FailoverSpec, obs failoverObservation, now time.Time) {
+func setFailoverConditions(conds *[]metav1.Condition, generation int64, obs failoverObservation, now time.Time) {
 	transition := metav1.NewTime(now)
 	writable := metav1.Condition{
 		Type:               apiv1.ConditionPrimaryWritable,
@@ -328,12 +327,15 @@ func setFailoverConditions(conds *[]metav1.Condition, generation int64, spec *ap
 		return
 	}
 
-	deadline := obs.failover.FirstSeen.Add(spec.TimeoutDuration())
+	// judged by what the hook runs under, not the spec: a timeout changed
+	// mid-failover only applies to the next one
+	f := obs.failover
+	deadline := f.FirstSeen.Add(f.Timeout)
 
 	// the timeout ends in a promotion under Force, not an abort; under Abort an
 	// attempt started before the deadline may still succeed for a while after it
-	recovering := spec.OnTimeout == apiv1.FailoverPolicyForce ||
-		now.Before(deadline.Add(orchestrator.FailoverOverrun(spec.TimeoutDuration())))
+	recovering := f.Policy == apiv1.FailoverPolicyForce ||
+		now.Before(deadline.Add(orchestrator.FailoverOverrun(f.Timeout)))
 
 	if !recovering {
 		setFailoverAborted(conds, writable)
@@ -352,7 +354,7 @@ func setFailoverConditions(conds *[]metav1.Condition, generation int64, spec *ap
 		LastTransitionTime: transition,
 		Message: fmt.Sprintf("Recovering the transactions stranded on %s before %s is promoted."+
 			" The cluster has no writable primary until that is done or until %s, when the %s policy applies.",
-			primary.Key.Hostname, promotedReplica(obs.failover), deadline.UTC().Format(time.RFC3339), spec.OnTimeout),
+			primary.Key.Hostname, promotedReplica(f), deadline.UTC().Format(time.RFC3339), f.Policy),
 	})
 }
 
