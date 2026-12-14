@@ -36,4 +36,9 @@ start_mysqld \
 	--skip-networking
 
 cleanup_clusterset_meta
+
+if [[ "${DROP_CLUSTER_METADATA:-false}" == "true" ]]; then
+	drop_cluster_metadata
+fi
+
 stop_mysqld
