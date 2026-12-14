@@ -2,6 +2,7 @@ package orchestrator
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"database/sql"
 	"database/sql/driver"
@@ -11,6 +12,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -60,6 +62,27 @@ type InstanceKey struct {
 type BinlogCoordinates struct {
 	LogFile string `json:"LogFile"`
 	LogPos  int64  `json:"LogPos"`
+}
+
+func (c BinlogCoordinates) compare(o BinlogCoordinates) int {
+	split := func(name string) (string, uint64, bool) {
+		dot := strings.LastIndexByte(name, '.')
+		if dot < 0 {
+			return "", 0, false
+		}
+		seq, err := strconv.ParseUint(name[dot+1:], 10, 64)
+		if err != nil {
+			return "", 0, false
+		}
+		return name[:dot], seq, true
+	}
+
+	cBase, cSeq, cOK := split(c.LogFile)
+	oBase, oSeq, oOK := split(o.LogFile)
+	if !cOK || !oOK || cBase != oBase {
+		return cmp.Or(strings.Compare(c.LogFile, o.LogFile), cmp.Compare(c.LogPos, o.LogPos))
+	}
+	return cmp.Or(cmp.Compare(cSeq, oSeq), cmp.Compare(c.LogPos, o.LogPos))
 }
 
 type Instance struct {

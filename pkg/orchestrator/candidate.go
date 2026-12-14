@@ -1,6 +1,10 @@
 package orchestrator
 
-import "sort"
+import (
+	"cmp"
+	"slices"
+	"strings"
+)
 
 // ReplicasOf returns the instances replicating from host.
 func ReplicasOf(instances []*Instance, host string) []*Instance {
@@ -15,50 +19,23 @@ func ReplicasOf(instances []*Instance, host string) []*Instance {
 	return replicas
 }
 
-// BestCandidate returns the replica best suited for promotion, whichever
-// instance it currently replicates from. It is the pick for a promotion forced
-// by hand, where the old primary may be gone from the topology already.
-func BestCandidate(instances []*Instance) (InstanceKey, bool) {
-	replicas := make([]*Instance, 0, len(instances))
-
-	for _, instance := range instances {
-		if instance.MasterKey.Hostname != "" {
-			replicas = append(replicas, instance)
-		}
-	}
-
-	if len(replicas) == 0 {
-		return InstanceKey{}, false
-	}
-
-	return MostUpToDate(replicas), true
-}
-
 // MostUpToDate returns the replica with the least to catch up on.
 func MostUpToDate(replicas []*Instance) InstanceKey {
-	sort.SliceStable(replicas, func(i, j int) bool {
-		return betterCandidate(replicas[i], replicas[j])
-	})
-
-	return replicas[0].Key
+	return slices.MinFunc(replicas, comparePromotion).Key
 }
 
-func betterCandidate(a, b *Instance) bool {
-	if (len(a.Problems) == 0) != (len(b.Problems) == 0) {
-		return len(a.Problems) == 0
+func comparePromotion(a, b *Instance) int {
+	rank := func(hasProblems bool) int {
+		if hasProblems {
+			return 1
+		}
+		return 0
 	}
 
-	if a.ExecBinlogCoordinates != b.ExecBinlogCoordinates {
-		return ahead(a.ExecBinlogCoordinates, b.ExecBinlogCoordinates)
-	}
-
-	return a.Key.Hostname < b.Key.Hostname
-}
-
-func ahead(a, b BinlogCoordinates) bool {
-	if a.LogFile != b.LogFile {
-		return a.LogFile > b.LogFile
-	}
-
-	return a.LogPos > b.LogPos
+	return cmp.Or(
+		cmp.Compare(rank(len(a.Problems) > 0), rank(len(b.Problems) > 0)),
+		cmp.Compare(b.gtidCount(), a.gtidCount()),
+		b.ExecBinlogCoordinates.compare(a.ExecBinlogCoordinates),
+		strings.Compare(a.Key.Hostname, b.Key.Hostname),
+	)
 }

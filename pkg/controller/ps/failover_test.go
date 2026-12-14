@@ -659,3 +659,66 @@ func TestReplicationLagCondition(t *testing.T) {
 	assert.Contains(t, cond.Message, "async-failover-mysql-1 (142s), async-failover-mysql-2")
 	assert.Contains(t, cond.Message, "ReasonableReplicationLagSeconds")
 }
+
+func TestForcePromoteCandidate(t *testing.T) {
+	const uuid = "3e11fa47-71ca-11e1-9e33-c80aa9429562"
+	inst := func(host, source, gtids string) *orchestrator.Instance {
+		return &orchestrator.Instance{
+			Key:             orchestrator.InstanceKey{Hostname: host, Port: 3306},
+			Alias:           host,
+			MasterKey:       orchestrator.InstanceKey{Hostname: source, Port: 3306},
+			ExecutedGtidSet: gtids,
+		}
+	}
+
+	tests := map[string]struct {
+		instances  []*orchestrator.Instance
+		value      string
+		want       string
+		wantErrMsg string
+	}{
+		"named instance": {
+			instances: []*orchestrator.Instance{inst("mysql-0", "", uuid+":1-10"), inst("mysql-1", "mysql-0", uuid+":1-5")},
+			value:     "mysql-1",
+			want:      "mysql-1",
+		},
+		"named instance outside the cluster": {
+			instances:  []*orchestrator.Instance{inst("mysql-0", "", uuid+":1-10")},
+			value:      "mysql-9",
+			wantErrMsg: "mysql-9 is not an instance of this cluster",
+		},
+		"operator picks the replica with the most GTIDs whatever its source": {
+			instances: []*orchestrator.Instance{
+				inst("mysql-1", "mysql-0", uuid+":1-114"),
+				inst("mysql-2", "mysql-1", uuid+":1-160"),
+			},
+			value: forcePromoteAny,
+			want:  "mysql-2",
+		},
+		"instances without a source are not candidates": {
+			instances: []*orchestrator.Instance{
+				inst("mysql-0", "", uuid+":1-500"),
+				inst("mysql-1", "mysql-0", uuid+":1-10"),
+			},
+			value: forcePromoteAny,
+			want:  "mysql-1",
+		},
+		"no replica to promote": {
+			instances:  []*orchestrator.Instance{inst("mysql-0", "", uuid+":1-10")},
+			value:      forcePromoteAny,
+			wantErrMsg: "the cluster has no replica to promote",
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			got, err := forcePromoteCandidate(tt.instances, tt.value)
+			if tt.wantErrMsg != "" {
+				require.ErrorContains(t, err, tt.wantErrMsg)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}

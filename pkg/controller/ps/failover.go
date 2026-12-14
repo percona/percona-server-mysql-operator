@@ -273,12 +273,17 @@ func forcePromoteCandidate(instances []*orchestrator.Instance, value string) (st
 		return "", errors.Errorf("%s is not an instance of this cluster, refusing to promote it", value)
 	}
 
-	candidate, ok := orchestrator.BestCandidate(instances)
-	if !ok {
+	replicas := make([]*orchestrator.Instance, 0, len(instances))
+	for _, instance := range instances {
+		if instance.MasterKey.Hostname != "" {
+			replicas = append(replicas, instance)
+		}
+	}
+	if len(replicas) == 0 {
 		return "", errors.New("the cluster has no replica to promote")
 	}
 
-	return candidate.Hostname, nil
+	return orchestrator.MostUpToDate(replicas).Hostname, nil
 }
 
 // staleRecoveryComment is what orchestrator's audit shows for the
