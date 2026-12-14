@@ -192,11 +192,22 @@ create_default_cnf() {
 
 	if [[ ${HOSTNAME} =~ "-xb-" ]]; then
 		FQDN=${HOSTNAME}
+		REPORT_HOST=${FQDN}
 	else
 		CLUSTER_NAME="$(hostname -f | cut -d'.' -f2)"
 		SERVER_NUM=${HOSTNAME/$CLUSTER_NAME-/}
 		SERVER_ID=$(server_id)
 		FQDN="${HOSTNAME}.${SERVICE_NAME}.$(</var/run/secrets/kubernetes.io/serviceaccount/namespace)"
+		REPORT_HOST=${FQDN}
+		# With spec.mysql.expose.advertiseExternalAddress the pod announces its
+		# per-pod LoadBalancer address. Wait for it; never fall back to FQDN.
+		if [[ -n ${ADVERTISED_ADDRESS_DIR} ]]; then
+			until [[ -s "${ADVERTISED_ADDRESS_DIR}/${HOSTNAME}" ]]; do
+				echo "Waiting for advertised address in ${ADVERTISED_ADDRESS_DIR}/${HOSTNAME}"
+				sleep 5
+			done
+			REPORT_HOST=$(tr -d '[:space:]' <"${ADVERTISED_ADDRESS_DIR}/${HOSTNAME}")
+		fi
 	fi
 
 	echo '[mysqld]' >$CFG
@@ -208,7 +219,7 @@ create_default_cnf() {
 	sed -i "/\[mysqld\]/a read_only=ON" $CFG
 	sed -i "/\[mysqld\]/a server_id=${SERVER_ID}" $CFG
 	sed -i "/\[mysqld\]/a admin-address=${POD_IP}" $CFG
-	sed -i "/\[mysqld\]/a report_host=${FQDN}" $CFG
+	sed -i "/\[mysqld\]/a report_host=${REPORT_HOST}" $CFG
 	sed -i "/\[mysqld\]/a report_port=3306" $CFG
 	sed -i "/\[mysqld\]/a gtid-mode=ON" $CFG
 	sed -i "/\[mysqld\]/a enforce-gtid-consistency=ON" $CFG

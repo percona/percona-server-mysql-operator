@@ -756,18 +756,20 @@ func TestPodService(t *testing.T) {
 		Spec: apiv1.PerconaServerMySQLSpec{
 			MySQL: apiv1.MySQLSpec{
 				ClusterType: apiv1.ClusterTypeGR,
-				Expose: apiv1.ServiceExposeTogglable{
-					Enabled: true,
-					ServiceExpose: apiv1.ServiceExpose{
-						Type: corev1.ServiceTypeLoadBalancer,
-						Labels: map[string]string{
-							"custom-label": "custom-value",
+				Expose: apiv1.MySQLExpose{
+					ServiceExposeTogglable: apiv1.ServiceExposeTogglable{
+						Enabled: true,
+						ServiceExpose: apiv1.ServiceExpose{
+							Type: corev1.ServiceTypeLoadBalancer,
+							Labels: map[string]string{
+								"custom-label": "custom-value",
+							},
+							Annotations: map[string]string{
+								"custom-annotation": "custom-annotation-value",
+							},
+							LoadBalancerSourceRanges:      []string{"10.0.0.0/8"},
+							AllocateLoadBalancerNodePorts: new(false),
 						},
-						Annotations: map[string]string{
-							"custom-annotation": "custom-annotation-value",
-						},
-						LoadBalancerSourceRanges:      []string{"10.0.0.0/8"},
-						AllocateLoadBalancerNodePorts: new(false),
 					},
 				},
 			},
@@ -776,13 +778,24 @@ func TestPodService(t *testing.T) {
 
 	tests := map[string]struct {
 		serviceType                 corev1.ServiceType
+		advertiseExternalAddress    bool
 		expectLoadBalancer          bool
 		expectExternalTrafficPolicy bool
+		expectPublishNotReady       bool
 	}{
 		"LoadBalancer service for GR": {
 			serviceType:                 corev1.ServiceTypeLoadBalancer,
 			expectLoadBalancer:          true,
 			expectExternalTrafficPolicy: true,
+		},
+		// The Service address is the member's report_host, which MySQL Shell
+		// connects to while the pod is still bootstrapping (not ready).
+		"LoadBalancer service for GR advertising its external address": {
+			serviceType:                 corev1.ServiceTypeLoadBalancer,
+			advertiseExternalAddress:    true,
+			expectLoadBalancer:          true,
+			expectExternalTrafficPolicy: true,
+			expectPublishNotReady:       true,
 		},
 		"NodePort service for GR": {
 			serviceType:                 corev1.ServiceTypeNodePort,
@@ -799,6 +812,7 @@ func TestPodService(t *testing.T) {
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
 			cr.Spec.MySQL.Expose.Type = tt.serviceType
+			cr.Spec.MySQL.Expose.AdvertiseExternalAddress = tt.advertiseExternalAddress
 
 			service := PodService(cr, tt.serviceType, podName)
 
@@ -835,6 +849,7 @@ func TestPodService(t *testing.T) {
 			}
 
 			assert.Equal(t, cr.Spec.MySQL.Expose.InternalTrafficPolicy, service.Spec.InternalTrafficPolicy)
+			assert.Equal(t, tt.expectPublishNotReady, service.Spec.PublishNotReadyAddresses)
 		})
 	}
 }
@@ -1044,4 +1059,87 @@ func TestHeadlessServicePublishesNotReadyAddresses(t *testing.T) {
 			assert.True(t, HeadlessService(cr).Spec.PublishNotReadyAddresses)
 		})
 	}
+}
+
+func TestStatefulSetAdvertisedAddresses(t *testing.T) {
+	const ns = "mysql-ns"
+
+	newCR := func(t *testing.T, advertise bool) *apiv1.PerconaServerMySQL {
+		t.Helper()
+		cr := readDefaultCluster(t, "cluster", ns)
+		cr.Spec.CRVersion = version.Version()
+		cr.Spec.MySQL.ClusterType = apiv1.ClusterTypeGR
+		cr.Spec.MySQL.Expose.Enabled = true
+		cr.Spec.MySQL.Expose.Type = corev1.ServiceTypeLoadBalancer
+		cr.Spec.MySQL.Expose.AdvertiseExternalAddress = advertise
+		require.NoError(t, cr.CheckNSetDefaults(t.Context(), &platform.ServerVersion{Platform: platform.Kubernetes}))
+		return cr
+	}
+
+	findVolume := func(sts *appsv1.StatefulSet) *corev1.Volume {
+		for i, v := range sts.Spec.Template.Spec.Volumes {
+			if v.Name == "advertised-addresses" {
+				return &sts.Spec.Template.Spec.Volumes[i]
+			}
+		}
+		return nil
+	}
+
+	mysqlContainer := func(t *testing.T, sts *appsv1.StatefulSet) corev1.Container {
+		t.Helper()
+		for _, c := range sts.Spec.Template.Spec.Containers {
+			if c.Name == AppName {
+				return c
+			}
+		}
+		t.Fatal("mysql container not found")
+		return corev1.Container{}
+	}
+
+	findMount := func(c corev1.Container) *corev1.VolumeMount {
+		for i, m := range c.VolumeMounts {
+			if m.Name == "advertised-addresses" {
+				return &c.VolumeMounts[i]
+			}
+		}
+		return nil
+	}
+
+	findEnv := func(c corev1.Container) *corev1.EnvVar {
+		for i, e := range c.Env {
+			if e.Name == "ADVERTISED_ADDRESS_DIR" {
+				return &c.Env[i]
+			}
+		}
+		return nil
+	}
+
+	t.Run("flag on", func(t *testing.T) {
+		sts := StatefulSet(newCR(t, true), "init-image", "", "", "", &corev1.Secret{})
+
+		vol := findVolume(sts)
+		require.NotNil(t, vol)
+		require.NotNil(t, vol.ConfigMap)
+		assert.Equal(t, "cluster-mysql-advertised-addresses", vol.ConfigMap.Name)
+		assert.Equal(t, new(true), vol.ConfigMap.Optional)
+
+		c := mysqlContainer(t, sts)
+		mount := findMount(c)
+		require.NotNil(t, mount)
+		assert.Equal(t, "/etc/mysql/advertised-addresses", mount.MountPath)
+		assert.True(t, mount.ReadOnly)
+
+		env := findEnv(c)
+		require.NotNil(t, env)
+		assert.Equal(t, "/etc/mysql/advertised-addresses", env.Value)
+	})
+
+	t.Run("flag off", func(t *testing.T) {
+		sts := StatefulSet(newCR(t, false), "init-image", "", "", "", &corev1.Secret{})
+
+		assert.Nil(t, findVolume(sts))
+		c := mysqlContainer(t, sts)
+		assert.Nil(t, findMount(c))
+		assert.Nil(t, findEnv(c))
+	})
 }
