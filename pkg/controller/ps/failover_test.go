@@ -49,13 +49,10 @@ func TestHasWritablePrimary(t *testing.T) {
 	}
 }
 
-// Orchestrator only clears a read-only primary for clusters its recovery filters
-// match, so a single pod or a cluster with autoRecovery off needs the operator.
+// Orchestrator clears a read-only primary with replicas, whatever the recovery
+// filters say, so the operator only has to for a single pod.
 func TestPrimaryNeedsWriteable(t *testing.T) {
-	replicas := []orchestrator.InstanceKey{{Hostname: "cluster1-mysql-1", Port: 3306}}
-	readOnly := orchestrator.Instance{
-		Alias: "cluster1-mysql-0", IsLastCheckValid: true, ReadOnly: true, Replicas: replicas,
-	}
+	readOnly := orchestrator.Instance{Alias: "cluster1-mysql-0", IsLastCheckValid: true, ReadOnly: true}
 	downtimed := func(reason string) orchestrator.Instance {
 		i := readOnly
 		i.IsDowntimed = true
@@ -64,93 +61,49 @@ func TestPrimaryNeedsWriteable(t *testing.T) {
 	}
 
 	tests := map[string]struct {
-		crVersion    string
-		size         int32
-		autoRecovery bool
-		primary      orchestrator.Instance
-		expected     bool
+		size     int32
+		primary  orchestrator.Instance
+		expected bool
 	}{
-		"read only with autoRecovery off": {
-			crVersion: "1.4.0",
-			size:      3,
-			primary:   readOnly,
-			expected:  true,
+		"read only single pod": {
+			size:     1,
+			primary:  readOnly,
+			expected: true,
 		},
-		"read only with autoRecovery on": {
-			crVersion:    "1.4.0",
-			size:         3,
-			autoRecovery: true,
-			primary:      readOnly,
+		"read only with replicas": {
+			size: 3,
+			primary: orchestrator.Instance{
+				Alias: "cluster1-mysql-0", IsLastCheckValid: true, ReadOnly: true,
+				Replicas: []orchestrator.InstanceKey{{Hostname: "cluster1-mysql-1", Port: 3306}},
+			},
 		},
-		"read only with autoRecovery off before 1.4.0": {
-			crVersion: "1.3.0",
-			size:      3,
-			primary:   readOnly,
+		"writable single pod": {
+			size:    1,
+			primary: orchestrator.Instance{Alias: "cluster1-mysql-0", IsLastCheckValid: true},
 		},
-		"read only single pod with autoRecovery on": {
-			crVersion:    "1.4.0",
-			size:         1,
-			autoRecovery: true,
-			primary:      readOnly,
-			expected:     true,
-		},
-		"read only without replicas with autoRecovery off": {
-			crVersion: "1.4.0",
-			size:      3,
-			primary:   orchestrator.Instance{Alias: "cluster1-mysql-0", IsLastCheckValid: true, ReadOnly: true},
-		},
-		"read only single pod without replicas": {
-			crVersion: "1.4.0",
-			size:      1,
-			primary:   orchestrator.Instance{Alias: "cluster1-mysql-0", IsLastCheckValid: true, ReadOnly: true},
-			expected:  true,
-		},
-		"writable": {
-			crVersion: "1.4.0",
-			size:      3,
-			primary:   orchestrator.Instance{Alias: "cluster1-mysql-0", IsLastCheckValid: true},
-		},
-		"dead and remembered as read only": {
-			crVersion: "1.4.0",
-			size:      3,
-			primary:   orchestrator.Instance{Alias: "cluster1-mysql-0", ReadOnly: true, Replicas: replicas},
-		},
-		"downtimed for a switchover": {
-			crVersion: "1.4.0",
-			size:      3,
-			primary:   downtimed(orchestrator.DowntimeReasonSwitchover),
-		},
-		"downtimed for a forced promotion": {
-			crVersion: "1.4.0",
-			size:      3,
-			primary:   downtimed(orchestrator.DowntimeReasonForcePromote),
+		"dead single pod remembered as read only": {
+			size:    1,
+			primary: orchestrator.Instance{Alias: "cluster1-mysql-0", ReadOnly: true},
 		},
 		"single pod downtimed for a switchover": {
-			crVersion: "1.4.0",
-			size:      1,
-			primary:   downtimed(orchestrator.DowntimeReasonSwitchover),
+			size:    1,
+			primary: downtimed(orchestrator.DowntimeReasonSwitchover),
 		},
-		"downtimed for a backup with autoRecovery off": {
-			crVersion: "1.4.0",
-			size:      3,
-			primary:   downtimed("ps-backup-backup1"),
-			expected:  true,
+		"single pod downtimed for a forced promotion": {
+			size:    1,
+			primary: downtimed(orchestrator.DowntimeReasonForcePromote),
 		},
 		"single pod downtimed for a backup": {
-			crVersion:    "1.4.0",
-			size:         1,
-			autoRecovery: true,
-			primary:      downtimed("ps-backup-backup1"),
-			expected:     true,
+			size:     1,
+			primary:  downtimed("ps-backup-backup1"),
+			expected: true,
 		},
 	}
 
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
 			cr := &apiv1.PerconaServerMySQL{}
-			cr.Spec.CRVersion = tt.crVersion
 			cr.Spec.MySQL.Size = tt.size
-			cr.Spec.MySQL.AutoRecovery = tt.autoRecovery
 
 			assert.Equal(t, tt.expected, primaryNeedsWriteable(cr, &tt.primary))
 		})

@@ -16,8 +16,8 @@ commands:
           exit 1
       fi
 
-      # No recovery ran, so the hook never did either. FailoverWaiting is the
-      # hook's first event; the others come only once its budget is spent.
+      # No failover started, so the hook never ran for one. FailoverWaiting is
+      # the hook's first event; the others come only once its budget is spent.
       if kubectl -n "${NAMESPACE}" get events --field-selector "involvedObject.name=${cluster}" \
           -o jsonpath='{range .items[*]}{.reason}{"\n"}{end}' | grep -qE '^(FailoverWaiting|FailoverBlocked|FailoverForced)$'; then
           kubectl -n "${NAMESPACE}" get events --field-selector "involvedObject.name=${cluster}"

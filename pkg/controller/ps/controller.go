@@ -1700,8 +1700,8 @@ func (r *PerconaServerMySQLReconciler) reconcileReplication(ctx context.Context,
 		return errors.Wrap(err, "get mysql pods")
 	}
 
-	// orchestrator's hooks label a promoted primary, but nothing labels a
-	// primary that restarted in place, e.g. with autoRecovery off
+	// orchestrator's post hook labels the primary after each recovery, but a
+	// single pod has none, and a label that failed once is never retried
 	if writable && !inTakeover(primary) {
 		if err := r.ensurePrimaryLabel(ctx, mysqlPods, primary.Alias); err != nil {
 			return errors.Wrap(err, "ensure primary label")

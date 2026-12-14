@@ -40,10 +40,11 @@ commands:
           retry=$((retry + 1))
       done
 
-      # Orchestrator sees the DeadMaster within seconds, and a recovery it
-      # starts runs the hook, which records FailoverWaiting on its first
-      # attempt. The promotion itself would wait out the whole failover budget,
-      # so the step's assert looks for the event, not a new primary.
+      # Orchestrator sees the DeadMaster within seconds. A recovery started
+      # despite the filters would run the hook, which records FailoverWaiting
+      # on its first attempt, while the promotion itself would wait out the
+      # whole failover budget, so the step's assert looks for the event, not a
+      # new primary.
       for _ in $(seq 24); do
           primary=$(get_primary_from_label 2>/dev/null || true)
           if [[ -n ${primary} ]]; then

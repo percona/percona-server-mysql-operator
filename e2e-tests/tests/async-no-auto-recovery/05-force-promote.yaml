@@ -19,6 +19,11 @@ commands:
       primary_after=$(wait_for_primary "changed:${dead}" 600)
       echo "Forced the promotion of ${primary_after}"
 
+      # The old primary was killed while pt-heartbeat wrote to it, so it may
+      # hold a transaction the promoted replica never got, and bootstrap refuses
+      # to clone over it. Its volume goes before the pod is let back in, as for
+      # a node lost with its disk.
+      delete_pvc "datadir-${dead}"
       kubectl -n "${NAMESPACE}" delete resourcequota no-new-pods
       # The StatefulSet controller backs off after the refused creations; an
       # update wakes it up.

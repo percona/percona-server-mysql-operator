@@ -13,9 +13,10 @@ commands:
 
       primary=$(get_primary_from_label)
 
-      # A restarted primary comes back read-only. The empty recovery filters
-      # keep orchestrator from clearing that, so the operator must, or every
-      # restart of the primary is an outage.
+      # A restarted primary comes back read-only. Orchestrator's
+      # RecoverNonWriteableMaster isn't gated by the recovery filters, so it
+      # still clears that with autoRecovery off; otherwise every restart of the
+      # primary would be an outage.
       kubectl -n "${NAMESPACE}" delete pod "${primary}"
 
       wait_cluster_consistency_async "${cluster}" 3 3
