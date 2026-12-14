@@ -342,7 +342,7 @@ func setFailoverConditions(conds *[]metav1.Condition, generation int64, obs fail
 	// the timeout ends in a promotion under Force, not an abort; under Abort an
 	// attempt started before the deadline may still succeed for a while after it
 	recovering := f.Policy == apiv1.FailoverPolicyForce ||
-		now.Before(deadline.Add(orchestrator.FailoverOverrun(f.Timeout)))
+		now.Before(deadline.Add(orchestrator.FailoverOverrun))
 
 	if !recovering {
 		setFailoverAborted(conds, writable)

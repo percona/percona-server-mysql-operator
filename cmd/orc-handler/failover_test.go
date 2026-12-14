@@ -396,3 +396,19 @@ func TestRetry(t *testing.T) {
 		require.EqualError(t, err, "connection refused")
 	})
 }
+
+// The worker gets only what the steps before it left of the budget, and never
+// the zero it would take as no limit.
+func TestWorkerTimeout(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+
+	timeout, err := workerTimeout(now.Add(90*time.Second), now)
+	require.NoError(t, err)
+	assert.Equal(t, 90*time.Second, timeout)
+
+	_, err = workerTimeout(now, now)
+	assert.EqualError(t, err, "the budget ran out 0s ago, before the worker started")
+
+	_, err = workerTimeout(now.Add(-time.Second), now)
+	assert.EqualError(t, err, "the budget ran out 1s ago, before the worker started")
+}

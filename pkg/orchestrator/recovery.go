@@ -40,12 +40,10 @@ const (
 )
 
 // FailoverOverrun is how long past its timeout a failover may still succeed:
-// an attempt started just before the timeout picks the candidate, waits for
-// the source pod, fetches the binary logs for the rest of the timeout, probes
-// the source, registers the candidate, and orchestrator then promotes it.
-func FailoverOverrun(timeout time.Duration) time.Duration {
-	return min(SourcePodWait, timeout) + ProbeTimeout + 2*CandidateTimeout + HookExecSlack + promotionSlack
-}
+// the worker fetches the binary logs until the timeout, then the hook probes
+// the source, registers the candidate, and orchestrator promotes it.
+// Everything before the worker is spent from the timeout.
+const FailoverOverrun = ProbeTimeout + CandidateTimeout + HookExecSlack + promotionSlack
 
 // Recovery is an entry of orchestrator's recovery audit.
 type Recovery struct {

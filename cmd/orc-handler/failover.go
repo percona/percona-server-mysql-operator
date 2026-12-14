@@ -90,7 +90,7 @@ func runFailover(ctx context.Context, args []string) error {
 		if remaining <= 0 {
 			err = timedOut(ctx, g, *source, *target, mark.timeout, mark.policy)
 		} else {
-			err = failover(ctx, g, *source, *target, remaining, mark.policy)
+			err = failover(ctx, g, *source, *target, mark.first.Add(mark.timeout), mark.policy)
 		}
 		stopSeen()
 
@@ -348,7 +348,9 @@ func guardedFailover(ctx context.Context, g *gate, source, uid string, do func(c
 	return nil
 }
 
-func failover(ctx context.Context, g *gate, source, target string, timeout time.Duration, policy apiv1.FailoverPolicy) error {
+// failover recovers the source's stranded transactions onto the candidate by
+// deadline, the end of the failover's budget
+func failover(ctx context.Context, g *gate, source, target string, deadline time.Time, policy apiv1.FailoverPolicy) error {
 	log := log.WithName("failover")
 
 	c, orcPod, candidate, others, err := candidateFor(ctx, source, target)
@@ -370,11 +372,16 @@ func failover(ctx context.Context, g *gate, source, target string, timeout time.
 		c.event(ctx, corev1.EventTypeNormal, naming.EventFailoverWaiting,
 			"Recovering the transactions stranded on %s onto %s before it is promoted. The cluster has no"+
 				" writable primary until that is done, for up to %s; then the %s policy applies.",
-			source, candidate.Hostname, timeout.Round(time.Second), policy)
+			source, candidate.Hostname, time.Until(deadline).Round(time.Second), policy)
 	}
 
-	if err := waitForSourcePod(ctx, c, source, min(orchestrator.SourcePodWait, timeout)); err != nil {
+	if err := waitForSourcePod(ctx, c, source, min(orchestrator.SourcePodWait, time.Until(deadline))); err != nil {
 		return err
+	}
+
+	timeout, err := workerTimeout(deadline, time.Now())
+	if err != nil {
+		return errors.Wrapf(err, "recover the transactions stranded on %s", source)
 	}
 
 	log.Info("Applying missing binary logs", "candidate", candidate.Hostname, "source", source)
@@ -395,6 +402,18 @@ func failover(ctx context.Context, g *gate, source, target string, timeout time.
 
 	log.Info("Registered the promotion candidate", "candidate", candidate.Hostname, "banned", len(others))
 	return nil
+}
+
+// workerTimeout is what is left of the budget for the worker: the steps before
+// it must not push a success past the deadline FailoverOverrun counts from. The
+// worker takes a zero timeout as no limit.
+func workerTimeout(deadline, now time.Time) (time.Duration, error) {
+	timeout := deadline.Sub(now)
+	if timeout <= 0 {
+		return 0, errors.Errorf("the budget ran out %s ago, before the worker started", -timeout)
+	}
+
+	return timeout, nil
 }
 
 // registerCandidate registers candidate as the replica to promote and the

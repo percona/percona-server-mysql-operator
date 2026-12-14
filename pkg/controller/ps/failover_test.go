@@ -103,12 +103,12 @@ func TestSetFailoverConditions(t *testing.T) {
 			want: want{writable: metav1.ConditionFalse, reason: reasonRecovering, inProgress: metav1.ConditionTrue},
 		},
 		"past the timeout while the last attempt may still succeed": {
-			obs:  failoverObservation{primary: dead, failover: orchestrator.Failover{FirstSeen: now.Add(-time.Hour - 3*time.Minute - 30*time.Second)}, seenKnown: true},
+			obs:  failoverObservation{primary: dead, failover: orchestrator.Failover{FirstSeen: now.Add(-time.Hour - orchestrator.FailoverOverrun + time.Second)}, seenKnown: true},
 			want: want{writable: metav1.ConditionFalse, reason: reasonRecovering, inProgress: metav1.ConditionTrue},
 		},
 		"past the timeout and the last attempt": {
 			existing: []metav1.Condition{recovering},
-			obs:      failoverObservation{primary: dead, failover: orchestrator.Failover{FirstSeen: now.Add(-time.Hour - 4*time.Minute)}, seenKnown: true},
+			obs:      failoverObservation{primary: dead, failover: orchestrator.Failover{FirstSeen: now.Add(-time.Hour - orchestrator.FailoverOverrun - time.Second)}, seenKnown: true},
 			want:     want{writable: metav1.ConditionFalse, reason: reasonFailoverAborted},
 		},
 		"past the timeout with a policy that promotes anyway": {
