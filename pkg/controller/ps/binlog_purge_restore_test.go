@@ -229,8 +229,12 @@ func TestReconcileBinlogPurgeRestoreLease(t *testing.T) {
 		})
 		cached := fake.NewClientBuilder().WithScheme(newScheme(t)).
 			WithObjects(append(binlogServerObjects(cr), cr)...).WithStatusSubresource(cr).Build()
+		// The API server sees the cluster and the binlog server pod as well,
+		// so the purge waits for the binlog server to stop.
+		apiCR := cr.DeepCopy()
 		api := fake.NewClientBuilder().WithScheme(newScheme(t)).
-			WithObjects(restoreLease(cr, "restore1"), testRestore(cr, "restore1", apiv1.RestoreNew)).Build()
+			WithObjects(append(binlogServerObjects(cr), apiCR, restoreLease(cr, "restore1"), testRestore(cr, "restore1", apiv1.RestoreNew))...).
+			WithStatusSubresource(apiCR).Build()
 		r := &PerconaServerMySQLReconciler{Client: cached, APIReader: api, Scheme: cached.Scheme(), Recorder: record.NewFakeRecorder(10)}
 
 		require.NoError(t, r.reconcileBinlogPurge(t.Context(), cr))
