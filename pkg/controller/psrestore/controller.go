@@ -297,6 +297,15 @@ func (r *PerconaServerMySQLRestoreReconciler) Reconcile(ctx context.Context, req
 		// API server, not from the cache: the binlog purge sets its condition
 		// before it re-checks the restore lease, so either the purge sees this
 		// restore and backs off, or this restore sees the purge and waits.
+		if cr.Status.State == apiv1.RestoreError {
+			reset := cr.DeepCopy()
+			reset.Status = status
+			if err := r.Status().Update(ctx, reset); err != nil {
+				return ctrl.Result{}, errors.Wrap(err, "reset restore status before checking binlog purge")
+			}
+			cr = reset
+		}
+
 		purgeInProgress, err := r.binlogPurgeInProgress(ctx, cluster)
 		if err != nil {
 			return ctrl.Result{}, errors.Wrap(err, "check binlog purge")
