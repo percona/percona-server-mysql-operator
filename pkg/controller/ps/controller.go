@@ -394,8 +394,9 @@ func (r *PerconaServerMySQLReconciler) deleteMySQLPods(ctx context.Context, cr *
 	}
 
 	if cr.AppliedIsAsync() {
-		orcPod, err := getReadyOrcPod(ctx, r.Client, cr)
+		orcPod, err := getOrcLeaderPod(ctx, r.Client, r.ClientCmd, cr)
 		if err != nil {
+			log.Info("Could not find the orchestrator raft leader, retrying", "reason", err.Error())
 			return nil
 		}
 
@@ -2420,6 +2421,38 @@ func (r *PerconaServerMySQLReconciler) startAsyncReplication(ctx context.Context
 	}
 
 	return errors.Wrap(g.Wait(), "start replication on replicas")
+}
+
+var errOrcLeaderUnknown = errors.New("orchestrator raft leader is unknown")
+
+// getOrcLeaderPod returns the ready orchestrator pod that is the raft leader.
+// A graceful takeover sent to a follower is proxied to the leader, and the
+// proxy times out after ~5s while the leader is still running it.
+func getOrcLeaderPod(ctx context.Context, cl client.Reader, cliCmd clientcmd.Client, cr *apiv1.PerconaServerMySQL) (*corev1.Pod, error) {
+	pods, err := k8s.PodsByLabels(ctx, cl, orchestrator.MatchLabels(cr), cr.Namespace)
+	if err != nil {
+		return nil, errors.Wrap(err, "get pods")
+	}
+
+	ready := make([]corev1.Pod, 0, len(pods))
+	for _, pod := range pods {
+		if k8s.IsPodReady(pod) {
+			ready = append(ready, pod)
+		}
+	}
+	if len(ready) == 0 {
+		return nil, mysql.ErrNoReadyPods
+	}
+
+	leader, err := orchestratorRaftLeader(ctx, cliCmd, ready)
+	if err != nil {
+		return nil, err
+	}
+	if leader == nil {
+		return nil, errOrcLeaderUnknown
+	}
+
+	return leader, nil
 }
 
 func getReadyOrcPod(ctx context.Context, cl client.Reader, cr *apiv1.PerconaServerMySQL) (*corev1.Pod, error) {

@@ -319,7 +319,15 @@ func EnsureNodeIsPrimary(ctx context.Context, cliCmd clientcmd.Client, pod *core
 		DowntimeOwner, DowntimeReasonSwitchover, SwitchoverDowntime(catchUp)); err != nil {
 		return errors.Wrapf(err, "begin downtime on %s", primary.Key.Hostname)
 	}
+	// Without orchestrator's answer the takeover may still be running, e.g.
+	// when a raft follower's proxy to the leader timed out. Ending the
+	// downtime then would let the frozen primary be made writable mid-takeover,
+	// so leave it to expire on its own.
+	answered := false
 	defer func() {
+		if !answered {
+			return
+		}
 		endErr := EndDowntime(ctx, cliCmd, pod, primary.Key.Hostname, int(primary.Key.Port))
 		if endErr != nil && err == nil {
 			err = errors.Wrapf(endErr, "end downtime on %s", primary.Key.Hostname)
@@ -340,6 +348,7 @@ func EnsureNodeIsPrimary(ctx context.Context, cliCmd clientcmd.Client, pod *core
 	if err := unmarshalOrcResponse(body, orcResp); err != nil {
 		return err
 	}
+	answered = true
 
 	return orcResp.Error()
 }
