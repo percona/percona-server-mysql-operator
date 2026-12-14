@@ -8,7 +8,7 @@ MYSQLX_PORT=33060
 MYSQL_ADMIN_PORT=33062
 
 # must be >= max cluster size
-MAX_SLOTS="${HA_MAX_SLOTS:-9}"
+MAX_SLOTS="${HA_MAX_SLOTS}"
 
 path_to_haproxy_cfg='/etc/haproxy/mysql'
 # ordinals of the current peers, written by haproxy_add_mysql_nodes.sh
@@ -18,7 +18,7 @@ path_to_slots="${path_to_haproxy_cfg}/slots"
 DOMAIN=$(awk '/^search/ { print $2; exit }' /etc/resolv.conf)
 
 # fastinter/downinter: confirm a failure and recheck a down server quickly
-SERVER_OPTIONS=${HA_SERVER_OPTIONS:-'resolvers kubernetes inter 2000 fastinter 1000 downinter 2000 rise 1 fall 2 check weight 1'}
+SERVER_OPTIONS=${HA_SERVER_OPTIONS:-'inter 2000 fastinter 1000 downinter 2000 rise 1 fall 2 check weight 1'}
 
 send_proxy=''
 if [[ ${IS_PROXY_PROTOCOL} == "yes" ]]; then
@@ -67,7 +67,7 @@ emit_backend() {
 		  balance ${balance}
 		  option external-check
 		  external-check command /opt/percona/${check_script}
-		  default-server ${options} init-addr none on-marked-down shutdown-sessions ${extra}
+		  default-server ${options} resolvers kubernetes init-addr none on-marked-down shutdown-sessions ${extra}
 	EOF
 
 	# one slot per pod ordinal; slots of pods that aren't peers start disabled
@@ -82,6 +82,13 @@ emit_backend() {
 		echo "  server ${server} ${server}.${fqdn_suffix}:${port}${disabled}${tracked:+ track ${tracked}/${server}}"
 	done
 }
+
+# both come from the operator (crVersion >= 1.4.0); an older crVersion running these
+# scripts has neither and would get servers that never resolve
+if [ -z "${CLUSTER_NAME}" ] || ! [[ ${MAX_SLOTS} =~ ^[1-9][0-9]*$ ]]; then
+	log "ERROR: CLUSTER_NAME ('${CLUSTER_NAME}') and HA_MAX_SLOTS ('${HA_MAX_SLOTS}') must be set; are the operator and crVersion >= 1.4.0?"
+	exit 1
+fi
 
 echo "${CLUSTER_TYPE}" >/tmp/cluster_type
 
@@ -115,6 +122,10 @@ if [ "$1" = 'haproxy' ]; then
     haproxy -c -f $custom_conf -f /etc/haproxy/mysql/haproxy.cfg || EC=$?
     if [ -n "$EC" ]; then
       log "The custom config $custom_conf is not valid and will be ignored."
+    # haproxy_add_mysql_nodes.sh enables and disables servers through this socket
+    elif ! grep -Eq '^\s*stats socket /etc/haproxy/mysql/haproxy\.sock\s.*\blevel admin\b' "$custom_conf"; then
+      EC=1
+      log "The custom config $custom_conf has no 'stats socket /etc/haproxy/mysql/haproxy.sock ... level admin' and will be ignored."
     fi
   fi
 
