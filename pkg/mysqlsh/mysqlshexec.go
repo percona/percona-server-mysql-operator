@@ -3,6 +3,7 @@ package mysqlsh
 import (
 	"bytes"
 	"context"
+	_ "embed"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -19,6 +20,7 @@ import (
 	"github.com/percona/percona-server-mysql-operator/pkg/clientcmd"
 	"github.com/percona/percona-server-mysql-operator/pkg/clusterset"
 	"github.com/percona/percona-server-mysql-operator/pkg/innodbcluster"
+	"github.com/percona/percona-server-mysql-operator/pkg/mysqlsh/scripts"
 	"github.com/percona/percona-server-mysql-operator/pkg/util"
 )
 
@@ -243,11 +245,23 @@ try {
 func (m *MysqlshExec) CreateReplicaClusterWithExec(
 	ctx context.Context,
 	clusterName, recoveryMethod, endpoint string, port int32) error {
-	cmd := fmt.Sprintf("dba.getCluster().getClusterSet().createReplicaCluster('%s:%d','%s',{recoveryMethod: '%s',manualStartOnBoot: true})", endpoint, port, clusterName, recoveryMethod)
+	cmd := createReplicaClusterCmd(m.uri, endpoint, port, clusterName, recoveryMethod)
 	if err := m.runWithExec(ctx, cmd); err != nil {
 		return errors.Wrap(err, "create replica cluster")
 	}
 	return nil
+}
+
+// createReplicaClusterCmd builds the mysqlsh script that adds the instance at
+// endpoint:port to the ClusterSet as a new replica cluster. uri is the
+// session's URI; its credentials are reused to connect to the new instance.
+func createReplicaClusterCmd(uri, endpoint string, port int32, clusterName, recoveryMethod string) string {
+	target := fmt.Sprintf("%s:%d", endpoint, port)
+	targetURI := target
+	if i := strings.LastIndex(uri, "@"); i >= 0 {
+		targetURI = uri[:i+1] + target
+	}
+	return scripts.NewCreateReplica(target, targetURI, clusterName, recoveryMethod)
 }
 
 func (m *MysqlshExec) RemoveReplicaClusterWithExec(ctx context.Context, clusterName string, force bool) error {
