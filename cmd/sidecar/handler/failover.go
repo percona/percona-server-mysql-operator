@@ -14,7 +14,6 @@ import (
 	"strings"
 
 	apiv1 "github.com/percona/percona-server-mysql-operator/api/v1"
-	"github.com/percona/percona-server-mysql-operator/cmd/bootstrap/utils"
 )
 
 const dataDir = "/var/lib/mysql"
@@ -30,10 +29,10 @@ type FailoverHandler struct {
 	Password func() (string, error)
 }
 
-func FailoverStream() http.Handler {
+func FailoverStream(secret SecretFunc) http.Handler {
 	return &FailoverHandler{
 		DataDir:  dataDir,
-		Password: func() (string, error) { return utils.GetSecret(apiv1.UserOperator) },
+		Password: func() (string, error) { return secret(apiv1.UserOperator) },
 	}
 }
 

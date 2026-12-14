@@ -7,7 +7,6 @@ import (
 	"net/http"
 
 	apiv1 "github.com/percona/percona-server-mysql-operator/api/v1"
-	"github.com/percona/percona-server-mysql-operator/cmd/bootstrap/utils"
 )
 
 func checkBasicAuth(req *http.Request, user apiv1.SystemUser, password func() (string, error)) (bool, error) {
@@ -44,6 +43,9 @@ func RequireAuth(user apiv1.SystemUser, password func() (string, error), next ht
 	})
 }
 
-func RequireBackupAuth(next http.Handler) http.Handler {
-	return RequireAuth(apiv1.UserXtraBackup, func() (string, error) { return utils.GetSecret(apiv1.UserXtraBackup) }, next)
+// SecretFunc returns the current password of a system user.
+type SecretFunc func(apiv1.SystemUser) (string, error)
+
+func RequireBackupAuth(secret SecretFunc, next http.Handler) http.Handler {
+	return RequireAuth(apiv1.UserXtraBackup, func() (string, error) { return secret(apiv1.UserXtraBackup) }, next)
 }
