@@ -23,8 +23,8 @@ func purgeClusterWithCondition(t *testing.T, reason string) *apiv1.PerconaServer
 	t.Helper()
 	cr := binlogPurgeTestCluster(t)
 	meta.SetStatusCondition(&cr.Status.Conditions, metav1.Condition{
-		Type:    apiv1.ConditionBinlogsPurged,
-		Status:  metav1.ConditionUnknown,
+		Type:    apiv1.ConditionBinlogPurgeInProgress,
+		Status:  metav1.ConditionTrue,
 		Reason:  reason,
 		Message: "Purging binary logs up to binlog.000003 in job " + binlogserver.PurgeJobName(cr),
 	})
@@ -70,7 +70,7 @@ func purgeCondition(t *testing.T, cl client.Client, cr *apiv1.PerconaServerMySQL
 	t.Helper()
 	actual := new(apiv1.PerconaServerMySQL)
 	require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(cr), actual))
-	return meta.FindStatusCondition(actual.Status.Conditions, apiv1.ConditionBinlogsPurged), actual.GetAnnotations()
+	return meta.FindStatusCondition(actual.Status.Conditions, apiv1.ConditionBinlogPurgeInProgress), actual.GetAnnotations()
 }
 
 func purgeJobExists(t *testing.T, cl client.Client, cr *apiv1.PerconaServerMySQL) bool {
@@ -101,7 +101,7 @@ func TestReconcileBinlogPurgePendingJob(t *testing.T) {
 
 		cond, _ := purgeCondition(t, cl, cr)
 		require.NotNil(t, cond)
-		assert.Equal(t, metav1.ConditionUnknown, cond.Status)
+		assert.Equal(t, metav1.ConditionTrue, cond.Status)
 		assert.Equal(t, apiv1.BinlogPurgeReasonPending, cond.Reason)
 		assert.Contains(t, cond.Message, "hasn't started")
 		assert.Contains(t, cond.Message, "Unschedulable: 0/3 nodes are available")
@@ -177,7 +177,7 @@ func TestReconcileBinlogPurgePendingJob(t *testing.T) {
 
 		cond, _ := purgeCondition(t, cl, cr)
 		require.NotNil(t, cond)
-		assert.Equal(t, metav1.ConditionTrue, cond.Status)
+		assert.Equal(t, metav1.ConditionFalse, cond.Status)
 		assert.Equal(t, apiv1.BinlogPurgeReasonSucceeded, cond.Reason)
 	})
 

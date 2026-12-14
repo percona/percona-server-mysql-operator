@@ -19,8 +19,8 @@ commands:
 
       # The request is resolved with "binlog_server list" in the running binlog
       # server, so nothing is purged and the annotation is consumed.
-      printf '%s\n' "${cr}" | jq -e '.status.conditions[] | select(.type == "BinlogsPurged") | select(.status == "True" and .reason == "NothingToPurge")'
-      printf '%s\n' "${cr}" | jq -e '.status.conditions[] | select(.type == "BinlogsPurged") | .message | test("oldest binary log")'
+      printf '%s\n' "${cr}" | jq -e '.status.conditions[] | select(.type == "BinlogPurgeInProgress") | select(.status == "False" and .reason == "NothingToPurge")'
+      printf '%s\n' "${cr}" | jq -e '.status.conditions[] | select(.type == "BinlogPurgeInProgress") | .message | test("oldest binary log")'
       printf '%s\n' "${cr}" | jq -e '.metadata.annotations["percona.com/purge-binlogs-to"] == null'
 
       # The binlog server is not stopped when there is nothing to purge.

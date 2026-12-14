@@ -131,10 +131,10 @@ func TestBinlogPurgeInProgress(t *testing.T) {
 		inProgress bool
 		waiting    bool
 	}{
-		"waiting for restore": {status: metav1.ConditionUnknown, reason: apiv1.BinlogPurgeReasonWaitingForRestore, waiting: true},
-		"stopping":            {status: metav1.ConditionUnknown, reason: apiv1.BinlogPurgeReasonStopping, inProgress: true},
-		"running":             {status: metav1.ConditionUnknown, reason: apiv1.BinlogPurgeReasonRunning, inProgress: true},
-		"succeeded":           {status: metav1.ConditionTrue, reason: apiv1.BinlogPurgeReasonSucceeded},
+		"waiting for restore": {status: metav1.ConditionTrue, reason: apiv1.BinlogPurgeReasonWaitingForRestore, waiting: true},
+		"stopping":            {status: metav1.ConditionTrue, reason: apiv1.BinlogPurgeReasonStopping, inProgress: true},
+		"running":             {status: metav1.ConditionTrue, reason: apiv1.BinlogPurgeReasonRunning, inProgress: true},
+		"succeeded":           {status: metav1.ConditionFalse, reason: apiv1.BinlogPurgeReasonSucceeded},
 		"failed":              {status: metav1.ConditionFalse, reason: apiv1.BinlogPurgeReasonFailed},
 	}
 
@@ -142,7 +142,7 @@ func TestBinlogPurgeInProgress(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			cr := new(apiv1.PerconaServerMySQL)
 			meta.SetStatusCondition(&cr.Status.Conditions, metav1.Condition{
-				Type:   apiv1.ConditionBinlogsPurged,
+				Type:   apiv1.ConditionBinlogPurgeInProgress,
 				Status: tt.status,
 				Reason: tt.reason,
 			})
@@ -157,7 +157,7 @@ func TestReconcileBinlogPurgeRestoreLease(t *testing.T) {
 		t.Helper()
 		actual := new(apiv1.PerconaServerMySQL)
 		require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(cr), actual))
-		return meta.FindStatusCondition(actual.Status.Conditions, apiv1.ConditionBinlogsPurged)
+		return meta.FindStatusCondition(actual.Status.Conditions, apiv1.ConditionBinlogPurgeInProgress)
 	}
 	binlogServerExists := func(t *testing.T, cl client.Client, cr *apiv1.PerconaServerMySQL) bool {
 		t.Helper()
@@ -179,7 +179,7 @@ func TestReconcileBinlogPurgeRestoreLease(t *testing.T) {
 
 		cond := purgeCondition(t, cl, cr)
 		require.NotNil(t, cond)
-		assert.Equal(t, metav1.ConditionUnknown, cond.Status)
+		assert.Equal(t, metav1.ConditionTrue, cond.Status)
 		assert.Equal(t, apiv1.BinlogPurgeReasonWaitingForRestore, cond.Reason)
 		assert.Contains(t, cond.Message, "restore1")
 		assert.False(t, cr.BinlogPurgeInProgress())
@@ -223,8 +223,8 @@ func TestReconcileBinlogPurgeRestoreLease(t *testing.T) {
 	t.Run("doesn't back off once the purge job may exist", func(t *testing.T) {
 		cr := binlogPurgeTestCluster(t)
 		meta.SetStatusCondition(&cr.Status.Conditions, metav1.Condition{
-			Type:   apiv1.ConditionBinlogsPurged,
-			Status: metav1.ConditionUnknown,
+			Type:   apiv1.ConditionBinlogPurgeInProgress,
+			Status: metav1.ConditionTrue,
 			Reason: apiv1.BinlogPurgeReasonRunning,
 		})
 		cached := fake.NewClientBuilder().WithScheme(newScheme(t)).
@@ -245,8 +245,8 @@ func TestReconcileBinlogPurgeRestoreLease(t *testing.T) {
 		cr := binlogPurgeTestCluster(t)
 		cr.SetAnnotations(nil)
 		meta.SetStatusCondition(&cr.Status.Conditions, metav1.Condition{
-			Type:   apiv1.ConditionBinlogsPurged,
-			Status: metav1.ConditionUnknown,
+			Type:   apiv1.ConditionBinlogPurgeInProgress,
+			Status: metav1.ConditionTrue,
 			Reason: apiv1.BinlogPurgeReasonWaitingForRestore,
 		})
 		cl := fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(cr).WithStatusSubresource(cr).Build()

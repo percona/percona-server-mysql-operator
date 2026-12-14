@@ -62,7 +62,7 @@ const (
 	// the binlog server. Like MySQL's PURGE BINARY LOGS TO, it purges all binary
 	// logs before the given one, which is kept. The operator
 	// removes the annotation once the purge is finished and reports the result in
-	// the BinlogsPurged condition. To cancel a running purge, remove the annotation
+	// the BinlogPurgeInProgress condition. To cancel a running purge, remove the annotation
 	// and delete the purge Job.
 	AnnotationPurgeBinlogsTo AnnotationKey = perconaPrefix + "purge-binlogs-to"
 

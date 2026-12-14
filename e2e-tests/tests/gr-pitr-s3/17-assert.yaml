@@ -28,9 +28,9 @@ commands:
       # sh implementations (e.g. macOS) expand escape sequences like \n in echo.
       cr=$(kubectl -n "${NAMESPACE}" get ps "${cluster_name}" -o json)
 
-      # The purge succeeded and is reported in the BinlogsPurged condition.
-      printf '%s\n' "${cr}" | jq -e '.status.conditions[] | select(.type == "BinlogsPurged") | select(.status == "True" and .reason == "PurgeSucceeded")'
-      message=$(printf '%s\n' "${cr}" | jq -r '.status.conditions[] | select(.type == "BinlogsPurged") | .message')
+      # The purge succeeded and is reported in the BinlogPurgeInProgress condition.
+      printf '%s\n' "${cr}" | jq -e '.status.conditions[] | select(.type == "BinlogPurgeInProgress") | select(.status == "False" and .reason == "PurgeSucceeded")'
+      message=$(printf '%s\n' "${cr}" | jq -r '.status.conditions[] | select(.type == "BinlogPurgeInProgress") | .message')
       printf '%s\n' "${message}" | grep -F "${up_to}"
       printf '%s\n' "${message}" | grep -F "before ${next}"
 

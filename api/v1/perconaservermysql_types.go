@@ -1157,11 +1157,12 @@ const (
 	ConditionAsyncFailoverBlocked        string = "AsyncFailoverBlocked"
 	ConditionReplicationLagging          string = "ReplicationLagging"
 
-	// ConditionBinlogsPurged reports the last binlog purge requested with the
+	// ConditionBinlogPurgeInProgress reports the binlog purge requested with the
 	// percona.com/purge-binlogs-to or percona.com/purge-binlogs-before annotation.
-	// Unknown means the purge is in progress (or waits for a restore to finish, reason WaitingForRestore),
-	// True means it succeeded and False means it failed.
-	ConditionBinlogsPurged string = "BinlogsPurged"
+	// True means the purge is in progress (or waits for a restore to finish, reason WaitingForRestore).
+	// False means no purge is in progress: the reason and the message report
+	// the outcome of the last purge (e.g. PurgeSucceeded or PurgeFailed).
+	ConditionBinlogPurgeInProgress string = "BinlogPurgeInProgress"
 
 	// Deprecated, preserved only for backward compatibility
 	ConditionClusterSetReplicationRunning string = "ClusterSetReplicationRunning"
@@ -1172,7 +1173,7 @@ const (
 	ClusterSetMemberReasonReplica = "Replica"
 )
 
-// Reasons of the BinlogsPurged condition.
+// Reasons of the BinlogPurgeInProgress condition.
 const (
 	// BinlogPurgeReasonWaitingForRestore means that the purge is requested but
 	// waits for a running restore to finish. The binlog server keeps running.
@@ -2066,14 +2067,14 @@ func (cr *PerconaServerMySQL) PiTREnabled() bool {
 // (or being stopped) by the operator to purge binary logs. A purge waiting
 // for a restore to finish is not in progress: the binlog server keeps running.
 func (cr *PerconaServerMySQL) BinlogPurgeInProgress() bool {
-	c := meta.FindStatusCondition(cr.Status.Conditions, ConditionBinlogsPurged)
-	return c != nil && c.Status == metav1.ConditionUnknown && c.Reason != BinlogPurgeReasonWaitingForRestore
+	c := meta.FindStatusCondition(cr.Status.Conditions, ConditionBinlogPurgeInProgress)
+	return c != nil && c.Status == metav1.ConditionTrue && c.Reason != BinlogPurgeReasonWaitingForRestore
 }
 
 // BinlogPurgeWaitingForRestore returns true if a requested purge waits for a restore to finish.
 func (cr *PerconaServerMySQL) BinlogPurgeWaitingForRestore() bool {
-	c := meta.FindStatusCondition(cr.Status.Conditions, ConditionBinlogsPurged)
-	return c != nil && c.Status == metav1.ConditionUnknown && c.Reason == BinlogPurgeReasonWaitingForRestore
+	c := meta.FindStatusCondition(cr.Status.Conditions, ConditionBinlogPurgeInProgress)
+	return c != nil && c.Status == metav1.ConditionTrue && c.Reason == BinlogPurgeReasonWaitingForRestore
 }
 
 func (cr *PerconaServerMySQL) AppliedClusterType() ClusterType {
