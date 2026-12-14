@@ -221,8 +221,15 @@ func (r *PerconaServerMySQLReconciler) reconcileBinlogPurge(ctx context.Context,
 		// Creating an existing Job is a no-op, so it is safe to get here
 		// again if the cache doesn't contain the created Job yet.
 		if err := r.createBinlogPurgeJob(ctx, cr, req.to, req.before); err != nil {
-			return r.finishBinlogPurge(ctx, cr, requested, false, apiv1.BinlogPurgeReasonFailed,
-				fmt.Sprintf("Failed to create purge job: %s", err))
+			if isPurgeJobNotCreated(err) {
+				return r.finishBinlogPurge(ctx, cr, requested, false, apiv1.BinlogPurgeReasonFailed,
+					fmt.Sprintf("Failed to create purge job: %s", err))
+			}
+			// The Job may have been created despite the error (e.g. a timeout
+			// or a lost response). The Running condition is kept, so the binlog
+			// server stays stopped, and the next reconcile checks the Job in the
+			// API server and either tracks it or creates it again.
+			return errors.Wrap(err, "create purge job")
 		}
 		return nil
 	}
@@ -807,24 +814,77 @@ func (r *PerconaServerMySQLReconciler) stopBinlogServer(ctx context.Context, cr 
 	return false, nil
 }
 
+// purgeJobNotCreatedError reports that the purge Job was definitely not created,
+// so the purge can be finished without waiting for the Job.
+type purgeJobNotCreatedError struct {
+	err error
+}
+
+func (e *purgeJobNotCreatedError) Error() string { return e.err.Error() }
+func (e *purgeJobNotCreatedError) Unwrap() error { return e.err }
+
+// isPurgeJobNotCreated reports whether err proves that the purge Job was not
+// created. Any other error is ambiguous: the Job may exist.
+func isPurgeJobNotCreated(err error) bool {
+	var notCreated *purgeJobNotCreatedError
+	return errors.As(err, &notCreated)
+}
+
+// isJobCreateRejected reports whether the API server rejected the Job creation,
+// so the Job was not created. Timeouts, connection errors, and internal or
+// unavailable server errors don't prove that the Job was not persisted.
+func isJobCreateRejected(err error) bool {
+	return k8serrors.IsInvalid(err) ||
+		k8serrors.IsBadRequest(err) ||
+		k8serrors.IsForbidden(err) ||
+		k8serrors.IsUnauthorized(err) ||
+		k8serrors.IsNotFound(err) ||
+		k8serrors.IsMethodNotSupported(err) ||
+		k8serrors.IsRequestEntityTooLargeError(err) ||
+		k8serrors.IsNotAcceptable(err) ||
+		k8serrors.IsUnsupportedMediaType(err)
+}
+
+// createBinlogPurgeJob creates the purge config secret and the purge Job.
+// Errors that prove the Job was not created are returned as
+// *purgeJobNotCreatedError, see isPurgeJobNotCreated.
 func (r *PerconaServerMySQLReconciler) createBinlogPurgeJob(ctx context.Context, cr *apiv1.PerconaServerMySQL, to, before string) error {
+	job, err := r.prepareBinlogPurgeJob(ctx, cr, to, before)
+	if err != nil {
+		return &purgeJobNotCreatedError{err: err}
+	}
+
+	if err := r.Create(ctx, job); err != nil && !k8serrors.IsAlreadyExists(err) {
+		rejected := isJobCreateRejected(err)
+		err = errors.Wrapf(err, "create job %s", job.Name)
+		if rejected {
+			return &purgeJobNotCreatedError{err: err}
+		}
+		return err
+	}
+
+	return nil
+}
+
+// prepareBinlogPurgeJob reconciles the purge config secret and returns the purge Job to create.
+func (r *PerconaServerMySQLReconciler) prepareBinlogPurgeJob(ctx context.Context, cr *apiv1.PerconaServerMySQL, to, before string) (*batchv1.Job, error) {
 	if cr.Spec.Backup == nil || cr.Spec.Backup.PiTR.BinlogServer == nil {
-		return errors.New("spec.backup.pitr.binlogServer is not configured")
+		return nil, errors.New("spec.backup.pitr.binlogServer is not configured")
 	}
 	spec := cr.Spec.Backup.PiTR.BinlogServer.DeepCopy()
 	spec.SetDefaults()
 
 	if spec.Image == "" {
-		return errors.New("spec.backup.pitr.binlogServer.image is not specified")
+		return nil, errors.New("spec.backup.pitr.binlogServer.image is not specified")
 	}
 
 	config, err := binlogserver.GetConfiguration(ctx, r.Client, cr, spec)
 	if err != nil {
-		return errors.Wrap(err, "get binlog server configuration")
+		return nil, errors.Wrap(err, "get binlog server configuration")
 	}
 	configBytes, err := json.Marshal(config)
 	if err != nil {
-		return errors.Wrap(err, "marshal binlog server config")
+		return nil, errors.Wrap(err, "marshal binlog server config")
 	}
 
 	configSecret := &corev1.Secret{
@@ -837,23 +897,19 @@ func (r *PerconaServerMySQLReconciler) createBinlogPurgeJob(ctx context.Context,
 		},
 	}
 	if err := k8s.EnsureObjectWithHash(ctx, r.Client, cr, configSecret, r.Scheme); err != nil {
-		return errors.Wrap(err, "reconcile purge config secret")
+		return nil, errors.Wrap(err, "reconcile purge config secret")
 	}
 
 	initImage, err := k8s.InitImage(ctx, r.Client, cr, &spec.PodSpec)
 	if err != nil {
-		return errors.Wrap(err, "get init image")
+		return nil, errors.Wrap(err, "get init image")
 	}
 
 	job := binlogserver.PurgeJob(cr, spec, initImage, to, before)
 	if err := controllerutil.SetControllerReference(cr, job, r.Scheme); err != nil {
-		return errors.Wrapf(err, "set controller reference to job %s", job.Name)
+		return nil, errors.Wrapf(err, "set controller reference to job %s", job.Name)
 	}
-	if err := r.Create(ctx, job); err != nil && !k8serrors.IsAlreadyExists(err) {
-		return errors.Wrapf(err, "create job %s", job.Name)
-	}
-
-	return nil
+	return job, nil
 }
 
 // deletePreviousBinlogPurgeJob deletes the Job of the previous purge
