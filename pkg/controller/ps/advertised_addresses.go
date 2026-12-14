@@ -184,6 +184,23 @@ func (r *PerconaServerMySQLReconciler) reconcileStaleAdvertisedAddresses(ctx con
 		return nil
 	}
 
+	// Move the primary away first, like SmartUpdate, so running transactions
+	// finish and writes don't wait for an election. The primary is restarted
+	// last, so every secondary already reports its current address and the
+	// switchover can confirm the target as the new primary.
+	if pod.Labels[naming.LabelMySQLPrimary] == "true" {
+		secondaries := slices.DeleteFunc(slices.Clone(pods), func(p corev1.Pod) bool {
+			return p.Name == pod.Name
+		})
+		target, err := selectPrimaryCandidate(secondaries)
+		if err != nil {
+			return errors.Wrap(err, "select primary candidate")
+		}
+		if err := r.switchOverAndWait(ctx, cr, pod, target); err != nil {
+			return errors.Wrap(err, "switchover")
+		}
+	}
+
 	logf.FromContext(ctx).Info("Restarting pod to update report_host", "pod", pod.Name)
 	if err := r.Delete(ctx, pod); client.IgnoreNotFound(err) != nil {
 		return errors.Wrapf(err, "delete pod %s", pod.Name)

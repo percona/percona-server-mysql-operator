@@ -4,6 +4,7 @@ import (
 	"maps"
 	"testing"
 
+	"github.com/pkg/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
@@ -405,6 +406,88 @@ func TestReconcileStaleAdvertisedAddresses(t *testing.T) {
 			}
 			for _, other := range []string{"cluster1-mysql-0", "cluster1-mysql-2"} {
 				assert.NoError(t, cl.Get(t.Context(), types.NamespacedName{Name: other, Namespace: ns}, new(corev1.Pod)), "pod %s must stay", other)
+			}
+		})
+	}
+}
+
+func TestReconcileStaleAdvertisedAddressesPrimary(t *testing.T) {
+	const ns = "advertise-ns"
+
+	cr := &apiv1.PerconaServerMySQL{Name: "cluster1", Namespace: ns}
+	cr.Spec.MySQL.ClusterType = apiv1.ClusterTypeGR
+	cr.Spec.MySQL.Size = 3
+	cr.Spec.MySQL.Expose.Enabled = true
+	cr.Spec.MySQL.Expose.Type = corev1.ServiceTypeLoadBalancer
+	cr.Spec.MySQL.Expose.AdvertiseExternalAddress = true
+
+	pod := func(name string, primary, stale bool) *corev1.Pod {
+		p := stalePod(name, primary, stale, true)
+		maps.Copy(p.Labels, mysql.MatchLabels(cr))
+		return p
+	}
+	secret := &corev1.Secret{
+		Name:      cr.InternalSecretName(),
+		Namespace: ns,
+		Data:      map[string][]byte{string(apiv1.UserOperator): []byte("test-pass")},
+	}
+
+	// After the switchover Group Replication reports pod-1 as primary.
+	newPrimaryCSV := []byte("host\n" + mysql.PodFQDN(cr, pod("cluster1-mysql-1", false, false)) + "\n")
+
+	tests := map[string]struct {
+		scripts     []fakeClientScript
+		wantErr     bool
+		wantDeleted bool
+	}{
+		"switches over before deleting the primary": {
+			scripts: []fakeClientScript{
+				{},                      // switchOverGR: setPrimaryInstance
+				{stdout: newPrimaryCSV}, // wait loop: current primary
+				{},                      // primary label: replicas
+				{stdout: newPrimaryCSV}, // primary label: primary
+			},
+			wantDeleted: true,
+		},
+		"keeps the primary when the switchover fails": {
+			scripts: []fakeClientScript{
+				{err: errors.New("set primary instance failed")},
+			},
+			wantErr:     true,
+			wantDeleted: false,
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			scheme := newScheme(t)
+			cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(
+				cr.DeepCopy(),
+				secret.DeepCopy(),
+				pod("cluster1-mysql-0", true, true),
+				pod("cluster1-mysql-1", false, false),
+				pod("cluster1-mysql-2", false, false),
+			).Build()
+			fc := &fakeClient{disableCheck: true, scripts: tt.scripts}
+			r := &PerconaServerMySQLReconciler{Client: cl, Scheme: scheme, ClientCmd: fc, Recorder: record.NewFakeRecorder(10)}
+
+			err := r.reconcileStaleAdvertisedAddresses(t.Context(), cr)
+			if tt.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Equal(t, len(tt.scripts), fc.execCount, "switchover must run before the primary is deleted")
+
+			err = cl.Get(t.Context(), types.NamespacedName{Name: "cluster1-mysql-0", Namespace: ns}, new(corev1.Pod))
+			if tt.wantDeleted {
+				assert.True(t, k8serrors.IsNotFound(err), "expected the old primary deleted, got err=%v", err)
+
+				newPrimary := new(corev1.Pod)
+				require.NoError(t, cl.Get(t.Context(), types.NamespacedName{Name: "cluster1-mysql-1", Namespace: ns}, newPrimary))
+				assert.Equal(t, "true", newPrimary.Labels[naming.LabelMySQLPrimary])
+			} else {
+				assert.NoError(t, err, "the primary must not be deleted")
 			}
 		})
 	}
