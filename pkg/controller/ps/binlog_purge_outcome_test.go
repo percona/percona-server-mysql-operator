@@ -60,9 +60,17 @@ func TestBinlogPurgeOutcome(t *testing.T) {
 		"error": {
 			req:             to,
 			finished:        failed,
-			output:          `{"status":"error","message":"binary log binlog.000003: binary log is not present in the storage"}`,
+			output:          `{"status":"error","message":"binlog_server list failed: cannot open storage"}`,
 			expectedOutcome: outcomeFailed,
-			expectedMsg:     []string{"binary log binlog.000003: binary log is not present in the storage"},
+			expectedMsg:     []string{"binlog_server list failed: cannot open storage"},
+		},
+		"requested binlog not found": {
+			req:             to,
+			finished:        complete,
+			output:          `{"status":"invalid_request","message":"binary log binlog.000003: binary log is not present in the storage"}`,
+			expectedOutcome: outcomeInvalidRequest,
+			expectedMsg: []string{"Invalid request to purge binary logs",
+				"binary log binlog.000003: binary log is not present in the storage"},
 		},
 		"complete without result": {
 			req:             to,

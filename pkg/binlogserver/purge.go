@@ -243,6 +243,9 @@ const (
 	PurgeStatusError PurgeStatus = "error"
 	// PurgeStatusNothingToPurge means that no binary log matches the request.
 	PurgeStatusNothingToPurge PurgeStatus = "nothing_to_purge"
+	// PurgeStatusInvalidRequest means that the requested binary log is not in
+	// the storage. No binary logs were purged.
+	PurgeStatusInvalidRequest PurgeStatus = "invalid_request"
 )
 
 // PurgeResult is the result reported by the purge helper. It is written to
@@ -265,7 +268,7 @@ func ParsePurgeResult(output string) (*PurgeResult, error) {
 		return nil, err
 	}
 	switch result.Status {
-	case PurgeStatusSuccess, PurgeStatusWarning, PurgeStatusError, PurgeStatusNothingToPurge:
+	case PurgeStatusSuccess, PurgeStatusWarning, PurgeStatusError, PurgeStatusNothingToPurge, PurgeStatusInvalidRequest:
 		return result, nil
 	default:
 		return nil, errors.Errorf("unknown purge status %q", result.Status)

@@ -88,7 +88,7 @@ func TestPurge(t *testing.T) {
 			to:    "binlog.000009",
 			calls: []call{listCall},
 			expected: binlogserver.PurgeResult{
-				Status:  binlogserver.PurgeStatusError,
+				Status:  binlogserver.PurgeStatusInvalidRequest,
 				Message: "binary log binlog.000009: binary log is not present in the storage",
 			},
 		},
@@ -96,7 +96,7 @@ func TestPurge(t *testing.T) {
 			to:    "binlog.000001",
 			calls: []call{{args: []string{"list", config}, output: `{"status":"success","result":[]}`}},
 			expected: binlogserver.PurgeResult{
-				Status:  binlogserver.PurgeStatusError,
+				Status:  binlogserver.PurgeStatusInvalidRequest,
 				Message: "binary log binlog.000001: binary log is not present in the storage",
 			},
 		},

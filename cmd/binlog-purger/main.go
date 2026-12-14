@@ -169,6 +169,11 @@ func purge(ctx context.Context, gate *purgeGate, run runFn, configPath, to, befo
 		}
 		return binlogserver.PurgeResult{Status: binlogserver.PurgeStatusNothingToPurge, Message: msg}
 	}
+	if errors.Is(err, binlogserver.ErrBinlogNotFound) {
+		// Reported like the operator's own check of the request, which is
+		// skipped if the binary logs can't be listed before the purge.
+		return binlogserver.PurgeResult{Status: binlogserver.PurgeStatusInvalidRequest, Message: truncate(err.Error())}
+	}
 	if err != nil {
 		return fail(err)
 	}

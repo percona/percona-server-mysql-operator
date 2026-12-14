@@ -535,6 +535,8 @@ func binlogPurgeOutcome(req binlogPurgeRequest, jobName string, finished *batchv
 				result.Purged, result.First, result.UpTo, requestedMsg, jobName)
 	case binlogserver.PurgeStatusNothingToPurge:
 		return outcomeNothingToPurge, nothingToPurgeMessage(req)
+	case binlogserver.PurgeStatusInvalidRequest:
+		return outcomeInvalidRequest, fmt.Sprintf("Invalid request to purge binary logs: %s", result.Message)
 	case binlogserver.PurgeStatusWarning:
 		return outcomePartiallyFailed,
 			fmt.Sprintf("Some of the %d binary logs from %s up to %s%s may not have been purged: %s. See logs of job %s for details",
