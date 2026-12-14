@@ -187,7 +187,8 @@ func PurgeJob(cr *apiv1.PerconaServerMySQL, spec *apiv1.BinlogServerSpec, initIm
 		Labels:      labels,
 		Annotations: jobAnnotations,
 		Spec: batchv1.JobSpec{
-			BackoffLimit: new(int32(1)),
+			BackoffLimit:         new(int32(1)),
+			PodReplacementPolicy: new(batchv1.Failed),
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{
 					Labels:      labels,
