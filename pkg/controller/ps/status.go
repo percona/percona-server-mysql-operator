@@ -411,7 +411,7 @@ func (r *PerconaServerMySQLReconciler) isGRReady(ctx context.Context, cr *apiv1.
 		}
 
 		if member.MemberState != innodbcluster.MemberStateOnline {
-			log.V(1).Info("Member is not ONLINE", "member", member.Address, "state", member.MemberState)
+			log.Info("Member is not ONLINE", "member", member.Address, "state", member.MemberState)
 			continue
 		}
 
