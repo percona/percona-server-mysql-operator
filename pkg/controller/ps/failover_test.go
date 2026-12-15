@@ -257,6 +257,58 @@ func TestFailoverConditionsDropAsyncFailoverBlocked(t *testing.T) {
 	assert.NotNil(t, meta.FindStatusCondition(got.Status.Conditions, apiv1.ConditionPrimaryWritable))
 }
 
+// the reconcile waits for the operator's own switchover, so the observer only
+// sees it through markSwitchover, and puts the condition back once it is done
+func TestMarkSwitchover(t *testing.T) {
+	cr, err := readDefaultCR("async-failover", "switchover")
+	require.NoError(t, err)
+	cr.Spec.CRVersion = "1.4.0"
+	cr.Spec.MySQL.Size = 3
+	cr.Status.Conditions = []metav1.Condition{{
+		Type: apiv1.ConditionPrimaryWritable, Status: metav1.ConditionTrue, Reason: reasonPrimaryWritable,
+		Message: "The cluster has a writable primary", ObservedGeneration: cr.Generation,
+		LastTransitionTime: metav1.Now(),
+	}}
+
+	r := &PerconaServerMySQLReconciler{
+		Client: fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(cr).WithStatusSubresource(cr).Build(),
+	}
+
+	require.NoError(t, r.markSwitchover(t.Context(), cr))
+
+	got := new(apiv1.PerconaServerMySQL)
+	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(cr), got))
+	pw := meta.FindStatusCondition(got.Status.Conditions, apiv1.ConditionPrimaryWritable)
+	require.NotNil(t, pw)
+	assert.Equal(t, metav1.ConditionFalse, pw.Status)
+	assert.Equal(t, reasonSwitchover, pw.Reason)
+
+	writable := &orchestrator.Instance{Alias: "switchover-mysql-1", IsLastCheckValid: true}
+	require.NoError(t, r.writeFailoverConditions(t.Context(), cr, failoverObservation{primary: writable, seenKnown: true}))
+
+	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(cr), got))
+	pw = meta.FindStatusCondition(got.Status.Conditions, apiv1.ConditionPrimaryWritable)
+	require.NotNil(t, pw)
+	assert.Equal(t, metav1.ConditionTrue, pw.Status)
+	assert.Equal(t, reasonPrimaryWritable, pw.Reason)
+}
+
+func TestMarkSwitchoverBefore140(t *testing.T) {
+	cr, err := readDefaultCR("async-failover", "legacy")
+	require.NoError(t, err)
+	cr.Spec.CRVersion = "1.3.0"
+
+	r := &PerconaServerMySQLReconciler{
+		Client: fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(cr).WithStatusSubresource(cr).Build(),
+	}
+
+	require.NoError(t, r.markSwitchover(t.Context(), cr))
+
+	got := new(apiv1.PerconaServerMySQL)
+	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(cr), got))
+	assert.Nil(t, meta.FindStatusCondition(got.Status.Conditions, apiv1.ConditionPrimaryWritable))
+}
+
 func TestFailoverConditionsBefore140(t *testing.T) {
 	cr, err := readDefaultCR("async-failover", "legacy")
 	require.NoError(t, err)

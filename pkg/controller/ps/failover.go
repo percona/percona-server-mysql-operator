@@ -200,10 +200,44 @@ func (r *PerconaServerMySQLReconciler) updateFailoverConditions(ctx context.Cont
 		return nil
 	}
 
-	return writeStatus(ctx, r.Client, client.ObjectKeyFromObject(cr), func(status *apiv1.PerconaServerMySQLStatus) error {
+	err := writeStatus(ctx, r.Client, client.ObjectKeyFromObject(cr), func(status *apiv1.PerconaServerMySQLStatus) error {
 		update(&status.Conditions)
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+
+	// a later update in the same reconcile compares against these
+	cr.Status.Conditions = conds
+	return nil
+}
+
+// markSwitchover reports the primary read-only for a switchover the operator
+// starts. The reconcile waits for the switchover, so the observer never runs
+// while it does.
+func (r *PerconaServerMySQLReconciler) markSwitchover(ctx context.Context, cr *apiv1.PerconaServerMySQL) error {
+	if cr.CompareVersion("1.4.0") < 0 {
+		return nil
+	}
+
+	now := time.Now()
+
+	return r.updateFailoverConditions(ctx, cr, func(conds *[]metav1.Condition) {
+		setSwitchoverCondition(conds, cr.Generation, now)
+	})
+}
+
+func setSwitchoverCondition(conds *[]metav1.Condition, generation int64, now time.Time) {
+	meta.SetStatusCondition(conds, metav1.Condition{
+		Type:               apiv1.ConditionPrimaryWritable,
+		Status:             metav1.ConditionFalse,
+		Reason:             reasonSwitchover,
+		Message:            "The primary is read-only while a replica catches up to take over from it",
+		ObservedGeneration: generation,
+		LastTransitionTime: metav1.NewTime(now),
+	})
+	meta.RemoveStatusCondition(conds, apiv1.ConditionFailoverInProgress)
 }
 
 func (r *PerconaServerMySQLReconciler) removeFailoverConditions(ctx context.Context, cr *apiv1.PerconaServerMySQL) error {
@@ -286,9 +320,8 @@ func setFailoverConditions(conds *[]metav1.Condition, generation int64, obs fail
 		writable.Reason = reasonPrimaryWritable
 		writable.Message = "The cluster has a writable primary"
 	case isSwitchover(primary):
-		writable.Status = metav1.ConditionFalse
-		writable.Reason = reasonSwitchover
-		writable.Message = "The primary is read-only while a replica catches up to take over from it"
+		setSwitchoverCondition(conds, generation, now)
+		return
 	}
 
 	if writable.Reason != "" {
