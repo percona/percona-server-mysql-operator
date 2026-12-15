@@ -93,9 +93,9 @@ fi
 echo "${CLUSTER_TYPE}" >/tmp/cluster_type
 
 if [ "$1" = 'haproxy' ]; then
-  if [ ! -f '/etc/haproxy/mysql/haproxy.cfg' ]; then
-    cp /opt/percona/haproxy.cfg /etc/haproxy/mysql
-  fi
+	if [ ! -f '/etc/haproxy/mysql/haproxy.cfg' ]; then
+		cp /opt/percona/haproxy.cfg /etc/haproxy/mysql
+	fi
 
 	INIT_STATE=''
 	if supports_init_state; then
@@ -116,31 +116,31 @@ if [ "$1" = 'haproxy' ]; then
 
 	haproxy -c -f /opt/percona/haproxy-global.cfg -f "$path_to_haproxy_cfg/haproxy.cfg"
 
-  custom_conf='/etc/haproxy-custom/haproxy.cfg'
-  if [ -f "$custom_conf" ]; then
-    log "haproxy -c -f $custom_conf -f /etc/haproxy/mysql/haproxy.cfg"
-    haproxy -c -f $custom_conf -f /etc/haproxy/mysql/haproxy.cfg || EC=$?
-    if [ -n "$EC" ]; then
-      log "The custom config $custom_conf is not valid and will be ignored."
-    # haproxy_add_mysql_nodes.sh enables and disables servers through this socket
-    elif ! grep -Eq '^\s*stats socket /etc/haproxy/mysql/haproxy\.sock\s.*\blevel admin\b' "$custom_conf"; then
-      EC=1
-      log "The custom config $custom_conf has no 'stats socket /etc/haproxy/mysql/haproxy.sock ... level admin' and will be ignored."
-    fi
-  fi
+	custom_conf='/etc/haproxy-custom/haproxy.cfg'
+	if [ -f "$custom_conf" ]; then
+		log "haproxy -c -f $custom_conf -f /etc/haproxy/mysql/haproxy.cfg"
+		haproxy -c -f $custom_conf -f /etc/haproxy/mysql/haproxy.cfg || EC=$?
+		if [ -n "$EC" ]; then
+			log "The custom config $custom_conf is not valid and will be ignored."
+		# haproxy_add_mysql_nodes.sh enables and disables servers through this socket
+		elif ! grep -Eq '^\s*stats socket /etc/haproxy/mysql/haproxy\.sock\s.*\blevel admin\b' "$custom_conf"; then
+			EC=1
+			log "The custom config $custom_conf has no 'stats socket /etc/haproxy/mysql/haproxy.sock ... level admin' and will be ignored."
+		fi
+	fi
 
-  haproxy_opt='-W -db '
-  if [ -f "$custom_conf" -a -z "$EC" ]; then
-    haproxy_opt+="-f $custom_conf "
-  else
-    haproxy_opt+='-f /opt/percona/haproxy-global.cfg '
-  fi
+	haproxy_opt='-W -db '
+	if [ -f "$custom_conf" -a -z "$EC" ]; then
+		haproxy_opt+="-f $custom_conf "
+	else
+		haproxy_opt+='-f /opt/percona/haproxy-global.cfg '
+	fi
 
-  haproxy_opt+='-f /etc/haproxy/mysql/haproxy.cfg -p /etc/haproxy/mysql/haproxy.pid -S /etc/haproxy/mysql/haproxy-main.sock'
+	haproxy_opt+='-f /etc/haproxy/mysql/haproxy.cfg -p /etc/haproxy/mysql/haproxy.pid -S /etc/haproxy/mysql/haproxy-main.sock'
 
-  if [ -f '/etc/haproxy/config/haproxy.cfg' ]; then
-    haproxy_opt="${haproxy_opt} -f /etc/haproxy/config/haproxy.cfg"
-  fi
+	if [ -f '/etc/haproxy/config/haproxy.cfg' ]; then
+		haproxy_opt="${haproxy_opt} -f /etc/haproxy/config/haproxy.cfg"
+	fi
 fi
 
 DEFAULT_RLIMIT_NOFILE=1048576
