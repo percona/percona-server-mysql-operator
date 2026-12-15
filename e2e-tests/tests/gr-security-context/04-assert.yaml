@@ -46,6 +46,9 @@ spec:
           name: datadir
         - mountPath: /etc/mysql/mysql-tls-secret
           name: tls
+        - mountPath: /etc/mysql/mysql-users-secret
+          name: users
+          readOnly: true
       dnsPolicy: ClusterFirst
       initContainers:
       - command:
@@ -79,7 +82,10 @@ spec:
       - name: users
         secret:
           defaultMode: 420
-          secretName: gr-security-context-secrets
+          items:
+          - key: xtrabackup
+            path: xtrabackup
+          secretName: internal-gr-security-context
       - name: tls
         secret:
           defaultMode: 420

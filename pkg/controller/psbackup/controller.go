@@ -306,7 +306,7 @@ func (r *PerconaServerMySQLBackupReconciler) Reconcile(ctx context.Context, req 
 			return rr, nil
 		}
 
-		running, err := r.isBackupJobRunning(ctx, job)
+		running, err := r.isBackupJobRunning(ctx, cluster, job)
 		if err != nil {
 			return rr, errors.Wrap(err, "check if backup job is running")
 		}
@@ -408,7 +408,7 @@ func (r *PerconaServerMySQLBackupReconciler) validateStorage(ctx context.Context
 	return nil
 }
 
-func (r *PerconaServerMySQLBackupReconciler) isBackupJobRunning(ctx context.Context, job *batchv1.Job) (bool, error) {
+func (r *PerconaServerMySQLBackupReconciler) isBackupJobRunning(ctx context.Context, cluster *apiv1.PerconaServerMySQL, job *batchv1.Job) (bool, error) {
 	if len(job.Spec.Template.Spec.Containers) == 0 {
 		return false, nil
 	}
@@ -424,7 +424,10 @@ func (r *PerconaServerMySQLBackupReconciler) isBackupJobRunning(ctx context.Cont
 		}
 	}
 
-	sc := r.NewSidecarClient(srcNode)
+	sc, err := r.sidecarClient(ctx, cluster, srcNode)
+	if err != nil {
+		return false, err
+	}
 	cfg, err := sc.GetRunningBackupConfig(ctx)
 	if err != nil {
 		return false, errors.Wrap(err, "get running backup config")
@@ -758,7 +761,10 @@ func (r *PerconaServerMySQLBackupReconciler) getBackupSize(
 		return "", "", errors.Wrap(err, "get ready mysql pod")
 	}
 	src := mysql.PodFQDN(cluster, pod)
-	sc := r.NewSidecarClient(src)
+	sc, err := r.sidecarClient(ctx, cluster, src)
+	if err != nil {
+		return "", "", err
+	}
 
 	var info *xtrabackup.BackupInfo
 	if cluster.CompareVersion("1.3.0") >= 0 {
@@ -975,12 +981,23 @@ func (r *PerconaServerMySQLBackupReconciler) deleteBackup(ctx context.Context, c
 		return false, errors.Wrap(err, "get ready mysql pod")
 	}
 	src := mysql.PodFQDN(cluster, pod)
-	sc := r.NewSidecarClient(src)
+	sc, err := r.sidecarClient(ctx, cluster, src)
+	if err != nil {
+		return false, err
+	}
 
 	if err := sc.DeleteBackup(ctx, cr.Name, *backupConf); err != nil {
 		return false, errors.Wrap(err, "delete backup")
 	}
 	return true, nil
+}
+
+func (r *PerconaServerMySQLBackupReconciler) sidecarClient(ctx context.Context, cluster *apiv1.PerconaServerMySQL, srcNode string) (xtrabackup.SidecarClient, error) {
+	pass, err := k8s.UserPassword(ctx, r.Client, cluster, apiv1.UserXtraBackup)
+	if err != nil {
+		return nil, errors.Wrap(err, "get xtrabackup password")
+	}
+	return r.NewSidecarClient(srcNode, strings.TrimSpace(pass)), nil
 }
 
 func getBackupSourcePod(ctx context.Context, cl client.Client, namespace, src string) (*corev1.Pod, error) {
@@ -1028,7 +1045,10 @@ func (r *PerconaServerMySQLBackupReconciler) getPreviousBackupLSN(
 		return "", errors.Wrap(err, "failed to create sidecar backup config")
 	}
 
-	sc := r.NewSidecarClient(backupSource)
+	sc, err := r.sidecarClient(ctx, cluster, backupSource)
+	if err != nil {
+		return "", err
+	}
 
 	var info *xtrabackup.BackupInfo
 	if cluster.CompareVersion("1.3.0") >= 0 {
