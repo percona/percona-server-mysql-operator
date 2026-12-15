@@ -15,12 +15,14 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 
 	_ "github.com/go-sql-driver/mysql"
 	v "github.com/hashicorp/go-version"
 	"github.com/pkg/errors"
 	"github.com/sjmudd/stopwatch"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/util/retry"
 
 	apiv1 "github.com/percona/percona-server-mysql-operator/api/v1"
@@ -239,6 +241,13 @@ func updateGroupPeers(ctx context.Context, peers sets.Set[string], version *v.Ve
 	return nil
 }
 
+// setReplicaParallelWorkers persists replica_parallel_workers on the instance,
+// the same way configureInstance does for its applierWorkerThreads option.
+func (m *mysqlsh) setReplicaParallelWorkers(ctx context.Context, workers int32) error {
+	_, err := m.runSQL(ctx, fmt.Sprintf("SET PERSIST replica_parallel_workers = %d", workers))
+	return err
+}
+
 func (m *mysqlsh) configureInstance(ctx context.Context, opts *configureInstanceOpts) error {
 	var cmd string
 	if m.compareVersionWith("8.4") >= 0 {
@@ -261,6 +270,15 @@ func (m *mysqlsh) createCluster(ctx context.Context, opts *createClusterOpts) er
 			return errRebootClusterFromCompleteOutage
 		}
 		return errors.Wrap(err, "create InnoDB cluster")
+	}
+
+	return nil
+}
+
+func (m *mysqlsh) upgradeMetadata(ctx context.Context) error {
+	_, _, err := m.run(ctx, "dba.upgradeMetadata()")
+	if err != nil {
+		return errors.Wrap(err, "upgrade InnoDB cluster metadata")
 	}
 
 	return nil
@@ -460,11 +478,58 @@ func Bootstrap(ctx context.Context) error {
 		return errors.Wrap(err, "get configureInstance options")
 	}
 
+	upgradeMetadata := false
 	err = localShell.configureInstance(ctx, configureOpts)
-	if err != nil {
+	switch {
+	case err != nil && errNeedsMetadataUpgrade(err):
+		// The local instance has a copy of the metadata schema older than mysql-shell
+		// supports, and mysql-shell refuses configureInstance against it. The metadata
+		// can only be upgraded through a running cluster with all its members ONLINE,
+		// which may need this instance (e.g. pod zero stays in the metadata while it
+		// restarts). addInstance and rejoinInstance accept the older metadata, so join
+		// first and upgrade the metadata once the instance is ONLINE.
+		log.Printf("InnoDB Cluster metadata is older than mysql-shell %s requires", mysqlshVer)
+
+		reachable, err := clusterReachable(ctx, mysqlshVer)
+		if err != nil {
+			return errors.Wrap(err, "check if cluster is reachable")
+		}
+
+		// If we don't have a reachable cluster, we must trigger full cluster crash recovery.
+		if !reachable {
+			// In manual mode, full cluster crash should be triggered only if GR was configured before.
+			if os.Getenv("BOOTSTRAP_MODE") == string(apiv1.BootstrapModeManual) {
+				if grConfigured, err := isGRConfigured(ctx, localShell); err != nil {
+					log.Printf("WARNING: failed to check if GR is configured: %v", err)
+				} else if !grConfigured {
+					// Since we are skipping configureInstance, this needs to be done explicitly
+					if err := localShell.setReplicaParallelWorkers(ctx, configureOpts.applierWorkerThreads); err != nil {
+						return errors.Wrap(err, "set replica_parallel_workers")
+					}
+					log.Printf("Manual bootstrap mode: skipping cluster creation")
+					return nil
+				}
+			}
+
+			log.Printf("No reachable InnoDB cluster, starting full cluster crash recovery")
+			if err := handleFullClusterCrash(ctx, mysqlshVer); err != nil {
+				return errors.Wrap(err, "handle full cluster crash")
+			}
+			os.Exit(1)
+		}
+
+		log.Printf("Skipping configureInstance for %s, the metadata will be upgraded after it joins the cluster", localShell.host)
+
+		// Since we are skipping configureInstance, this needs to be done explicitly
+		if err := localShell.setReplicaParallelWorkers(ctx, configureOpts.applierWorkerThreads); err != nil {
+			return errors.Wrap(err, "set replica_parallel_workers")
+		}
+		upgradeMetadata = true
+	case err != nil:
 		return err
+	default:
+		log.Printf("Instance (%s) configured to join to the InnoDB cluster", localShell.host)
 	}
-	log.Printf("Instance (%s) configured to join to the InnoDB cluster", localShell.host)
 
 	peers, err := utils.Lookup(os.Getenv("SERVICE_NAME"))
 	if err != nil {
@@ -626,6 +691,23 @@ func Bootstrap(ctx context.Context) error {
 		log.Println("Cluster rescanned")
 	}
 
+	if upgradeMetadata {
+		// upgradeMetadata needs all members to be ONLINE, so we run it after
+		// the cluster has rejoined. A freshly rejoined instance may still be RECOVERING,
+		// so we retry until all members are ONLINE.
+		backoff := wait.Backoff{Steps: 12, Duration: 5 * time.Second, Factor: 1}
+		err := retry.OnError(backoff, func(err error) bool {
+			return strings.Contains(err.Error(), "requires all the cluster members to be ONLINE")
+		}, func() error {
+			return upgradeClusterMetadata(ctx, mysqlshVer)
+		})
+		if err != nil {
+			log.Printf("WARNING: failed to upgrade InnoDB Cluster metadata: %v", err)
+		} else {
+			log.Printf("InnoDB Cluster metadata upgraded")
+		}
+	}
+
 	return nil
 }
 
@@ -655,4 +737,55 @@ func getSQLRunners(primary, replica string) (primarySQLRunner *sqlRunner, replic
 	}
 
 	return &sqlRunner{db: primaryDB}, &sqlRunner{db: localDB}, nil
+}
+
+func errNeedsMetadataUpgrade(err error) bool {
+	return strings.Contains(err.Error(), "Metadata version is not compatible")
+}
+
+// clusterReachable reports whether any of the peers is a member of a running
+// InnoDB cluster.
+func clusterReachable(ctx context.Context, version *v.Version) (bool, error) {
+	peers, err := utils.Lookup(os.Getenv("SERVICE_NAME"))
+	if err != nil {
+		return false, errors.Wrap(err, "lookup")
+	}
+
+	if _, err := connectToCluster(ctx, peers, version); err != nil {
+		log.Printf("Failed to connect to the cluster: %v", err)
+		return false, nil
+	}
+
+	return true, nil
+}
+
+// upgradeClusterMetadata runs dba.upgradeMetadata() against the cluster primary,
+// where the metadata is written. It is a no-op if the metadata is already up to
+// date.
+func upgradeClusterMetadata(ctx context.Context, version *v.Version) error {
+	peers, err := utils.Lookup(os.Getenv("SERVICE_NAME"))
+	if err != nil {
+		return errors.Wrap(err, "lookup")
+	}
+
+	shell, err := connectToCluster(ctx, peers, version)
+	if err != nil {
+		return errors.Wrap(err, "connect to cluster")
+	}
+
+	status, err := shell.clusterStatus(ctx)
+	if err != nil {
+		return errors.Wrap(err, "get cluster status")
+	}
+
+	if status.DefaultReplicaSet.Primary == "" {
+		return errors.New("cluster has no primary")
+	}
+
+	primary, err := newShell(status.DefaultReplicaSet.Primary, version)
+	if err != nil {
+		return errors.Wrap(err, "new shell for primary")
+	}
+
+	return primary.upgradeMetadata(ctx)
 }

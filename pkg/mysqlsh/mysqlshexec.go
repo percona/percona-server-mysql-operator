@@ -164,6 +164,16 @@ func (m *MysqlshExec) RebootClusterFromCompleteOutageWithExec(ctx context.Contex
 	return nil
 }
 
+// UpgradeMetadataWithExec upgrades the InnoDB Cluster metadata to the version
+// the mysql-shell in the pod supports. It is a no-op if the metadata is up to date.
+func (m *MysqlshExec) UpgradeMetadataWithExec(ctx context.Context) error {
+	if err := m.runWithExec(ctx, "dba.upgradeMetadata()"); err != nil {
+		return errors.Wrap(err, "upgrade metadata")
+	}
+
+	return nil
+}
+
 func (m *MysqlshExec) SetPrimaryInstanceWithExec(ctx context.Context, clusterName, instance string) error {
 	cmd := fmt.Sprintf("dba.getCluster('%s').setPrimaryInstance('%s')", clusterName, instance)
 

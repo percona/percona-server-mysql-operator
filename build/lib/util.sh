@@ -28,6 +28,11 @@ mysql_exec() {
 	mysql -uoperator -p"$(<"${OPERATOR_PASS_FILE}")" -N -e "$1"
 }
 
+drop_cluster_metadata() {
+	log "Dropping InnoDB Cluster metadata"
+	mysql_exec "SET GLOBAL super_read_only = OFF; SET GLOBAL read_only = OFF; SET sql_log_bin = 0; DROP SCHEMA IF EXISTS mysql_innodb_cluster_metadata;"
+}
+
 mysqladmin_exec() {
 	mysqladmin -u operator -p"$(<"${OPERATOR_PASS_FILE}")" "$@"
 }
