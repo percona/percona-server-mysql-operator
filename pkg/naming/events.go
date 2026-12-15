@@ -5,8 +5,9 @@ const (
 	EventExceededQuota                = "ExceededQuota"
 
 	// EventFailoverWaiting is emitted when a failover starts recovering the
-	// transactions stranded on the dead primary, so the wait is visible before
-	// the timeout decides anything.
+	// transactions stranded on the dead primary onto the replica it promotes,
+	// and again if a later attempt picks another one, so the wait is visible
+	// before the timeout decides anything.
 	EventFailoverWaiting = "FailoverWaiting"
 	// EventFailoverBlocked is emitted when a failover has spent its whole
 	// timeout without recovering the transactions stranded on the dead primary
