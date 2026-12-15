@@ -134,7 +134,6 @@ func newSplitFixture(t *testing.T) *splitFixture {
 		p.Labels[controllerRevisionHash] = "rev"
 		p.UID = types.UID(p.Name)
 		p.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(sts, appsv1.SchemeGroupVersion.WithKind("StatefulSet"))}
-		p.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: mysql.AppName, Started: new(true)}}
 		pods = append(pods, &p)
 		fc.positions[p.Name] = pos
 		host := mysql.FQDN(cr, i)
@@ -159,10 +158,26 @@ func TestReconcileAsyncSplitTopology(t *testing.T) {
 			f.cmd.positions[name(1)] = f.cmd.positions[name(2)]
 		}},
 		{name: "diverged", change: func(f *splitFixture) { f.cmd.positions[name(0)] = asyncUUID + ":301" }},
-		{name: "writable", change: func(f *splitFixture) { f.cmd.instances[2].ReadOnly = false }},
-		{name: "replicating", change: func(f *splitFixture) { f.cmd.instances[0].MasterKey = f.cmd.instances[1].Key }},
-		{name: "stale Orchestrator view", change: func(f *splitFixture) { delete(f.cmd.positions, name(2)) }},
-		{name: "not discovered", change: func(f *splitFixture) { f.cmd.instances = f.cmd.instances[:2] }},
+		{name: "MySQL is writable or has a channel", change: func(f *splitFixture) { delete(f.cmd.positions, name(2)) }},
+		{name: "stale Orchestrator roles", want: []int{2}, change: func(f *splitFixture) {
+			f.cmd.instances[2].ReadOnly = false
+			f.cmd.instances[0].MasterKey = f.cmd.instances[1].Key
+		}},
+		{name: "most advanced pod not discovered", want: []int{2}, change: func(f *splitFixture) {
+			f.cmd.instances = f.cmd.instances[:2]
+		}},
+		{name: "undiscovered pod is not independent", change: func(f *splitFixture) {
+			f.cmd.instances = f.cmd.instances[:2]
+			delete(f.cmd.positions, name(2))
+		}},
+		{name: "unexpected live instance", change: func(f *splitFixture) {
+			f.cmd.instances = append(f.cmd.instances, &orchestrator.Instance{Alias: name(3), IsLastCheckValid: true})
+		}},
+		{name: "unreachable former instance", want: []int{2}, change: func(f *splitFixture) {
+			f.cmd.instances = append(f.cmd.instances, &orchestrator.Instance{Alias: name(3)})
+		}},
+		{name: "unexpected ordinal", change: func(f *splitFixture) { f.pods[2].Name = name(3) }},
+		{name: "different owner", change: func(f *splitFixture) { f.pods[0].OwnerReferences = nil }},
 		{name: "not ready", change: func(f *splitFixture) { f.pods[2].Status.Conditions = nil }},
 		{name: "missing", want: []int{0, 1}, change: func(f *splitFixture) { f.pods = f.pods[:2] }},
 		{name: "recently recreated", change: func(f *splitFixture) { f.pods[2].CreationTimestamp = metav1.Now() }},
@@ -170,6 +185,10 @@ func TestReconcileAsyncSplitTopology(t *testing.T) {
 		{name: "no PVC", change: func(f *splitFixture) { f.cr.Spec.MySQL.VolumeSpec.PersistentVolumeClaim = nil }},
 		{name: "manual recovery", change: func(f *splitFixture) { f.cmd.manual = true }},
 		{name: "downtime", change: func(f *splitFixture) { f.cmd.instances[2].IsDowntimed = true }},
+		{name: "downtime with failed poll", change: func(f *splitFixture) {
+			f.cmd.instances[2].IsLastCheckValid = false
+			f.cmd.instances[2].IsDowntimed = true
+		}},
 		{name: "active recovery", change: func(f *splitFixture) { f.cmd.recoveries = []orchestrator.Recovery{{IsActive: true}} }},
 		{name: "upgrade", change: func(f *splitFixture) { f.pods[2].Labels[controllerRevisionHash] = "old" }},
 		{name: "backup", change: func(f *splitFixture) {

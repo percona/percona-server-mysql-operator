@@ -26,8 +26,11 @@ import (
 // OrderedReady can bring back successively more advanced pods, each of
 // which bootstraps as an independent read-only source. Leave the complete
 // source running so the other pods find it when they bootstrap again.
-func (r *PerconaServerMySQLReconciler) recoverAsyncSplitTopology(ctx context.Context,
-	cr *apiv1.PerconaServerMySQL, orc *corev1.Pod, instances []*orchestrator.Instance,
+func (r *PerconaServerMySQLReconciler) recoverAsyncSplitTopology(
+	ctx context.Context,
+	cr *apiv1.PerconaServerMySQL,
+	orc *corev1.Pod,
+	instances []*orchestrator.Instance,
 ) error {
 	spec := cr.MySQLSpec()
 	_, forced := cr.Annotations[naming.AnnotationForcePromote.String()]
@@ -42,6 +45,8 @@ func (r *PerconaServerMySQLReconciler) recoverAsyncSplitTopology(ctx context.Con
 	if _, err := k8s.GetLease(ctx, r.Client, naming.RestoreLeaseName(cr.Name), cr.Namespace); !k8serrors.IsNotFound(err) {
 		return err // Restore in progress or unable to check the lease.
 	}
+
+	r.reconcileStaleRecoveries(ctx, cr, orc)
 	recoveries, err := orchestrator.UnacknowledgedRecoveries(ctx, r.ClientCmd, orc, cr.ClusterHint())
 	if err != nil {
 		return err
@@ -52,9 +57,18 @@ func (r *PerconaServerMySQLReconciler) recoverAsyncSplitTopology(ctx context.Con
 		}
 	}
 
-	pods, err := r.asyncRecoveryPods(ctx, cr, orc, instances)
+	pods, err := r.asyncRecoveryPods(ctx, cr)
 	if err != nil || len(pods) == 0 {
 		return err
+	}
+
+	// Discovery can lag behind MySQL. Respect maintenance and avoid
+	// electing a source if a live instance is outside our GTID comparison.
+	for _, inst := range instances {
+		known := slices.ContainsFunc(pods, func(p *corev1.Pod) bool { return p.Name == inst.Alias })
+		if (known && inst.IsDowntimed) || (!known && inst.IsLastCheckValid) {
+			return nil
+		}
 	}
 
 	sets, err := r.independentGTIDs(ctx, cr, pods)
@@ -87,10 +101,8 @@ func (r *PerconaServerMySQLReconciler) recoverAsyncSplitTopology(ctx context.Con
 }
 
 // asyncRecoveryPods returns the whole StatefulSet in ordinal order, or nil
-// while pods are starting, being upgraded or absent from Orchestrator.
-func (r *PerconaServerMySQLReconciler) asyncRecoveryPods(ctx context.Context,
-	cr *apiv1.PerconaServerMySQL, orc *corev1.Pod, instances []*orchestrator.Instance,
-) ([]*corev1.Pod, error) {
+// while pods are starting or being upgraded.
+func (r *PerconaServerMySQLReconciler) asyncRecoveryPods(ctx context.Context, cr *apiv1.PerconaServerMySQL) ([]*corev1.Pod, error) {
 	pods, err := k8s.PodsByLabels(ctx, r.Client, mysql.MatchLabels(cr), cr.Namespace)
 	if err != nil {
 		return nil, err
@@ -106,36 +118,18 @@ func (r *PerconaServerMySQLReconciler) asyncRecoveryPods(ctx context.Context,
 		return nil, nil
 	}
 
-	byName := make(map[string]*corev1.Pod, len(pods))
+	ordered := make([]*corev1.Pod, len(pods))
 	for i := range pods {
 		p := &pods[i]
-		// Allow discovery to settle and throttle retries if a restart
-		// leaves the same split. No recovery state is persisted.
-		if !metav1.IsControlledBy(p, sts) || !bootstrapped(*p) || time.Since(p.CreationTimestamp.Time) < time.Minute {
+		// Throttle retries if a restart leaves the same split.
+		if !metav1.IsControlledBy(p, sts) || time.Since(p.CreationTimestamp.Time) < time.Minute {
 			return nil, nil
 		}
-		byName[p.Name] = p
-	}
-	live := make(map[string]bool)
-	for _, inst := range instances {
-		if !inst.IsLastCheckValid {
-			continue
-		}
-		if byName[inst.Alias] == nil || live[inst.Alias] || !inst.ReadOnly || inst.IsDowntimed || inst.MasterKey.Hostname != "" {
+		ordinal, err := getPodIndexFromHostname(p.Name)
+		if err != nil || ordinal < 0 || ordinal >= len(pods) || p.Name != mysql.PodName(cr, ordinal) {
 			return nil, nil
 		}
-		live[inst.Alias] = true
-	}
-	if len(live) != len(pods) {
-		r.discoverMissingInstances(ctx, cr, orc, instances, pods)
-		return nil, nil
-	}
-	ordered := make([]*corev1.Pod, len(pods))
-	for i := range ordered {
-		ordered[i] = byName[mysql.PodName(cr, i)]
-		if ordered[i] == nil {
-			return nil, nil
-		}
+		ordered[ordinal] = p
 	}
 	return ordered, nil
 }
