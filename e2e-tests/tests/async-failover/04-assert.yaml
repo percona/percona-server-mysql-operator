@@ -9,12 +9,12 @@ commands:
 
       cluster=$(get_cluster_name)
 
-      # The failover finished, so the condition is there and cleared. An empty
-      # answer would mean nobody wrote it.
-      blocked=$(get_cluster_condition "${cluster}" AsyncFailoverBlocked)
-      if [[ ${blocked} != "False" ]]; then
+      # The failover finished. An empty PrimaryWritable would mean nobody wrote it.
+      writable=$(get_cluster_condition "${cluster}" PrimaryWritable)
+      in_progress=$(get_cluster_condition "${cluster}" FailoverInProgress)
+      if [[ ${writable} != "True" || -n ${in_progress} ]]; then
           kubectl -n "${NAMESPACE}" get ps "${cluster}" -o jsonpath='{.status.conditions}'
-          echo "AsyncFailoverBlocked is '${blocked}' after a completed failover, expected False"
+          echo "PrimaryWritable is '${writable}' and FailoverInProgress '${in_progress}' after a completed failover, expected True and none"
           exit 1
       fi
 

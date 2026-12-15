@@ -953,7 +953,7 @@ func clustersetRole(pcs *apiv1.PerconaServerMySQLClusterSet) *rbacv1.Role {
 			{
 				APIGroups: []string{""},
 				Resources: []string{"pods/exec"},
-				Verbs:     []string{"create"},
+				Verbs:     []string{"get", "create"},
 			},
 			{
 				APIGroups: []string{""},
