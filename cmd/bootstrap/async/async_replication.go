@@ -5,6 +5,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/pkg/errors"
 	"github.com/sjmudd/stopwatch"
@@ -32,21 +33,27 @@ func Bootstrap(ctx context.Context) error {
 
 	svc := os.Getenv("SERVICE_NAME_UNREADY")
 	mysqlSvc := os.Getenv("SERVICE_NAME")
-	peers, err := utils.Lookup(svc)
-	if err != nil {
-		return errors.Wrap(err, "lookup")
-	}
-	log.Printf("Peers: %v", sets.List(peers))
-
 	fqdn, err := utils.GetFQDN(mysqlSvc)
 	if err != nil {
 		return errors.Wrap(err, "get FQDN")
 	}
 	log.Printf("FQDN: %s", fqdn)
 
-	primary, replicas, err := getTopology(ctx, fqdn, peers)
+	lookup := func() (sets.Set[string], error) {
+		peers, err := utils.Lookup(svc)
+		if err != nil {
+			return nil, errors.Wrap(err, "lookup")
+		}
+		log.Printf("Peers: %v", sets.List(peers))
+		return peers, nil
+	}
+	topology := func(ctx context.Context, peers sets.Set[string]) (string, []string, error) {
+		return getTopology(ctx, fqdn, peers)
+	}
+
+	primary, replicas, err := waitForTopology(ctx, lookup, topology, topologyRetryInterval, topologyWaitTimeout)
 	if err != nil {
-		return errors.Wrap(err, "select donor")
+		return errors.Wrap(err, "get topology")
 	}
 	log.Printf("Primary: %s Replicas: %v", primary, replicas)
 
@@ -272,15 +279,46 @@ func Bootstrap(ctx context.Context) error {
 	return nil
 }
 
+const (
+	topologyRetryInterval = 5 * time.Second
+	topologyWaitTimeout   = 10 * time.Minute
+)
+
+func waitForTopology(
+	ctx context.Context,
+	lookup func() (sets.Set[string], error),
+	topology func(ctx context.Context, peers sets.Set[string]) (string, []string, error),
+	interval time.Duration,
+	timeout time.Duration,
+) (string, []string, error) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	lastReason := ""
+	for {
+		peers, err := lookup()
+		if err != nil {
+			return "", nil, err
+		}
+
+		primary, replicas, err := topology(ctx, peers)
+		if !errors.Is(err, errIncompleteTopology) {
+			return primary, replicas, err
+		}
+		if reason := err.Error(); reason != lastReason {
+			log.Printf("Waiting for peers (giving up after %s): %s", timeout, reason)
+			lastReason = reason
+		}
+
+		select {
+		case <-ctx.Done():
+			return "", nil, errors.Wrapf(ctx.Err(), "wait for peers: %v", err)
+		case <-time.After(interval):
+		}
+	}
+}
+
 func getTopology(ctx context.Context, fqdn string, peers sets.Set[string]) (string, []string, error) {
-	replicas := sets.New[string]()
-	gtids := make(map[string]string)
-	sources := make(map[string]string)
-	primary := ""
-	writable := ""
-
-	var subtractor gtidSubtractor
-
 	operatorPass, err := utils.GetSecret(apiv1.UserOperator)
 	if err != nil {
 		return "", nil, errors.Wrapf(err, "get %s password", apiv1.UserOperator)
@@ -291,10 +329,42 @@ func getTopology(ctx context.Context, fqdn string, peers sets.Set[string]) (stri
 		return "", nil, errors.Wrap(err, "get read timeout")
 	}
 
-	for _, peer := range sets.List(peers) {
-		db, err := connectAsOperator(ctx, peer, operatorPass, readTimeout)
+	connect := func(ctx context.Context, host string) (topologyPeer, error) {
+		db, err := connectAsOperator(ctx, host, operatorPass, readTimeout)
 		if err != nil {
-			return "", nil, err
+			return nil, err
+		}
+		return db, nil
+	}
+
+	return readTopology(ctx, fqdn, peers, connect)
+}
+
+type topologyPeer interface {
+	gtidSubtractor
+	ReplicationStatus(ctx context.Context) (mysqldb.ReplicationStatus, string, error)
+	ReportHost(ctx context.Context) (string, error)
+	GetGTIDExecuted(ctx context.Context) (string, error)
+	IsWritable(ctx context.Context) (bool, error)
+	Close() error
+}
+
+func readTopology(ctx context.Context, fqdn string, peers sets.Set[string], connect func(ctx context.Context, host string) (topologyPeer, error)) (string, []string, error) {
+	replicas := sets.New[string]()
+	gtids := make(map[string]string)
+	sources := make(map[string]string)
+	primary := ""
+	writable := ""
+
+	var subtractor gtidSubtractor
+	var unreachable []string
+
+	for _, peer := range sets.List(peers) {
+		db, err := connect(ctx, peer)
+		if err != nil {
+			log.Printf("Peer %s is unreachable: %v", peer, err)
+			unreachable = append(unreachable, peer)
+			continue
 		}
 
 		defer func() {
@@ -337,18 +407,20 @@ func getTopology(ctx context.Context, fqdn string, peers sets.Set[string]) (stri
 			primary = source
 		}
 
-		if status == mysqldb.ReplicationStatusNotInitiated {
-			ok, err := db.IsWritable(ctx)
-			if err != nil {
-				return "", nil, errors.Wrapf(err, "check whether %s is writable", peer)
-			}
-			if ok {
-				writable = replicaHost
-			}
+		ok, err := db.IsWritable(ctx)
+		if err != nil {
+			return "", nil, errors.Wrapf(err, "check whether %s is writable", peer)
+		}
+		if ok {
+			writable = replicaHost
 		}
 	}
 
-	primary, err = choosePrimary(ctx, subtractor, fqdn, peers, primary, writable, gtids, sources)
+	if len(unreachable) > 0 && primary == "" && writable == "" {
+		return "", nil, errors.Wrapf(errIncompleteTopology, "no reachable peer names the primary and %v are unreachable", unreachable)
+	}
+
+	primary, err := choosePrimary(ctx, subtractor, fqdn, peers, primary, writable, gtids, sources)
 	if err != nil {
 		return "", nil, err
 	}
@@ -401,6 +473,8 @@ func selectDonor(ctx context.Context, fqdn, primary string, replicas []string) (
 var (
 	errAheadOfPrimary = errors.New("local data is ahead of the primary")
 	errDivergedPeers  = errors.New("peers have diverged")
+
+	errIncompleteTopology = errors.New("cannot determine the primary from the reachable peers")
 )
 
 // orderDonors puts the replica worth cloning from first: the one holding the most transactions.

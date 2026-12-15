@@ -2,7 +2,9 @@ package clientcmd
 
 import (
 	"context"
+	"fmt"
 	"io"
+	"net/url"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/client-go/kubernetes/scheme"
@@ -10,6 +12,7 @@ import (
 	restclient "k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 	"k8s.io/client-go/tools/remotecommand"
+	"k8s.io/streaming/pkg/httpstream"
 )
 
 type client struct {
@@ -75,7 +78,7 @@ func (c *client) Exec(
 			TTY:       tty,
 		}, scheme.ParameterCodec)
 
-	exec, err := remotecommand.NewSPDYExecutor(c.restconfig, "POST", req.URL())
+	exec, err := newExecutor(c.restconfig, req.URL())
 	if err != nil {
 		return err
 	}
@@ -88,6 +91,20 @@ func (c *client) Exec(
 		Tty:    tty,
 	})
 
+}
+
+func newExecutor(config *restclient.Config, u *url.URL) (remotecommand.Executor, error) {
+	wsExec, err := remotecommand.NewWebSocketExecutor(config, "GET", u.String())
+	if err != nil {
+		return nil, fmt.Errorf("create websocket executor: %w", err)
+	}
+	spdyExec, err := remotecommand.NewSPDYExecutor(config, "POST", u)
+	if err != nil {
+		return nil, fmt.Errorf("create spdy executor: %w", err)
+	}
+	return remotecommand.NewFallbackExecutor(wsExec, spdyExec, func(err error) bool {
+		return httpstream.IsUpgradeFailure(err) || httpstream.IsHTTPSProxyError(err)
+	})
 }
 
 func (c *client) REST() restclient.Interface {

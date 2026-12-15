@@ -3,7 +3,6 @@ package handler
 import (
 	"archive/tar"
 	"bufio"
-	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,7 +14,6 @@ import (
 	"strings"
 
 	apiv1 "github.com/percona/percona-server-mysql-operator/api/v1"
-	"github.com/percona/percona-server-mysql-operator/cmd/bootstrap/utils"
 )
 
 const dataDir = "/var/lib/mysql"
@@ -31,10 +29,10 @@ type FailoverHandler struct {
 	Password func() (string, error)
 }
 
-func FailoverStream() http.Handler {
+func FailoverStream(secret SecretFunc) http.Handler {
 	return &FailoverHandler{
 		DataDir:  dataDir,
-		Password: func() (string, error) { return utils.GetSecret(apiv1.UserOperator) },
+		Password: func() (string, error) { return secret(apiv1.UserOperator) },
 	}
 }
 
@@ -165,20 +163,7 @@ func (h *FailoverHandler) copyFirstBinlogToTar(logName string, position int64, w
 }
 
 func (h *FailoverHandler) authorized(req *http.Request) (bool, error) {
-	want, err := h.Password()
-	if err != nil {
-		return false, err
-	}
-	if want == "" {
-		return false, errors.New("the operator password is empty")
-	}
-
-	user, pass, ok := req.BasicAuth()
-	if !ok || user != string(apiv1.UserOperator) {
-		return false, nil
-	}
-
-	return subtle.ConstantTimeCompare([]byte(pass), []byte(want)) == 1, nil
+	return checkBasicAuth(req, apiv1.UserOperator, h.Password)
 }
 
 func (h *FailoverHandler) ServeHTTP(w http.ResponseWriter, req *http.Request) {

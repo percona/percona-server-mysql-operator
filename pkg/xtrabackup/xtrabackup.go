@@ -201,7 +201,10 @@ func Job(
 						{
 							Name: credsVolumeName,
 							Secret: &corev1.SecretVolumeSource{
-								SecretName: cluster.Spec.SecretsName,
+								SecretName: cluster.InternalSecretName(),
+								Items: []corev1.KeyToPath{
+									{Key: string(apiv1.UserXtraBackup), Path: string(apiv1.UserXtraBackup)},
+								},
 							},
 						},
 						{
@@ -268,6 +271,11 @@ func xtrabackupContainer(cluster *apiv1.PerconaServerMySQL, cr *apiv1.PerconaSer
 			{
 				Name:      tlsVolumeName,
 				MountPath: tlsMountPath,
+			},
+			{
+				Name:      credsVolumeName,
+				MountPath: credsMountPath,
+				ReadOnly:  true,
 			},
 		},
 		Command:                  []string{"/opt/percona/run-backup.sh"},

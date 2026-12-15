@@ -48,6 +48,7 @@ const (
 	AnnotationBaseBackupName           AnnotationKey = perconaPrefix + "base-backup-name"
 	AnnotationClusterSetRecoveryNeeded AnnotationKey = perconaPrefix + "clusterset-recovery-needed"
 	AnnotationClusterSetRejoinCluster  AnnotationKey = perconaPrefix + "clusterset-rejoin-cluster"
+	AnnotationStaleAdvertisedAddress   AnnotationKey = perconaPrefix + "stale-advertised-address"
 	AnnotationLastAppliedConfig        AnnotationKey = perconaPrefix + "last-applied-config"
 	AnnotationLastReloadedTLS          AnnotationKey = perconaPrefix + "last-reloaded-tls"
 	AnnotationLastPodTemplateHash      AnnotationKey = perconaPrefix + "last-pod-template-hash"

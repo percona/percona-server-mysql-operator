@@ -15,12 +15,14 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 
 	_ "github.com/go-sql-driver/mysql"
 	v "github.com/hashicorp/go-version"
 	"github.com/pkg/errors"
 	"github.com/sjmudd/stopwatch"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/util/retry"
 
 	apiv1 "github.com/percona/percona-server-mysql-operator/api/v1"
@@ -35,7 +37,6 @@ var (
 	errRebootClusterFromCompleteOutage   = errors.New("run dba.rebootClusterFromCompleteOutage() to reboot the cluster from complete outage")
 	errEmptyGTIDSet                      = errors.New("The target instance has an empty GTID set so it cannot be safely rejoined to the cluster. Please remove it and add it back to the cluster.")
 	errInstanceMissingPurgedTransactions = errors.New("The instance is missing transactions that were purged from all cluster members.")
-	errClusterUnreachable                = errors.New("no reachable InnoDB cluster")
 )
 
 var sensitiveRegexp = regexp.MustCompile(":.*@")
@@ -283,25 +284,38 @@ func (m *mysqlsh) upgradeMetadata(ctx context.Context) error {
 	return nil
 }
 
-func (m *mysqlsh) addInstance(ctx context.Context, instanceDef string, method innodbcluster.RecoveryMethod) error {
-	var cmd string
-
-	if m.compareVersionWith("8.4") >= 0 {
-		cmd = fmt.Sprintf(
-			"dba.getCluster('%s').addInstance('%s', {'recoveryMethod': '%s', 'recoveryProgress': 1})",
-			m.clusterName,
-			instanceDef,
-			method,
-		)
-	} else {
-		cmd = fmt.Sprintf(
-			"dba.getCluster('%s').addInstance('%s', {'recoveryMethod': '%s', 'waitRecovery': 2})",
-			m.clusterName,
-			instanceDef,
-			method,
-		)
+// addInstanceCmd builds the addInstance call. localAddress is added only when
+// non-empty.
+func addInstanceCmd(
+	clusterName,
+	instanceDef string,
+	method innodbcluster.RecoveryMethod,
+	shellAtLeast84 bool,
+	localAddress string,
+) string {
+	progress := "'waitRecovery': 2"
+	if shellAtLeast84 {
+		progress = "'recoveryProgress': 1"
 	}
 
+	extra := ""
+	if localAddress != "" {
+		extra = fmt.Sprintf(", 'localAddress': '%s'", localAddress)
+	}
+
+	return fmt.Sprintf(
+		"dba.getCluster('%s').addInstance('%s', {'recoveryMethod': '%s', %s%s})",
+		clusterName, instanceDef, method, progress, extra,
+	)
+}
+
+func (m *mysqlsh) addInstance(
+	ctx context.Context,
+	instanceDef string,
+	method innodbcluster.RecoveryMethod,
+	localAddress string,
+) error {
+	cmd := addInstanceCmd(m.clusterName, instanceDef, method, m.compareVersionWith("8.4") >= 0, localAddress)
 	if _, _, err := m.run(ctx, cmd); err != nil {
 		return errors.Wrap(err, "add instance")
 	}
@@ -477,23 +491,26 @@ func Bootstrap(ctx context.Context) error {
 		return errors.Wrap(err, "get configureInstance options")
 	}
 
+	upgradeMetadata := false
 	err = localShell.configureInstance(ctx, configureOpts)
 	switch {
 	case err != nil && errNeedsMetadataUpgrade(err):
-		// The local instance has a stale copy of the metadata schema from when it was
-		// last a cluster member, and mysql-shell refuses configureInstance against it.
-		// We cannot upgrade the metadata just yet because it is not allowed in a standalone instance.
-		// So we upgrade the metadata on the primary and let the local instance catch up later using addInstance.
-		log.Printf("InnoDB Cluster metadata is older than mysql-shell %s requires, upgrading it on the primary", mysqlshVer)
-		if err := upgradeClusterMetadata(ctx, mysqlshVer); err != nil {
-			// Return early if the error is not due to the cluster being unreachable.
-			// Otherwise we handle this case explicitly below.
-			if !errors.Is(err, errClusterUnreachable) {
-				return errors.Wrap(err, "upgrade cluster metadata")
-			}
+		// The local instance has a copy of the metadata schema older than mysql-shell
+		// supports, and mysql-shell refuses configureInstance against it. The metadata
+		// can only be upgraded through a running cluster with all its members ONLINE,
+		// which may need this instance (e.g. pod zero stays in the metadata while it
+		// restarts). addInstance and rejoinInstance accept the older metadata, so join
+		// first and upgrade the metadata once the instance is ONLINE.
+		log.Printf("InnoDB Cluster metadata is older than mysql-shell %s requires", mysqlshVer)
 
-			// In manual mode, we need to check first if the cluster was ever configured,
-			// otherwise full cluster crash recovery will fail.
+		reachable, err := clusterReachable(ctx, mysqlshVer)
+		if err != nil {
+			return errors.Wrap(err, "check if cluster is reachable")
+		}
+
+		// If we don't have a reachable cluster, we must trigger full cluster crash recovery.
+		if !reachable {
+			// In manual mode, full cluster crash should be triggered only if GR was configured before.
 			if os.Getenv("BOOTSTRAP_MODE") == string(apiv1.BootstrapModeManual) {
 				if grConfigured, err := isGRConfigured(ctx, localShell); err != nil {
 					log.Printf("WARNING: failed to check if GR is configured: %v", err)
@@ -507,24 +524,43 @@ func Bootstrap(ctx context.Context) error {
 				}
 			}
 
-			// Cluster is not reachable, there is no way to upgrade metadata.
-			// Trigger a full cluster crash recovery.
 			log.Printf("No reachable InnoDB cluster, starting full cluster crash recovery")
 			if err := handleFullClusterCrash(ctx, mysqlshVer); err != nil {
 				return errors.Wrap(err, "handle full cluster crash")
 			}
 			os.Exit(1)
 		}
-		log.Printf("Metadata upgraded on the primary, skipping configureInstance for %s", localShell.host)
+
+		log.Printf("Skipping configureInstance for %s, the metadata will be upgraded after it joins the cluster", localShell.host)
 
 		// Since we are skipping configureInstance, this needs to be done explicitly
 		if err := localShell.setReplicaParallelWorkers(ctx, configureOpts.applierWorkerThreads); err != nil {
 			return errors.Wrap(err, "set replica_parallel_workers")
 		}
+		upgradeMetadata = true
 	case err != nil:
 		return err
 	default:
 		log.Printf("Instance (%s) configured to join to the InnoDB cluster", localShell.host)
+	}
+
+	advertised, err := utils.GetAdvertisedAddress(localShell.host)
+	if err != nil {
+		return errors.Wrap(err, "get advertised address")
+	}
+
+	// When report_host is not the internal name, keep Group Replication
+	// traffic on the internal name instead of letting it follow report_host.
+	// localAddress defaults to report_host, but Group Replication only starts
+	// if localAddress resolves to an IP on one of the pod's own interfaces.
+	grLocal := ""
+	if advertised != localShell.host {
+		opts, err := getCreateClusterOpts(myCnf)
+		if err != nil {
+			return errors.Wrap(err, "get createCluster options")
+		}
+		grLocal = grLocalAddress(localShell.host, opts.communicationStack)
+		log.Printf("Instance announces %s, Group Replication local address is %s", advertised, grLocal)
 	}
 
 	peers, err := utils.Lookup(os.Getenv("SERVICE_NAME"))
@@ -551,6 +587,22 @@ func Bootstrap(ctx context.Context) error {
 					os.Exit(1)
 				}
 
+				// In manual mode the cluster is created from outside, by the
+				// ClusterSet's createReplicaCluster, which doesn't know this
+				// pod's internal name. Persist the local address here so
+				// createReplicaCluster can read it from the instance and pass
+				// it as localAddress, instead of defaulting to report_host.
+				if grLocal != "" {
+					q, err := persistLocalAddressQuery(grLocal)
+					if err != nil {
+						return err
+					}
+					if _, err := localShell.runSQL(ctx, q); err != nil {
+						return errors.Wrap(err, "persist group replication local address")
+					}
+					log.Printf("Persisted Group Replication local address %s", grLocal)
+				}
+
 				log.Printf("Manual bootstrap mode: skipping cluster creation")
 				return nil
 			}
@@ -559,6 +611,7 @@ func Bootstrap(ctx context.Context) error {
 			if err != nil {
 				return errors.Wrap(err, "get createCluster options")
 			}
+			createOpts.localAddress = grLocal
 
 			log.Printf("Creating InnoDB cluster: %s", localShell.clusterName)
 			err = localShell.createCluster(ctx, createOpts)
@@ -619,7 +672,10 @@ func Bootstrap(ctx context.Context) error {
 	}
 	log.Printf("Primary is %s", primary)
 
-	member, ok := status.DefaultReplicaSet.Topology[fmt.Sprintf("%s:%d", localShell.host, 3306)]
+	member, ok := findLocalMember(status.DefaultReplicaSet.Topology, advertised, localShell.host)
+	if !ok {
+		member, ok = findLocalMemberByUUID(ctx, shell, localShell, status.DefaultReplicaSet.Topology)
+	}
 	if !ok {
 		recoveryMethod, err := getRecoveryMethod(ctx, primary, localShell.host)
 		if err != nil {
@@ -628,7 +684,7 @@ func Bootstrap(ctx context.Context) error {
 
 		log.Printf("Adding instance (%s) to InnoDB cluster using %s recovery", localShell.host, recoveryMethod)
 
-		if err := shell.addInstance(ctx, localShell.getURI(), recoveryMethod); err != nil {
+		if err := shell.addInstance(ctx, localShell.getURI(), recoveryMethod, grLocal); err != nil {
 			return err
 		}
 
@@ -687,7 +743,90 @@ func Bootstrap(ctx context.Context) error {
 		log.Println("Cluster rescanned")
 	}
 
+	if upgradeMetadata {
+		// upgradeMetadata needs all members to be ONLINE, so we run it after
+		// the cluster has rejoined. A freshly rejoined instance may still be RECOVERING,
+		// so we retry until all members are ONLINE.
+		backoff := wait.Backoff{Steps: 12, Duration: 5 * time.Second, Factor: 1}
+		err := retry.OnError(backoff, func(err error) bool {
+			return strings.Contains(err.Error(), "requires all the cluster members to be ONLINE")
+		}, func() error {
+			return upgradeClusterMetadata(ctx, mysqlshVer)
+		})
+		if err != nil {
+			log.Printf("WARNING: failed to upgrade InnoDB Cluster metadata: %v", err)
+		} else {
+			log.Printf("InnoDB Cluster metadata upgraded")
+		}
+	}
+
 	return nil
+}
+
+// findLocalMember returns the member registered under "advertised:3306", else
+// under "fqdn:3306".
+func findLocalMember(topology map[string]innodbcluster.Member, advertised, fqdn string) (innodbcluster.Member, bool) {
+	for _, host := range []string{advertised, fqdn} {
+		key := fmt.Sprintf("%s:%d", host, 3306)
+		if member, ok := topology[key]; ok {
+			return member, true
+		}
+	}
+	return innodbcluster.Member{}, false
+}
+
+var serverUUIDRegexp = regexp.MustCompile(`^[0-9a-fA-F-]{36}$`)
+
+// instanceLabelQuery returns the query for the metadata label (the topology key
+// in cluster status) of the instance with the given server UUID.
+var localAddressRegexp = regexp.MustCompile(`^[a-zA-Z0-9._-]+:[0-9]+$`)
+
+// persistLocalAddressQuery returns the statement that persists the Group
+// Replication local address (host:port) on the local instance.
+func persistLocalAddressQuery(address string) (string, error) {
+	if !localAddressRegexp.MatchString(address) {
+		return "", errors.Errorf("invalid group_replication_local_address value %q", address)
+	}
+	return fmt.Sprintf("SET PERSIST group_replication_local_address = '%s'", address), nil
+}
+
+func instanceLabelQuery(uuid string) (string, error) {
+	if !serverUUIDRegexp.MatchString(uuid) {
+		return "", errors.Errorf("invalid server uuid %q", uuid)
+	}
+	return fmt.Sprintf("SELECT instance_name FROM mysql_innodb_cluster_metadata.instances WHERE mysql_server_uuid = '%s'", uuid), nil
+}
+
+// findLocalMemberByUUID looks the local instance up in the cluster metadata by its server UUID.
+func findLocalMemberByUUID(ctx context.Context, shell, localShell *mysqlsh, topology map[string]innodbcluster.Member) (innodbcluster.Member, bool) {
+	result, err := localShell.runSQL(ctx, "SELECT @@server_uuid AS uuid")
+	if err != nil || len(result.Rows) == 0 {
+		log.Printf("WARNING: failed to get local server uuid: %v", err)
+		return innodbcluster.Member{}, false
+	}
+	uuid, _ := result.Rows[0]["uuid"].(string)
+
+	query, err := instanceLabelQuery(uuid)
+	if err != nil {
+		log.Printf("WARNING: %v", err)
+		return innodbcluster.Member{}, false
+	}
+
+	result, err = shell.runSQL(ctx, query)
+	if err != nil {
+		log.Printf("WARNING: failed to look up instance %s in metadata: %v", uuid, err)
+		return innodbcluster.Member{}, false
+	}
+	if len(result.Rows) == 0 {
+		return innodbcluster.Member{}, false
+	}
+
+	label, _ := result.Rows[0]["instance_name"].(string)
+	member, ok := topology[label]
+	if ok {
+		log.Printf("Instance %s found in metadata as %s", uuid, label)
+	}
+	return member, ok
 }
 
 func getSQLRunners(primary, replica string) (primarySQLRunner *sqlRunner, replicaSQLRunner *sqlRunner, err error) {
@@ -722,9 +861,25 @@ func errNeedsMetadataUpgrade(err error) bool {
 	return strings.Contains(err.Error(), "Metadata version is not compatible")
 }
 
-// upgradeClusterMetadata runs dba.upgradeMetadata() against the cluster primary.
-// It can't run against the local instance, which isn't a group member yet.
-// It is a no-op if the metadata is already up to date.
+// clusterReachable reports whether any of the peers is a member of a running
+// InnoDB cluster.
+func clusterReachable(ctx context.Context, version *v.Version) (bool, error) {
+	peers, err := utils.Lookup(os.Getenv("SERVICE_NAME"))
+	if err != nil {
+		return false, errors.Wrap(err, "lookup")
+	}
+
+	if _, err := connectToCluster(ctx, peers, version); err != nil {
+		log.Printf("Failed to connect to the cluster: %v", err)
+		return false, nil
+	}
+
+	return true, nil
+}
+
+// upgradeClusterMetadata runs dba.upgradeMetadata() against the cluster primary,
+// where the metadata is written. It is a no-op if the metadata is already up to
+// date.
 func upgradeClusterMetadata(ctx context.Context, version *v.Version) error {
 	peers, err := utils.Lookup(os.Getenv("SERVICE_NAME"))
 	if err != nil {
@@ -733,8 +888,7 @@ func upgradeClusterMetadata(ctx context.Context, version *v.Version) error {
 
 	shell, err := connectToCluster(ctx, peers, version)
 	if err != nil {
-		log.Printf("Failed to connect to the cluster: %v", err)
-		return errClusterUnreachable
+		return errors.Wrap(err, "connect to cluster")
 	}
 
 	status, err := shell.clusterStatus(ctx)
