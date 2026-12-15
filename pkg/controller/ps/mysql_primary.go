@@ -97,7 +97,6 @@ func (r *PerconaServerMySQLReconciler) reconcileGRMySQLPrimaryLabel(ctx context.
 	return nil
 }
 
-
 // removePrimaryLabel removes the primary label from a pod
 func (r *PerconaServerMySQLReconciler) removePrimaryLabel(ctx context.Context, pod *corev1.Pod) error {
 	return k8sretry.RetryOnConflict(k8sretry.DefaultRetry, func() error {

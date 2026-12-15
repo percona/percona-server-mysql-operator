@@ -8,7 +8,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -19,7 +18,7 @@ import (
 
 func TestEnsurePrimaryLabel(t *testing.T) {
 	pod := func(name string, primary bool) *corev1.Pod {
-		p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "ns", Labels: map[string]string{}}}
+		p := &corev1.Pod{Name: name, Namespace: "ns", Labels: map[string]string{}}
 		if primary {
 			p.Labels[naming.LabelMySQLPrimary] = "true"
 		}
