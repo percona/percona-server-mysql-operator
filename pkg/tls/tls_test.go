@@ -180,7 +180,10 @@ func TestIsSecretCreatedByUser(t *testing.T) {
 			},
 			expected: false,
 		},
-		"secret issued by ClusterIssuer configured in cr is not user-created": {
+		// Only the certificate-name annotation identifies the operator's secret.
+		// A secret from another Certificate is user-created even if it uses the
+		// same ClusterIssuer as the cr; otherwise two Certificates would target it.
+		"secret from foreign Certificate with ClusterIssuer configured in cr is user-created": {
 			cr: &apiv1.PerconaServerMySQL{
 				Name: crName, Namespace: ns,
 				Spec: apiv1.PerconaServerMySQLSpec{
@@ -193,10 +196,11 @@ func TestIsSecretCreatedByUser(t *testing.T) {
 				},
 			},
 			secret: certManagerSecret(map[string]string{
+				cm.CertificateNameKey:      "user-certificate",
 				cm.IssuerKindAnnotationKey: cm.ClusterIssuerKind,
 				cm.IssuerNameAnnotationKey: "some-cluster-issuer",
 			}),
-			expected: false,
+			expected: true,
 		},
 		"secret issued by unrelated ClusterIssuer is user-created": {
 			cr: cr,

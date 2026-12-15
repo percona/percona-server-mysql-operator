@@ -378,9 +378,13 @@ var _ = Describe("TLS issuer kind handling", Ordered, func() {
 
 		Expect(k8sClient.Create(ctx, cr)).To(Succeed())
 
-		firstCtx, cancelFirst := context.WithTimeout(ctx, 500*time.Millisecond)
-		defer cancelFirst()
-		err = reconciler().ensureSSLByCertManager(firstCtx, cr)
+		// There is no cert-manager controller in envtest, so waitForCert never
+		// observes a Ready certificate. Keep the wait short and expect an error.
+		r := reconciler()
+		r.CertWaitPoll = 100 * time.Millisecond
+		r.CertWaitTimeout = 500 * time.Millisecond
+
+		err = r.ensureTLSSecret(ctx, cr)
 		Expect(err).To(HaveOccurred())
 
 		cert := &cm.Certificate{}
@@ -392,6 +396,29 @@ var _ = Describe("TLS issuer kind handling", Ordered, func() {
 			g.Expect(cert.Spec.IssuerRef.Kind).To(Equal(cm.ClusterIssuerKind))
 			g.Expect(cert.Spec.IssuerRef.Group).To(Equal("cert-manager.io"))
 		}, 5*time.Second, 200*time.Millisecond).Should(Succeed())
+
+		// Simulate the secret cert-manager issues for the ClusterIssuer-backed
+		// Certificate. It is not owned by the CR and carries ClusterIssuer
+		// annotations, which is what made the operator treat it as user-provided.
+		sslSecret := &corev1.Secret{
+			Name:      cr.Spec.SSLSecretName,
+			Namespace: ns,
+			Labels: map[string]string{
+				cm.PartOfCertManagerControllerLabelKey: "true",
+			},
+			Annotations: map[string]string{
+				cm.CertificateNameKey:       cr.Name + "-ssl",
+				cm.IssuerNameAnnotationKey:  clusterIssuerName,
+				cm.IssuerKindAnnotationKey:  cm.ClusterIssuerKind,
+				cm.IssuerGroupAnnotationKey: "cert-manager.io",
+			},
+			Type: corev1.SecretTypeTLS,
+			Data: map[string][]byte{
+				corev1.TLSCertKey:       []byte("dummy"),
+				corev1.TLSPrivateKeyKey: []byte("dummy"),
+			},
+		}
+		Expect(k8sClient.Create(ctx, sslSecret)).To(Succeed())
 
 		nsIssuer := &cm.Issuer{
 			Name: issuerName, Namespace: ns,
@@ -413,9 +440,10 @@ var _ = Describe("TLS issuer kind handling", Ordered, func() {
 		}
 		Expect(k8sClient.Update(ctx, latest)).To(Succeed())
 
-		secondCtx, cancelSecond := context.WithTimeout(ctx, 500*time.Millisecond)
-		defer cancelSecond()
-		err = reconciler().ensureSSLByCertManager(secondCtx, latest)
+		// The existing ClusterIssuer-issued secret must not be treated as
+		// user-created: ensureTLSSecret has to proceed to cert-manager (and fail
+		// in waitForCert) instead of returning early with nil.
+		err = r.ensureTLSSecret(ctx, latest)
 		Expect(err).To(HaveOccurred())
 
 		Eventually(func(g Gomega) {
