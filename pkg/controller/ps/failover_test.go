@@ -687,7 +687,7 @@ func TestForcePromoteCandidate(t *testing.T) {
 			value:      "mysql-9",
 			wantErrMsg: "mysql-9 is not an instance of this cluster",
 		},
-		"operator picks the replica with the most GTIDs whatever its source": {
+		"operator picks the replica holding every GTID whatever its source": {
 			instances: []*orchestrator.Instance{
 				inst("mysql-1", "mysql-0", uuid+":1-114"),
 				inst("mysql-2", "mysql-1", uuid+":1-160"),
@@ -702,6 +702,14 @@ func TestForcePromoteCandidate(t *testing.T) {
 			},
 			value: forcePromoteAny,
 			want:  "mysql-1",
+		},
+		"diverged replicas are not promoted": {
+			instances: []*orchestrator.Instance{
+				inst("mysql-1", "mysql-0", uuid+":1-5:7-12"),
+				inst("mysql-2", "mysql-0", uuid+":1-8"),
+			},
+			value:      forcePromoteAny,
+			wantErrMsg: "no replica holds every transaction",
 		},
 		"no replica to promote": {
 			instances:  []*orchestrator.Instance{inst("mysql-0", "", uuid+":1-10")},

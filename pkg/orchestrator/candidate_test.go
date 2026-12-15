@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func instance(host string, master string, logFile string, logPos int64, problems ...string) *Instance {
@@ -17,6 +18,11 @@ func instance(host string, master string, logFile string, logPos int64, problems
 
 func withGTIDs(i *Instance, gtids string) *Instance {
 	i.ExecutedGtidSet = gtids
+	return i
+}
+
+func withUUID(i *Instance, uuid string) *Instance {
+	i.ServerUUID = uuid
 	return i
 }
 
@@ -72,9 +78,17 @@ func TestReplicasOf(t *testing.T) {
 }
 
 func TestMostUpToDate(t *testing.T) {
+	const (
+		u = "3e11fa47-71ca-11e1-9e33-c80aa9429562"
+		v = "4e11fa47-71ca-11e1-9e33-c80aa9429562"
+		w = "5e11fa47-71ca-11e1-9e33-c80aa9429562"
+	)
+
 	tests := map[string]struct {
-		replicas []*Instance
-		want     string
+		replicas   []*Instance
+		want       string
+		wantErr    error
+		wantErrMsg string
 	}{
 		"the furthest into the binary log": {
 			replicas: []*Instance{
@@ -118,38 +132,81 @@ func TestMostUpToDate(t *testing.T) {
 			},
 			want: "mysql-1",
 		},
-		"more executed GTIDs beat a later exec position": {
+		"a superset of GTIDs beats a later exec position": {
 			replicas: []*Instance{
-				withGTIDs(instance("mysql-1", "mysql-0", "binlog.000004", 900), "3e11fa47-71ca-11e1-9e33-c80aa9429562:1-114"),
-				withGTIDs(instance("mysql-2", "mysql-0", "", 0), "3e11fa47-71ca-11e1-9e33-c80aa9429562:1-160"),
+				withGTIDs(instance("mysql-1", "mysql-0", "binlog.000004", 900), u+":1-114"),
+				withGTIDs(instance("mysql-2", "mysql-0", "", 0), u+":1-160"),
 			},
 			want: "mysql-2",
 		},
-		"GTIDs are summed across sources and intervals": {
+		"a gap loses to the contiguous set of the same size": {
 			replicas: []*Instance{
-				withGTIDs(instance("mysql-1", "mysql-0", "binlog.000004", 900), "3e11fa47-71ca-11e1-9e33-c80aa9429562:1-10"),
-				withGTIDs(instance("mysql-2", "mysql-0", "binlog.000004", 100), "3e11fa47-71ca-11e1-9e33-c80aa9429562:1-5:7-9,\n4e11fa47-71ca-11e1-9e33-c80aa9429562:3"),
+				withGTIDs(instance("mysql-1", "mysql-0", "binlog.000004", 900), u+":1-5:7-9"),
+				withGTIDs(instance("mysql-2", "mysql-0", "binlog.000004", 100), u+":1-9"),
+			},
+			want: "mysql-2",
+		},
+		"a replica missing one transaction loses": {
+			replicas: []*Instance{
+				withGTIDs(instance("mysql-1", "mysql-0", "binlog.000004", 900), u+":1-10,\n"+v+":1-50"),
+				withGTIDs(instance("mysql-2", "mysql-0", "binlog.000004", 100), u+":1-10,\n"+v+":1-50"),
+				withGTIDs(instance("mysql-3", "mysql-0", "binlog.000004", 500), u+":1-9,\n"+v+":1-50"),
 			},
 			want: "mysql-1",
 		},
-		"equal GTIDs fall back to the exec position": {
+		"a replica with errant transactions loses to a complete clean one": {
 			replicas: []*Instance{
-				withGTIDs(instance("mysql-1", "mysql-0", "binlog.000004", 100), "3e11fa47-71ca-11e1-9e33-c80aa9429562:1-10"),
-				withGTIDs(instance("mysql-2", "mysql-0", "binlog.000004", 900), "3e11fa47-71ca-11e1-9e33-c80aa9429562:1-10"),
+				withUUID(withGTIDs(instance("mysql-1", "mysql-0", "binlog.000004", 900), u+":1-10,\n"+v+":1-3"), v),
+				withUUID(withGTIDs(instance("mysql-2", "mysql-0", "binlog.000004", 100), u+":1-10"), w),
 			},
 			want: "mysql-2",
 		},
-		"an unparsable GTID set ranks as empty": {
+		"a replica with errant transactions wins when only it holds everything": {
 			replicas: []*Instance{
-				withGTIDs(instance("mysql-1", "mysql-0", "binlog.000004", 900), "garbage"),
-				withGTIDs(instance("mysql-2", "mysql-0", "binlog.000004", 100), "3e11fa47-71ca-11e1-9e33-c80aa9429562:1"),
+				withUUID(withGTIDs(instance("mysql-1", "mysql-0", "binlog.000004", 100), u+":1-10,\n"+v+":1"), v),
+				withUUID(withGTIDs(instance("mysql-2", "mysql-0", "binlog.000004", 900), u+":1-9"), w),
+			},
+			want: "mysql-1",
+		},
+		"transactions a former primary shipped to its peers are not errant": {
+			replicas: []*Instance{
+				withUUID(withGTIDs(instance("mysql-1", "mysql-0", "binlog.000004", 900), u+":1-10,\n"+v+":1-5"), v),
+				withUUID(withGTIDs(instance("mysql-2", "mysql-0", "binlog.000004", 100), u+":1-10,\n"+v+":1-5"), w),
+			},
+			want: "mysql-1",
+		},
+		"without a server UUID extra transactions count as ahead": {
+			replicas: []*Instance{
+				withGTIDs(instance("mysql-1", "mysql-0", "binlog.000004", 100), u+":1-10,\n"+v+":1"),
+				withGTIDs(instance("mysql-2", "mysql-0", "binlog.000004", 900), u+":1-10"),
+			},
+			want: "mysql-1",
+		},
+		"an unparsable server UUID is an error": {
+			replicas: []*Instance{
+				withUUID(withGTIDs(instance("mysql-1", "mysql-0", "binlog.000004", 900), u+":1-10"), "garbage"),
+				withGTIDs(instance("mysql-2", "mysql-0", "binlog.000004", 100), u+":1-10"),
+			},
+			wantErrMsg: "parse server UUID of mysql-1",
+		},
+		"equal GTIDs fall back to the exec position": {
+			replicas: []*Instance{
+				withGTIDs(instance("mysql-1", "mysql-0", "binlog.000004", 100), u+":1-10"),
+				withGTIDs(instance("mysql-2", "mysql-0", "binlog.000004", 900), u+":1-10"),
 			},
 			want: "mysql-2",
 		},
 		"a replica with problems comes last even with more GTIDs": {
 			replicas: []*Instance{
-				withGTIDs(instance("mysql-1", "mysql-0", "binlog.000004", 100, "not_replicating"), "3e11fa47-71ca-11e1-9e33-c80aa9429562:1-160"),
-				withGTIDs(instance("mysql-2", "mysql-0", "binlog.000004", 100), "3e11fa47-71ca-11e1-9e33-c80aa9429562:1-114"),
+				withGTIDs(instance("mysql-1", "mysql-0", "binlog.000004", 100, "not_replicating"), u+":1-160"),
+				withGTIDs(instance("mysql-2", "mysql-0", "binlog.000004", 100), u+":1-114"),
+			},
+			want: "mysql-2",
+		},
+		"only replicas with problems are ranked among themselves": {
+			replicas: []*Instance{
+				withGTIDs(instance("mysql-1", "mysql-0", "binlog.000004", 900, "not_replicating"), u+":1-114"),
+				withGTIDs(instance("mysql-2", "mysql-0", "binlog.000004", 100, "not_replicating"), u+":1-160"),
 			},
 			want: "mysql-2",
 		},
@@ -159,23 +216,74 @@ func TestMostUpToDate(t *testing.T) {
 			},
 			want: "mysql-1",
 		},
+		"diverged sets are refused": {
+			replicas: []*Instance{
+				withGTIDs(instance("mysql-1", "mysql-0", "binlog.000004", 900), u+":1-10,\n"+v+":1"),
+				withGTIDs(instance("mysql-2", "mysql-0", "binlog.000004", 100), u+":1-12"),
+			},
+			wantErr: ErrDivergedReplicas,
+		},
+		"a gap and a shorter contiguous set diverge": {
+			replicas: []*Instance{
+				withGTIDs(instance("mysql-1", "mysql-0", "binlog.000004", 900), u+":1-5:7-9"),
+				withGTIDs(instance("mysql-2", "mysql-0", "binlog.000004", 100), u+":1-8"),
+			},
+			wantErr: ErrDivergedReplicas,
+		},
+		"a gap and a longer tail diverge": {
+			replicas: []*Instance{
+				withGTIDs(instance("mysql-1", "mysql-0", "binlog.000004", 900), u+":1-5:7-12"),
+				withGTIDs(instance("mysql-2", "mysql-0", "binlog.000004", 100), u+":1-8"),
+			},
+			wantErr: ErrDivergedReplicas,
+		},
+		"an unparsable GTID set is an error": {
+			replicas: []*Instance{
+				withGTIDs(instance("mysql-1", "mysql-0", "binlog.000004", 900), "garbage"),
+				withGTIDs(instance("mysql-2", "mysql-0", "binlog.000004", 100), u+":1"),
+			},
+			wantErrMsg: "parse executed GTID set of mysql-1",
+		},
+		"an unparsable set on a replica with problems is ignored when others are healthy": {
+			replicas: []*Instance{
+				withGTIDs(instance("mysql-1", "mysql-0", "binlog.000004", 900, "not_replicating"), "garbage"),
+				withGTIDs(instance("mysql-2", "mysql-0", "binlog.000004", 100), u+":1"),
+			},
+			want: "mysql-2",
+		},
+		"no replicas": {
+			wantErrMsg: "no replicas to rank",
+		},
 	}
 
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
-			assert.Equal(t, tt.want, MostUpToDate(tt.replicas).Hostname)
+			got, err := MostUpToDate(tt.replicas)
+			switch {
+			case tt.wantErr != nil:
+				require.ErrorIs(t, err, tt.wantErr)
+				return
+			case tt.wantErrMsg != "":
+				require.ErrorContains(t, err, tt.wantErrMsg)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got.Hostname)
 		})
 	}
 }
 
 func TestMostUpToDateLeavesInputOrder(t *testing.T) {
 	replicas := []*Instance{
-		instance("mysql-1", "mysql-0", "binlog.000004", 100),
+		instance("mysql-1", "mysql-0", "binlog.000004", 100, "not_replicating"),
 		instance("mysql-2", "mysql-0", "binlog.000004", 900),
 	}
 
-	assert.Equal(t, "mysql-2", MostUpToDate(replicas).Hostname)
+	got, err := MostUpToDate(replicas)
+	require.NoError(t, err)
+	assert.Equal(t, "mysql-2", got.Hostname)
 	assert.Equal(t, "mysql-1", replicas[0].Key.Hostname)
+	assert.Equal(t, "mysql-2", replicas[1].Key.Hostname)
 }
 
 func TestBinlogCoordinatesCompare(t *testing.T) {

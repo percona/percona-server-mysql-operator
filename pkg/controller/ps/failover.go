@@ -283,7 +283,12 @@ func forcePromoteCandidate(instances []*orchestrator.Instance, value string) (st
 		return "", errors.New("the cluster has no replica to promote")
 	}
 
-	return orchestrator.MostUpToDate(replicas).Hostname, nil
+	candidate, err := orchestrator.MostUpToDate(replicas)
+	if err != nil {
+		return "", errors.Wrap(err, "rank replicas")
+	}
+
+	return candidate.Hostname, nil
 }
 
 // staleRecoveryComment is what orchestrator's audit shows for the

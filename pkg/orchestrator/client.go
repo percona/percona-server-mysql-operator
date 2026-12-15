@@ -101,7 +101,9 @@ type Instance struct {
 	ElapsedDowntime       time.Duration     `json:"ElapsedDowntime"`
 	ExecBinlogCoordinates BinlogCoordinates `json:"ExecBinlogCoordinates"`
 	ExecutedGtidSet       string            `json:"ExecutedGtidSet"`
-	ReplicationLagSeconds sql.NullInt64     `json:"ReplicationLagSeconds"`
+	// ServerUUID tells a replica's errant transactions from those it replicated
+	ServerUUID            string        `json:"ServerUUID"`
+	ReplicationLagSeconds sql.NullInt64 `json:"ReplicationLagSeconds"`
 }
 
 const (
