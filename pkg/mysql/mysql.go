@@ -455,6 +455,21 @@ func servicePorts(cr *apiv1.PerconaServerMySQL) []corev1.ServicePort {
 	return ports
 }
 
+func exposedServicePorts(cr *apiv1.PerconaServerMySQL) []corev1.ServicePort {
+	if cr.CompareVersion("1.3.1") < 0 {
+		return servicePorts(cr)
+	}
+
+	ports := []corev1.ServicePort{}
+	for _, p := range servicePorts(cr) {
+		if p.Port == SidecarHTTPPort {
+			continue
+		}
+		ports = append(ports, p)
+	}
+	return ports
+}
+
 func containerPorts(cr *apiv1.PerconaServerMySQL) []corev1.ContainerPort {
 	ports := []corev1.ContainerPort{
 		{
@@ -567,7 +582,7 @@ func PodService(cr *apiv1.PerconaServerMySQL, t corev1.ServiceType, podName stri
 		Spec: corev1.ServiceSpec{
 			Type:                          t,
 			Selector:                      selector,
-			Ports:                         servicePorts(cr),
+			Ports:                         exposedServicePorts(cr),
 			LoadBalancerSourceRanges:      loadBalancerSourceRanges,
 			AllocateLoadBalancerNodePorts: allocateLoadBalancerNodePorts,
 			InternalTrafficPolicy:         expose.InternalTrafficPolicy,
@@ -613,7 +628,7 @@ func PrimaryService(cr *apiv1.PerconaServerMySQL) *corev1.Service {
 		Spec: corev1.ServiceSpec{
 			Type:                          expose.Type,
 			Selector:                      selector,
-			Ports:                         servicePorts(cr),
+			Ports:                         exposedServicePorts(cr),
 			LoadBalancerSourceRanges:      loadBalancerSourceRanges,
 			AllocateLoadBalancerNodePorts: allocateLoadBalancerNodePorts,
 			InternalTrafficPolicy:         expose.InternalTrafficPolicy,
