@@ -23,15 +23,8 @@ import (
 const failoverBinary = "/opt/percona/failover"
 
 const (
-	// execSlack is the margin on top of everything the hook is known to wait for
-	execSlack      = 10 * time.Second
 	defaultTimeout = time.Hour
 
-	// probeTimeout bounds the worker's look at the source before a forced promotion
-	probeTimeout = time.Minute
-
-	// sourcePodWait is how long the splice waits for a deleted primary's pod to be rescheduled
-	sourcePodWait = 2 * time.Minute
 	sourcePodPoll = 2 * time.Second
 )
 
@@ -71,10 +64,13 @@ func runFailover(ctx context.Context, args []string) error {
 		return errors.Errorf("on-timeout must be %s or %s, got %q", apiv1.FailoverPolicyAbort, apiv1.FailoverPolicyForce, *onTimeout)
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, hookTimeout(*timeout))
-	defer cancel()
-
 	g := newGate()
+
+	// a retry runs under the timeout its failover pinned, which can be longer
+	// than its own flag; the flag still counts for a mark replaced before the
+	// attempt reads it
+	ctx, cancel := context.WithTimeout(ctx, hookTimeout(max(*timeout, pinnedTimeout(g, *source))))
+	defer cancel()
 
 	err := guardedFailover(ctx, g, *source, *uid, func(ctx context.Context) error {
 		c, err := connect(ctx)
@@ -85,27 +81,18 @@ func runFailover(ctx context.Context, args []string) error {
 			return nil
 		}
 
-		remaining, started, err := budget(g, *source, *timeout)
+		mark, remaining, err := budget(g, *source, *timeout, policy)
 		if err != nil {
 			return err
 		}
 
-		if started {
-			// The first attempt is the moment the cluster lost its primary, and
-			// the wait that follows should not be a surprise at its end.
-			if notifyErr := notify(ctx, g, *source, corev1.EventTypeNormal, naming.EventFailoverWaiting,
-				"Recovering the transactions stranded on %s before a replica is promoted. The cluster has no"+
-					" writable primary until that is done, for up to %s; then the %s policy applies.",
-				*source, *timeout, policy); notifyErr != nil {
-				log.Error(notifyErr, "failed to record the waiting failover event", "source", *source)
-			}
-		}
-
+		stopSeen := g.keepSeen(ctx, *source)
 		if remaining <= 0 {
-			err = timedOut(ctx, g, *source, *target, *timeout, policy)
+			err = timedOut(ctx, g, *source, *target, mark.timeout, mark.policy)
 		} else {
-			err = failover(ctx, *source, *target, remaining)
+			err = failover(ctx, g, *source, *target, mark.first.Add(mark.timeout), mark.policy)
 		}
+		stopSeen()
 
 		switch {
 		case isSourceRecovered(err):
@@ -175,7 +162,8 @@ const (
 // budget itself is enforced through what the worker is given, not through
 // this deadline.
 func hookTimeout(timeout time.Duration) time.Duration {
-	return timeout + sourcePodWait + probeTimeout + ackWait + execSlack
+	return timeout + orchestrator.SourcePodWait + orchestrator.ProbeTimeout + 2*orchestrator.CandidateTimeout +
+		ackWait + orchestrator.HookExecSlack
 }
 
 // ackRecovery acknowledges the recovery running the hook, which lifts the
@@ -237,16 +225,27 @@ func retry(ctx context.Context, wait time.Duration, fn func() error) error {
 	}
 }
 
-// budget returns what is left of the timeout for this source, and whether
-// this attempt is the one that started the clock. It is measured from the
-// first attempt rather than per attempt.
-func budget(g *gate, source string, timeout time.Duration) (time.Duration, bool, error) {
-	start, started, err := g.markSeen(source)
-	if err != nil {
-		return 0, false, err
+// pinnedTimeout returns the timeout the running failover of source pinned,
+// zero when none is timed
+func pinnedTimeout(g *gate, source string) time.Duration {
+	mark, ok, _, err := g.readSeen(source)
+	if err != nil || !ok {
+		return 0
 	}
 
-	return timeout - time.Since(start), started, nil
+	return mark.timeout
+}
+
+// budget returns the failover's first-seen mark and what is left of its
+// timeout, measured from the first attempt rather than per attempt; the first
+// attempt's timeout and policy hold for the later ones too
+func budget(g *gate, source string, timeout time.Duration, policy apiv1.FailoverPolicy) (seen, time.Duration, error) {
+	mark, _, err := g.markSeen(source, timeout, policy)
+	if err != nil {
+		return seen{}, 0, err
+	}
+
+	return mark, mark.timeout - time.Since(mark.first), nil
 }
 
 // timedOut applies the configured policy once the whole budget is spent.
@@ -272,6 +271,10 @@ func timedOut(ctx context.Context, g *gate, source, target string, timeout time.
 	if candidate == nil {
 		log.Info("Source has no replicas, nothing to promote", "source", source)
 		return nil
+	}
+
+	if _, err := g.recordCandidate(source, candidate.Hostname); err != nil {
+		log.Error(err, "failed to record the promotion candidate", "source", source)
 	}
 
 	if err := probeSource(ctx, c, source, candidate.Hostname); err != nil {
@@ -345,7 +348,9 @@ func guardedFailover(ctx context.Context, g *gate, source, uid string, do func(c
 	return nil
 }
 
-func failover(ctx context.Context, source, target string, timeout time.Duration) error {
+// failover recovers the source's stranded transactions onto the candidate by
+// deadline, the end of the failover's budget
+func failover(ctx context.Context, g *gate, source, target string, deadline time.Time, policy apiv1.FailoverPolicy) error {
 	log := log.WithName("failover")
 
 	c, orcPod, candidate, others, err := candidateFor(ctx, source, target)
@@ -357,9 +362,33 @@ func failover(ctx context.Context, source, target string, timeout time.Duration)
 		return nil
 	}
 
-	if err := waitForSourcePod(ctx, c, source, min(sourcePodWait, timeout)); err != nil {
+	// the first attempt to get this far makes the wait visible, so it is no
+	// surprise at its end; a later attempt that picks another replica says so
+	picked, err := g.recordCandidate(source, candidate.Hostname)
+	if err != nil {
+		log.Error(err, "failed to record the promotion candidate", "source", source)
+	}
+	if picked {
+		c.event(ctx, corev1.EventTypeNormal, naming.EventFailoverWaiting,
+			"Recovering the transactions stranded on %s onto %s before it is promoted. The cluster has no"+
+				" writable primary until that is done, for up to %s; then the %s policy applies.",
+			source, candidate.Hostname, time.Until(deadline).Round(time.Second), policy)
+	}
+
+	if err := waitForSourcePod(ctx, c, source, min(orchestrator.SourcePodWait, time.Until(deadline))); err != nil {
 		return err
 	}
+
+	timeout, err := workerTimeout(deadline, time.Now())
+	if err != nil {
+		return errors.Wrapf(err, "recover the transactions stranded on %s", source)
+	}
+
+	// the worker's own timeout starts only once its exec is running; this
+	// bounds the exec launches and API calls around it, so no attempt succeeds
+	// after the operator reports the failover aborted
+	ctx, cancel := context.WithDeadline(ctx, deadline.Add(orchestrator.HookOverrun))
+	defer cancel()
 
 	log.Info("Applying missing binary logs", "candidate", candidate.Hostname, "source", source)
 
@@ -381,10 +410,25 @@ func failover(ctx context.Context, source, target string, timeout time.Duration)
 	return nil
 }
 
+// workerTimeout is what is left of the budget for the worker: the steps before
+// it must not push a success past the deadline HookOverrun counts from. The
+// worker takes a zero timeout as no limit.
+func workerTimeout(deadline, now time.Time) (time.Duration, error) {
+	timeout := deadline.Sub(now)
+	if timeout <= 0 {
+		return 0, errors.Errorf("the budget ran out %s ago, before the worker started", -timeout)
+	}
+
+	return timeout, nil
+}
+
 // registerCandidate registers candidate as the replica to promote and the
 // others under othersRule. The others go first: a candidate registered while
 // one of them failed to be banned would leave orchestrator free to promote it
 func registerCandidate(ctx context.Context, cliCmd perconaClientCmd.Client, orcPod *corev1.Pod, candidate orchestrator.InstanceKey, others []orchestrator.InstanceKey, othersRule string) error {
+	ctx, cancel := context.WithTimeout(ctx, orchestrator.CandidateTimeout)
+	defer cancel()
+
 	for _, other := range others {
 		if err := orchestrator.RegisterCandidate(ctx, cliCmd, orcPod, other.Hostname, other.Port, othersRule); err != nil {
 			return errors.Wrapf(err, "register %s as %s", other.Hostname, othersRule)
@@ -424,7 +468,7 @@ func startReceivers(ctx context.Context, c *cluster, source string) {
 func probeSource(ctx context.Context, c *cluster, source, candidate string) error {
 	err := waitForSourcePod(ctx, c, source, 0)
 	if err == nil {
-		err = runWorker(ctx, c, source, candidate, "-probe", "-timeout", probeTimeout.String())
+		err = runWorker(ctx, c, source, candidate, "-probe", "-timeout", orchestrator.ProbeTimeout.String())
 	}
 	if errors.Is(err, errNoSourcePod) {
 		log.Info("Source pod is gone, nothing to probe", "source", source)
@@ -495,6 +539,9 @@ func execWorker(ctx context.Context, c *cluster, host string, args ...string) er
 // candidateFor connects to the cluster and resolves the replica to promote,
 // which is nil when the source has none, and the other replicas of the source
 func candidateFor(ctx context.Context, source, target string) (*cluster, *corev1.Pod, *orchestrator.InstanceKey, []orchestrator.InstanceKey, error) {
+	ctx, cancel := context.WithTimeout(ctx, orchestrator.CandidateTimeout)
+	defer cancel()
+
 	c, err := connect(ctx)
 	if err != nil {
 		return nil, nil, nil, nil, err

@@ -1,9 +1,11 @@
 package ps
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/url"
 	"testing"
 	"time"
@@ -12,6 +14,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -46,8 +49,322 @@ func TestHasWritablePrimary(t *testing.T) {
 	}
 }
 
+func TestSetFailoverConditions(t *testing.T) {
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	writable := &orchestrator.Instance{Alias: "cluster1-mysql-0", IsLastCheckValid: true}
+	dead := &orchestrator.Instance{Key: orchestrator.InstanceKey{Hostname: "cluster1-mysql-0"}, Alias: "cluster1-mysql-0"}
+	switchover := &orchestrator.Instance{
+		Alias: "cluster1-mysql-0", IsLastCheckValid: true, ReadOnly: true,
+		IsDowntimed: true, DowntimeReason: orchestrator.DowntimeReasonSwitchover,
+	}
+	recovering := metav1.Condition{Type: apiv1.ConditionFailoverInProgress, Status: metav1.ConditionTrue, Reason: reasonRecovering}
+	aborted := metav1.Condition{Type: apiv1.ConditionPrimaryWritable, Status: metav1.ConditionFalse, Reason: reasonFailoverAborted}
+	unknown := metav1.Condition{Type: apiv1.ConditionFailoverInProgress, Status: metav1.ConditionUnknown, Reason: reasonFailoverUnknown}
+
+	type want struct {
+		writable   metav1.ConditionStatus
+		reason     string
+		inProgress metav1.ConditionStatus
+	}
+
+	tests := map[string]struct {
+		existing  []metav1.Condition
+		obs       failoverObservation
+		onTimeout apiv1.FailoverPolicy
+		want      want
+	}{
+		"writable primary": {
+			obs:  failoverObservation{primary: writable, seenKnown: true},
+			want: want{writable: metav1.ConditionTrue, reason: reasonPrimaryWritable},
+		},
+		"writable primary ends the failover": {
+			existing: []metav1.Condition{recovering},
+			obs:      failoverObservation{primary: writable, failover: orchestrator.Failover{FirstSeen: now.Add(-time.Minute)}, seenKnown: true},
+			want:     want{writable: metav1.ConditionTrue, reason: reasonPrimaryWritable},
+		},
+		"orchestrator cannot tell the primary": {
+			existing: []metav1.Condition{recovering},
+			want:     want{writable: metav1.ConditionUnknown, reason: reasonOrchestratorUnavailable},
+		},
+		"primary without an alias": {
+			obs:  failoverObservation{primary: &orchestrator.Instance{}},
+			want: want{writable: metav1.ConditionUnknown, reason: reasonOrchestratorUnavailable},
+		},
+		"switchover": {
+			obs:  failoverObservation{primary: switchover},
+			want: want{writable: metav1.ConditionFalse, reason: reasonSwitchover},
+		},
+		"switchover with the old primary writable again": {
+			obs:  failoverObservation{primary: &orchestrator.Instance{Alias: "cluster1-mysql-0", IsLastCheckValid: true, IsDowntimed: true, DowntimeReason: orchestrator.DowntimeReasonSwitchover}},
+			want: want{writable: metav1.ConditionTrue, reason: reasonPrimaryWritable},
+		},
+		"within the timeout": {
+			obs:  failoverObservation{primary: dead, failover: orchestrator.Failover{FirstSeen: now.Add(-59 * time.Minute)}, seenKnown: true},
+			want: want{writable: metav1.ConditionFalse, reason: reasonRecovering, inProgress: metav1.ConditionTrue},
+		},
+		"past the timeout while the last attempt may still succeed": {
+			obs:  failoverObservation{primary: dead, failover: orchestrator.Failover{FirstSeen: now.Add(-time.Hour - orchestrator.FailoverOverrun + time.Second)}, seenKnown: true},
+			want: want{writable: metav1.ConditionFalse, reason: reasonRecovering, inProgress: metav1.ConditionTrue},
+		},
+		"past the timeout and the last attempt": {
+			existing: []metav1.Condition{recovering},
+			obs:      failoverObservation{primary: dead, failover: orchestrator.Failover{FirstSeen: now.Add(-time.Hour - orchestrator.FailoverOverrun - time.Second)}, seenKnown: true},
+			want:     want{writable: metav1.ConditionFalse, reason: reasonFailoverAborted},
+		},
+		"past the timeout with a policy that promotes anyway": {
+			obs:       failoverObservation{primary: dead, failover: orchestrator.Failover{FirstSeen: now.Add(-2 * time.Hour)}, seenKnown: true},
+			onTimeout: apiv1.FailoverPolicyForce,
+			want:      want{writable: metav1.ConditionFalse, reason: reasonRecovering, inProgress: metav1.ConditionTrue},
+		},
+		"judged by the timeout the hook pinned": {
+			existing: []metav1.Condition{recovering},
+			obs:      failoverObservation{primary: dead, failover: orchestrator.Failover{FirstSeen: now.Add(-30 * time.Minute), Timeout: time.Minute}, seenKnown: true},
+			want:     want{writable: metav1.ConditionFalse, reason: reasonFailoverAborted},
+		},
+		"nothing timing a failover is not an abort": {
+			obs:  failoverObservation{primary: dead, seenKnown: true},
+			want: want{writable: metav1.ConditionFalse, reason: reasonNoWritablePrimary},
+		},
+		"an abort stays one once its mark is gone": {
+			existing: []metav1.Condition{aborted},
+			obs:      failoverObservation{primary: dead, seenKnown: true},
+			want:     want{writable: metav1.ConditionFalse, reason: reasonFailoverAborted},
+		},
+		"unreadable timing does not keep a running failover": {
+			existing: []metav1.Condition{recovering},
+			obs:      failoverObservation{primary: dead},
+			want:     want{writable: metav1.ConditionFalse, reason: reasonFailoverUnknown, inProgress: metav1.ConditionUnknown},
+		},
+		"unreadable timing keeps an abort": {
+			existing: []metav1.Condition{aborted},
+			obs:      failoverObservation{primary: dead},
+			want:     want{writable: metav1.ConditionFalse, reason: reasonFailoverAborted},
+		},
+		"orchestrator that cannot tell the primary keeps an abort": {
+			existing: []metav1.Condition{aborted},
+			want:     want{writable: metav1.ConditionFalse, reason: reasonFailoverAborted},
+		},
+		"a writable primary ends an abort": {
+			existing: []metav1.Condition{aborted},
+			obs:      failoverObservation{primary: writable},
+			want:     want{writable: metav1.ConditionTrue, reason: reasonPrimaryWritable},
+		},
+		"readable timing replaces unknown": {
+			existing: []metav1.Condition{unknown},
+			obs:      failoverObservation{primary: dead, failover: orchestrator.Failover{FirstSeen: now.Add(-time.Minute)}, seenKnown: true},
+			want:     want{writable: metav1.ConditionFalse, reason: reasonRecovering, inProgress: metav1.ConditionTrue},
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			// what the hook pins at its first attempt, unless the case does
+			spec := &apiv1.FailoverSpec{OnTimeout: tt.onTimeout}
+			spec.SetDefaults()
+			if f := &tt.obs.failover; !f.FirstSeen.IsZero() {
+				if f.Timeout == 0 {
+					f.Timeout = spec.TimeoutDuration()
+				}
+				f.Policy = spec.OnTimeout
+			}
+			conds := append([]metav1.Condition(nil), tt.existing...)
+
+			setFailoverConditions(&conds, 3, tt.obs, now)
+
+			// updateFailoverConditions diffs one run and writes another
+			again := append([]metav1.Condition(nil), tt.existing...)
+			setFailoverConditions(&again, 3, tt.obs, now)
+			assert.Equal(t, conds, again)
+
+			pw := meta.FindStatusCondition(conds, apiv1.ConditionPrimaryWritable)
+			require.NotNil(t, pw)
+			assert.Equal(t, tt.want.writable, pw.Status)
+			assert.Equal(t, tt.want.reason, pw.Reason)
+			assert.Equal(t, int64(3), pw.ObservedGeneration)
+
+			fip := meta.FindStatusCondition(conds, apiv1.ConditionFailoverInProgress)
+			if tt.want.inProgress == "" {
+				assert.Nil(t, fip)
+			} else {
+				require.NotNil(t, fip)
+				assert.Equal(t, tt.want.inProgress, fip.Status)
+			}
+		})
+	}
+}
+
+func TestSetFailoverConditionsNamesTheDeadline(t *testing.T) {
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	spec := &apiv1.FailoverSpec{}
+	spec.SetDefaults()
+
+	tests := map[string]struct {
+		candidate string
+		want      string
+	}{
+		"before an attempt picked a candidate": {
+			want: "Recovering the transactions stranded on cluster1-mysql-0 before a replica is promoted." +
+				" The cluster has no writable primary until that is done or until 2026-12-09T12:50:00Z, when the Abort policy applies.",
+		},
+		"names the candidate": {
+			candidate: "cluster1-mysql-2",
+			want: "Recovering the transactions stranded on cluster1-mysql-0 before cluster1-mysql-2 is promoted." +
+				" The cluster has no writable primary until that is done or until 2026-12-09T12:50:00Z, when the Abort policy applies.",
+		},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			var conds []metav1.Condition
+
+			setFailoverConditions(&conds, 1, failoverObservation{
+				primary: &orchestrator.Instance{Key: orchestrator.InstanceKey{Hostname: "cluster1-mysql-0"}, Alias: "cluster1-mysql-0"},
+				failover: orchestrator.Failover{
+					FirstSeen: now.Add(-10 * time.Minute),
+					Timeout:   spec.TimeoutDuration(),
+					Policy:    spec.OnTimeout,
+					Candidate: tt.candidate,
+				},
+				seenKnown: true,
+			}, now)
+
+			fip := meta.FindStatusCondition(conds, apiv1.ConditionFailoverInProgress)
+			require.NotNil(t, fip)
+			assert.Equal(t, tt.want, fip.Message)
+		})
+	}
+}
+
+func TestFailoverConditionsDropAsyncFailoverBlocked(t *testing.T) {
+	cr, err := readDefaultCR("async-failover", "upgraded")
+	require.NoError(t, err)
+	cr.Spec.CRVersion = "1.4.0"
+	cr.Spec.MySQL.Size = 3
+	cr.Status.Conditions = []metav1.Condition{{
+		Type: apiv1.ConditionAsyncFailoverBlocked, Status: metav1.ConditionTrue, Reason: reasonNoWritablePrimary, //nolint:staticcheck
+		LastTransitionTime: metav1.Now(),
+	}}
+
+	r := &PerconaServerMySQLReconciler{
+		Client: fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(cr).WithStatusSubresource(cr).Build(),
+	}
+
+	writable := &orchestrator.Instance{Alias: "upgraded-mysql-0", IsLastCheckValid: true}
+	require.NoError(t, r.writeFailoverConditions(t.Context(), cr, failoverObservation{primary: writable, seenKnown: true}))
+
+	got := new(apiv1.PerconaServerMySQL)
+	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(cr), got))
+	assert.Nil(t, meta.FindStatusCondition(got.Status.Conditions, apiv1.ConditionAsyncFailoverBlocked)) //nolint:staticcheck
+	assert.NotNil(t, meta.FindStatusCondition(got.Status.Conditions, apiv1.ConditionPrimaryWritable))
+}
+
+// the reconcile waits for the operator's own switchover, so the observer only
+// sees it through markSwitchover, and puts the condition back once it is done
+func TestMarkSwitchover(t *testing.T) {
+	cr, err := readDefaultCR("async-failover", "switchover")
+	require.NoError(t, err)
+	cr.Spec.CRVersion = "1.4.0"
+	cr.Spec.MySQL.Size = 3
+	cr.Status.Conditions = []metav1.Condition{{
+		Type: apiv1.ConditionPrimaryWritable, Status: metav1.ConditionTrue, Reason: reasonPrimaryWritable,
+		Message: "The cluster has a writable primary", ObservedGeneration: cr.Generation,
+		LastTransitionTime: metav1.Now(),
+	}}
+
+	r := &PerconaServerMySQLReconciler{
+		Client: fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(cr).WithStatusSubresource(cr).Build(),
+	}
+
+	require.NoError(t, r.markSwitchover(t.Context(), cr))
+
+	got := new(apiv1.PerconaServerMySQL)
+	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(cr), got))
+	pw := meta.FindStatusCondition(got.Status.Conditions, apiv1.ConditionPrimaryWritable)
+	require.NotNil(t, pw)
+	assert.Equal(t, metav1.ConditionFalse, pw.Status)
+	assert.Equal(t, reasonSwitchover, pw.Reason)
+
+	writable := &orchestrator.Instance{Alias: "switchover-mysql-1", IsLastCheckValid: true}
+	require.NoError(t, r.writeFailoverConditions(t.Context(), cr, failoverObservation{primary: writable, seenKnown: true}))
+
+	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(cr), got))
+	pw = meta.FindStatusCondition(got.Status.Conditions, apiv1.ConditionPrimaryWritable)
+	require.NotNil(t, pw)
+	assert.Equal(t, metav1.ConditionTrue, pw.Status)
+	assert.Equal(t, reasonPrimaryWritable, pw.Reason)
+}
+
+func TestMarkSwitchoverBefore140(t *testing.T) {
+	cr, err := readDefaultCR("async-failover", "legacy")
+	require.NoError(t, err)
+	cr.Spec.CRVersion = "1.3.0"
+
+	r := &PerconaServerMySQLReconciler{
+		Client: fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(cr).WithStatusSubresource(cr).Build(),
+	}
+
+	require.NoError(t, r.markSwitchover(t.Context(), cr))
+
+	got := new(apiv1.PerconaServerMySQL)
+	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(cr), got))
+	assert.Nil(t, meta.FindStatusCondition(got.Status.Conditions, apiv1.ConditionPrimaryWritable))
+}
+
+func TestFailoverConditionsBefore140(t *testing.T) {
+	cr, err := readDefaultCR("async-failover", "legacy")
+	require.NoError(t, err)
+	cr.Spec.CRVersion = "1.3.0"
+	cr.Spec.MySQL.Size = 3
+
+	r := &PerconaServerMySQLReconciler{
+		Client: fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(cr).WithStatusSubresource(cr).Build(),
+	}
+
+	dead := &orchestrator.Instance{Alias: "legacy-mysql-0", ReadOnly: true}
+	require.NoError(t, r.writeFailoverConditions(t.Context(), cr, failoverObservation{primary: dead}))
+
+	got := new(apiv1.PerconaServerMySQL)
+	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(cr), got))
+	blocked := meta.FindStatusCondition(got.Status.Conditions, apiv1.ConditionAsyncFailoverBlocked) //nolint:staticcheck
+	require.NotNil(t, blocked)
+	assert.Equal(t, metav1.ConditionTrue, blocked.Status)
+	assert.Equal(t, reasonNoWritablePrimary, blocked.Reason)
+	assert.Nil(t, meta.FindStatusCondition(got.Status.Conditions, apiv1.ConditionPrimaryWritable))
+	assert.Nil(t, meta.FindStatusCondition(got.Status.Conditions, apiv1.ConditionFailoverInProgress))
+
+	require.NoError(t, r.removeFailoverConditions(t.Context(), got))
+	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(cr), got))
+	assert.NotNil(t, meta.FindStatusCondition(got.Status.Conditions, apiv1.ConditionAsyncFailoverBlocked)) //nolint:staticcheck
+}
+
 // A forced takeover leaves the old primary writing and never re-points it, so
 // with a writable primary it splits the cluster instead of unblocking it.
+// a single-pod cluster reaches the conditions only through the force-promote
+// annotation; reporting them there would make them come and go with it
+func TestFailoverConditionsSinglePod(t *testing.T) {
+	cr, err := readDefaultCR("async-failover", "single")
+	require.NoError(t, err)
+	cr.Spec.MySQL.ClusterType = apiv1.ClusterTypeAsync
+	cr.Spec.MySQL.Size = 1
+	cr.Spec.Orchestrator.Enabled = true
+	cr.Spec.Orchestrator.Size = 3
+	cr.Status.Conditions = []metav1.Condition{{
+		Type: apiv1.ConditionPrimaryWritable, Status: metav1.ConditionFalse, Reason: reasonNoWritablePrimary,
+		LastTransitionTime: metav1.Now(),
+	}}
+	require.True(t, cr.CompareVersion("1.4.0") >= 0)
+
+	r := &PerconaServerMySQLReconciler{
+		Client: fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(cr).WithStatusSubresource(cr).Build(),
+	}
+
+	require.NoError(t, r.reconcileFailoverConditions(t.Context(), cr))
+
+	got := new(apiv1.PerconaServerMySQL)
+	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(cr), got))
+	assert.Nil(t, meta.FindStatusCondition(got.Status.Conditions, apiv1.ConditionPrimaryWritable))
+	assert.Nil(t, meta.FindStatusCondition(got.Status.Conditions, apiv1.ConditionFailoverInProgress))
+}
+
 func TestReconcileForcePromoteRefusesWritablePrimary(t *testing.T) {
 	cr, err := readDefaultCR("async-failover", "force-promote")
 	require.NoError(t, err)
@@ -353,8 +670,11 @@ func TestReconcileAsyncFailoverRefusesSplitTopology(t *testing.T) {
 		Namespace: cr.Namespace,
 		Labels:    orchestrator.MatchLabels(cr),
 		Status: corev1.PodStatus{
-			Phase:      corev1.PodRunning,
-			Conditions: []corev1.PodCondition{{Type: corev1.ContainersReady, Status: corev1.ConditionTrue}},
+			Phase: corev1.PodRunning,
+			Conditions: []corev1.PodCondition{
+				{Type: corev1.ContainersReady, Status: corev1.ConditionTrue},
+				{Type: corev1.PodReady, Status: corev1.ConditionTrue},
+			},
 		},
 	}
 
@@ -398,8 +718,11 @@ func TestIsAsyncReadyReportsSplitTopology(t *testing.T) {
 		Namespace: cr.Namespace,
 		Labels:    orchestrator.MatchLabels(cr),
 		Status: corev1.PodStatus{
-			Phase:      corev1.PodRunning,
-			Conditions: []corev1.PodCondition{{Type: corev1.ContainersReady, Status: corev1.ConditionTrue}},
+			Phase: corev1.PodRunning,
+			Conditions: []corev1.PodCondition{
+				{Type: corev1.ContainersReady, Status: corev1.ConditionTrue},
+				{Type: corev1.PodReady, Status: corev1.ConditionTrue},
+			},
 		},
 	}
 
@@ -436,8 +759,11 @@ func TestReconcileAsyncFailoverAcksStaleRecoveryOfRenamedCluster(t *testing.T) {
 		Namespace: cr.Namespace,
 		Labels:    orchestrator.MatchLabels(cr),
 		Status: corev1.PodStatus{
-			Phase:      corev1.PodRunning,
-			Conditions: []corev1.PodCondition{{Type: corev1.ContainersReady, Status: corev1.ConditionTrue}},
+			Phase: corev1.PodRunning,
+			Conditions: []corev1.PodCondition{
+				{Type: corev1.ContainersReady, Status: corev1.ConditionTrue},
+				{Type: corev1.PodReady, Status: corev1.ConditionTrue},
+			},
 		},
 	}
 
@@ -466,19 +792,79 @@ func TestReconcileAsyncFailoverAcksStaleRecoveryOfRenamedCluster(t *testing.T) {
 			cmd:    orcURL(fmt.Sprintf("api/ack-recovery/uid/%s?comment=%s", uid, url.QueryEscape(staleRecoveryComment))),
 			stdout: acked,
 		},
-		{
-			cmd: orcURL("api/master/async-failover-mysql-2:3306"),
-			err: errors.New("stop here"),
-		},
 	}}
 	r := &PerconaServerMySQLReconciler{
-		Client:    fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(cr, orcPod).Build(),
+		Client:    fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(cr, orcPod).WithStatusSubresource(cr).Build(),
 		ClientCmd: fc,
 		Recorder:  record.NewFakeRecorder(10),
 	}
 
 	require.NoError(t, r.reconcileAsyncFailover(t.Context(), cr))
-	assert.Equal(t, len(fc.scripts), fc.execCount)
+	assert.Equal(t, len(fc.scripts), fc.execCount, "no primary read without the force-promote annotation")
+}
+
+// The conditions are kept up to date without acting on the cluster, even with
+// the force-promote annotation set.
+func TestReconcileFailoverConditionsReplacesStaleConditions(t *testing.T) {
+	cr, err := readDefaultCR("async-failover", "report")
+	require.NoError(t, err)
+	cr.Spec.MySQL.ClusterType = apiv1.ClusterTypeAsync
+	cr.Spec.MySQL.Size = 3
+	cr.Spec.Orchestrator.Enabled = true
+	cr.Spec.Orchestrator.Size = 3
+	cr.Annotations = map[string]string{naming.AnnotationForcePromote.String(): "true"}
+	cr.Status.Conditions = []metav1.Condition{{
+		Type:   apiv1.ConditionPrimaryWritable,
+		Status: metav1.ConditionTrue,
+		Reason: reasonPrimaryWritable,
+	}}
+
+	orcPod := &corev1.Pod{
+		Name:      orchestrator.PodName(cr, 0),
+		Namespace: cr.Namespace,
+		Labels:    orchestrator.MatchLabels(cr),
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning,
+			Conditions: []corev1.PodCondition{
+				{Type: corev1.ContainersReady, Status: corev1.ConditionTrue},
+				{Type: corev1.PodReady, Status: corev1.ConditionTrue},
+			},
+		},
+	}
+
+	instances, err := json.Marshal([]orchestrator.Instance{
+		{Alias: "async-failover-mysql-0", ClusterName: "async-failover-mysql-0:3306"},
+		{Alias: "async-failover-mysql-1", ClusterName: "async-failover-mysql-0:3306", IsLastCheckValid: true},
+		{Alias: "async-failover-mysql-2", ClusterName: "async-failover-mysql-0:3306", IsLastCheckValid: true},
+	})
+	require.NoError(t, err)
+
+	fc := &fakeClient{scripts: []fakeClientScript{
+		allInstancesScriptWith(instances),
+		{
+			cmd: orcURL("api/master/async-failover-mysql-0:3306"),
+			err: errors.New("orchestrator is down"),
+		},
+	}}
+	recorder := record.NewFakeRecorder(10)
+	r := &PerconaServerMySQLReconciler{
+		Client:    fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(cr, orcPod).WithStatusSubresource(cr).Build(),
+		ClientCmd: fc,
+		Recorder:  recorder,
+	}
+
+	require.NoError(t, r.reconcileFailoverConditions(t.Context(), cr))
+	assert.Equal(t, len(fc.scripts), fc.execCount, "no recovery sweep")
+
+	got := new(apiv1.PerconaServerMySQL)
+	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(cr), got))
+	assert.Contains(t, got.Annotations, naming.AnnotationForcePromote.String())
+	assert.Empty(t, recorder.Events)
+
+	pw := meta.FindStatusCondition(got.Status.Conditions, apiv1.ConditionPrimaryWritable)
+	require.NotNil(t, pw)
+	assert.Equal(t, metav1.ConditionUnknown, pw.Status)
+	assert.Equal(t, reasonOrchestratorUnavailable, pw.Reason)
 }
 
 func TestStaleRecoveries(t *testing.T) {
@@ -554,8 +940,11 @@ func TestIsAsyncReadyIgnoresReplicationLag(t *testing.T) {
 		Namespace: cr.Namespace,
 		Labels:    orchestrator.MatchLabels(cr),
 		Status: corev1.PodStatus{
-			Phase:      corev1.PodRunning,
-			Conditions: []corev1.PodCondition{{Type: corev1.ContainersReady, Status: corev1.ConditionTrue}},
+			Phase: corev1.PodRunning,
+			Conditions: []corev1.PodCondition{
+				{Type: corev1.ContainersReady, Status: corev1.ConditionTrue},
+				{Type: corev1.PodReady, Status: corev1.ConditionTrue},
+			},
 		},
 	}
 
@@ -729,4 +1118,116 @@ func TestForcePromoteCandidate(t *testing.T) {
 			assert.Equal(t, tt.want, got)
 		})
 	}
+}
+
+// Only the leader runs the hook, so only its mark is the hook's clock; a pod
+// on a lost node, ContainersReady but not PodReady, is never asked.
+func TestFailoverOfReadsFromLeader(t *testing.T) {
+	cr, err := readDefaultCR("async-failover", "leader")
+	require.NoError(t, err)
+
+	orcPod := func(i int, ready corev1.ConditionStatus) *corev1.Pod {
+		return &corev1.Pod{
+			Name:      orchestrator.PodName(cr, i),
+			Namespace: cr.Namespace,
+			Labels:    orchestrator.MatchLabels(cr),
+			Status: corev1.PodStatus{
+				Phase: corev1.PodRunning,
+				Conditions: []corev1.PodCondition{
+					{Type: corev1.ContainersReady, Status: corev1.ConditionTrue},
+					{Type: corev1.PodReady, Status: ready},
+				},
+			},
+		}
+	}
+
+	leader, err := json.Marshal(orchestrator.RaftStateLeader)
+	require.NoError(t, err)
+	follower, err := json.Marshal("Follower")
+	require.NoError(t, err)
+
+	first := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+
+	fc := &fakeClient{scripts: []fakeClientScript{
+		{cmd: orcURL("api/raft-state"), stdout: follower},
+		{cmd: orcURL("api/raft-state"), stdout: leader},
+		{
+			cmd:    []string{"/opt/percona/orc-handler", "failovers"},
+			stdout: []byte("leader-mysql-0 " + first.Format(time.RFC3339Nano) + " 2h0m0s ForceWithPossibleDataLoss leader-mysql-2\n"),
+		},
+	}}
+	cmd := &podRecordingClient{fakeClient: fc}
+	r := &PerconaServerMySQLReconciler{
+		Client: fake.NewClientBuilder().WithScheme(newScheme(t)).
+			WithObjects(orcPod(0, corev1.ConditionFalse), orcPod(1, corev1.ConditionTrue), orcPod(2, corev1.ConditionTrue)).Build(),
+		ClientCmd: cmd,
+	}
+
+	got, known := r.failoverOf(t.Context(), cr, "leader-mysql-0")
+	require.True(t, known)
+	assert.True(t, first.Equal(got.FirstSeen))
+	assert.Equal(t, 2*time.Hour, got.Timeout)
+	assert.Equal(t, apiv1.FailoverPolicyForce, got.Policy)
+	assert.Equal(t, "leader-mysql-2", got.Candidate)
+	assert.Equal(t, len(fc.scripts), fc.execCount)
+	assert.Equal(t, []string{orchestrator.PodName(cr, 1), orchestrator.PodName(cr, 2), orchestrator.PodName(cr, 2)}, cmd.pods)
+}
+
+// podRecordingClient records the pods it is asked to exec into
+type podRecordingClient struct {
+	*fakeClient
+	pods []string
+}
+
+func (c *podRecordingClient) Exec(ctx context.Context, pod *corev1.Pod, container string, command []string, stdin io.Reader, stdout, stderr io.Writer, tty bool) error {
+	c.pods = append(c.pods, pod.Name)
+	return c.fakeClient.Exec(ctx, pod, container, command, stdin, stdout, stderr, tty)
+}
+
+// deadlineClient records the deadline of every exec and fails it
+type deadlineClient struct {
+	*fakeClient
+	deadlines []time.Time
+}
+
+func (c *deadlineClient) Exec(ctx context.Context, _ *corev1.Pod, _ string, _ []string, _ io.Reader, _, _ io.Writer, _ bool) error {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return errors.New("exec without a deadline")
+	}
+	c.deadlines = append(c.deadlines, deadline)
+	return context.DeadlineExceeded
+}
+
+// A stalled orchestrator must not hold the reconcile: every exec of the
+// observation runs under its own deadline, not the reconcile's.
+func TestObserveFailoverIsBounded(t *testing.T) {
+	cr, err := readDefaultCR("async-failover", "bounded")
+	require.NoError(t, err)
+
+	orcPod := &corev1.Pod{
+		Name:      orchestrator.PodName(cr, 0),
+		Namespace: cr.Namespace,
+		Labels:    orchestrator.MatchLabels(cr),
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning,
+			Conditions: []corev1.PodCondition{
+				{Type: corev1.ContainersReady, Status: corev1.ConditionTrue},
+				{Type: corev1.PodReady, Status: corev1.ConditionTrue},
+			},
+		},
+	}
+
+	cmd := &deadlineClient{fakeClient: &fakeClient{}}
+	r := &PerconaServerMySQLReconciler{
+		Client:    fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(orcPod).Build(),
+		ClientCmd: cmd,
+	}
+
+	start := time.Now()
+	obs := r.observeFailover(t.Context(), cr)
+
+	assert.Nil(t, obs.primary)
+	require.Len(t, cmd.deadlines, 1)
+	assert.WithinDuration(t, start.Add(observeFailoverTimeout), cmd.deadlines[0], 5*time.Second)
 }
