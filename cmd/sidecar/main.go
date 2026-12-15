@@ -13,22 +13,29 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 
+	"github.com/percona/percona-server-mysql-operator/cmd/bootstrap/utils"
 	"github.com/percona/percona-server-mysql-operator/cmd/sidecar/handler"
 	"github.com/percona/percona-server-mysql-operator/pkg/mysql"
 )
 
-func startServer() *http.Server {
-	log := logf.Log.WithName("startServer")
+func newMux(secret handler.SecretFunc) *http.ServeMux {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("/health/", func(w http.ResponseWriter, req *http.Request) {
 		fmt.Fprintf(w, "OK")
 	})
-	mux.Handle("/backup/", handler.Backup())
-	mux.HandleFunc("/backup/checkpoint-info", handler.GetBackupInfoFunc) // Deprecated: use /backup/info instead
-	mux.HandleFunc("/backup/info", handler.GetBackupInfoFunc)
-	mux.HandleFunc("/logs/", handler.LogsHandlerFunc)
-	mux.Handle("/failover/stream", handler.FailoverStream())
+	mux.Handle("/backup/", handler.RequireBackupAuth(secret, handler.Backup()))
+	mux.Handle("/backup/checkpoint-info", handler.RequireBackupAuth(secret, http.HandlerFunc(handler.GetBackupInfoFunc))) // Deprecated: use /backup/info instead
+	mux.Handle("/backup/info", handler.RequireBackupAuth(secret, http.HandlerFunc(handler.GetBackupInfoFunc)))
+	mux.Handle("/logs/", handler.RequireBackupAuth(secret, http.HandlerFunc(handler.LogsHandlerFunc)))
+	mux.Handle("/failover/stream", handler.FailoverStream(secret))
+
+	return mux
+}
+
+func startServer() *http.Server {
+	log := logf.Log.WithName("startServer")
+	mux := newMux(utils.GetSecret)
 
 	srv := &http.Server{
 		Addr:              ":" + strconv.Itoa(mysql.SidecarHTTPPort),
