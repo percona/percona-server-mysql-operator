@@ -1658,11 +1658,10 @@ func (r *PerconaServerMySQLReconciler) reconcileReplication(ctx context.Context,
 		return errors.Wrap(err, "failed to discover cluster")
 	}
 
-	cluster, err := orchestrator.ResolveCluster(ctx, r.ClientCmd, pod, cr.ClusterHint())
+	cluster, instances, err := orchestrator.ResolveClusterWithInstances(ctx, r.ClientCmd, pod, cr.ClusterHint())
 	if err != nil {
 		if errors.Is(err, orchestrator.ErrSplitTopology) {
-			log.Info("Orchestrator does not know which cluster is this one. skip", "reason", err.Error())
-			return nil
+			return r.recoverAsyncSplitTopology(ctx, cr, pod, instances)
 		}
 		return errors.Wrap(err, "resolve cluster")
 	}

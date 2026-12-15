@@ -268,3 +268,26 @@ func (m *ReplicationDBManager) ResetGroupReplicationPersistedVars(ctx context.Co
 
 	return nil
 }
+
+// IndependentGTID returns the executed GTIDs only for a read-only server
+// without any replication channels, including stopped or named channels.
+func (m *ReplicationDBManager) IndependentGTID(ctx context.Context) (string, bool, error) {
+	const query = `SELECT @@hostname, @@global.gtid_executed
+		WHERE @@global.read_only AND @@global.super_read_only
+		AND NOT EXISTS (SELECT 1 FROM replication_connection_configuration)`
+
+	// --raw preserves the newlines between GTID sources. The hostname
+	// distinguishes an empty GTID set from a query returning no rows.
+	var out, stderr bytes.Buffer
+	if err := m.db.execWithArgs(ctx, query, &out, &stderr, "--skip-column-names", "--raw"); err != nil {
+		return "", false, err
+	}
+	if out.Len() == 0 {
+		return "", false, nil
+	}
+	host, executed, ok := strings.Cut(out.String(), "\t")
+	if !ok || host != m.db.pod.Name {
+		return "", false, errors.Errorf("unexpected GTID response for %s", m.db.pod.Name)
+	}
+	return strings.TrimSpace(executed), true, nil
+}
