@@ -403,7 +403,7 @@ func (r *PerconaServerMySQLReconciler) isGRReady(ctx context.Context, cr *apiv1.
 	var onlineMembers int32
 	for _, member := range status.DefaultReplicaSet.Topology {
 		for _, instErr := range member.InstanceErrors {
-			log.V(1).Info("Member reports instance error", "member", member.Address, "error", instErr)
+			log.Info("Member reports instance error", "member", member.Address, "error", instErr)
 			if strings.Contains(instErr, "rescan") {
 				log.V(1).Info("Cluster rescan is needed", "member", member.Address)
 				rescanNeeded = true
