@@ -276,14 +276,17 @@ build_examples() {
 	  $(yq eval -o=json "${repo_root}/deploy/backup/restore.yaml")
 	]")
 
-	# Set the example images to the ones of the bundle. Certified bundles also
-	# set initContainer to the certified operator image, after upgradeOptions.
+	# Set the example crVersion to the bundle version and the images to the ones
+	# of the bundle. Certified bundles also set initContainer to the certified
+	# operator image, after upgradeOptions.
 	examples_json="$(jq \
 		--argjson data "${distribution_data}" \
+		--arg version "${CSV_VERSION:-${VERSION}}" \
 		'($data.images) as $images
 		| map(
 			if .kind == "PerconaServerMySQL" then
-				.spec.mysql.image = $images.mysql
+				.spec.crVersion = $version
+				| .spec.mysql.image = $images.mysql
 				| .spec.proxy.haproxy.image = $images.haproxy
 				| .spec.proxy.router.image = $images.router
 				| .spec.orchestrator.image = $images.orchestrator
