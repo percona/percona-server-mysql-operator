@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/pkg/errors"
 	"github.com/stretchr/testify/assert"
@@ -299,4 +300,83 @@ func TestGetSourceConnectRetry(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestGetAdvertisedAddress(t *testing.T) {
+	const fqdn = "cluster1-mysql-0.cluster1-mysql.ns"
+
+	t.Run("env unset returns fqdn", func(t *testing.T) {
+		t.Setenv("ADVERTISED_ADDRESS_DIR", "")
+		os.Unsetenv("ADVERTISED_ADDRESS_DIR") //nolint:errcheck
+
+		got, err := GetAdvertisedAddress(fqdn)
+		require.NoError(t, err)
+		assert.Equal(t, fqdn, got)
+	})
+
+	t.Run("file content is trimmed", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Setenv("ADVERTISED_ADDRESS_DIR", dir)
+		t.Setenv("HOSTNAME", "cluster1-mysql-0")
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "cluster1-mysql-0"), []byte("34.14.1.2\n"), 0o644))
+
+		got, err := GetAdvertisedAddress(fqdn)
+		require.NoError(t, err)
+		assert.Equal(t, "34.14.1.2", got)
+	})
+
+	t.Run("empty file is an error", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Setenv("ADVERTISED_ADDRESS_DIR", dir)
+		t.Setenv("HOSTNAME", "cluster1-mysql-0")
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "cluster1-mysql-0"), []byte(" \n"), 0o644))
+
+		_, err := GetAdvertisedAddress(fqdn)
+		assert.Error(t, err)
+	})
+
+	t.Run("missing file is an error", func(t *testing.T) {
+		t.Setenv("ADVERTISED_ADDRESS_DIR", t.TempDir())
+		t.Setenv("HOSTNAME", "cluster1-mysql-0")
+
+		_, err := GetAdvertisedAddress(fqdn)
+		assert.Error(t, err)
+	})
+}
+
+func TestWaitForMySQLReadyState(t *testing.T) {
+	const interval = 10 * time.Millisecond
+
+	t.Run("waits for the state file to be created", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "mysql.state")
+		go func() {
+			time.Sleep(5 * interval)
+			_ = os.WriteFile(path, []byte("starting"), 0o600)
+			time.Sleep(5 * interval)
+			_ = os.WriteFile(path, []byte("ready"), 0o600)
+		}()
+
+		done := make(chan error, 1)
+		go func() { done <- waitForMySQLReadyState(path, interval) }()
+
+		select {
+		case err := <-done:
+			require.NoError(t, err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("waitForMySQLReadyState did not return after the state became ready")
+		}
+	})
+
+	t.Run("returns once the state is ready", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "mysql.state")
+		require.NoError(t, os.WriteFile(path, []byte("ready"), 0o600))
+
+		require.NoError(t, waitForMySQLReadyState(path, interval))
+	})
+
+	t.Run("an unreadable state file is an error", func(t *testing.T) {
+		// A directory can't be read as a file.
+		err := waitForMySQLReadyState(t.TempDir(), interval)
+		require.ErrorContains(t, err, "read mysql state")
+	})
 }
