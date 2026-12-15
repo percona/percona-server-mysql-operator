@@ -179,7 +179,7 @@ func TestRegisterCandidate(t *testing.T) {
 		assert.Equal(t, []string{"api/register-candidate/mysql-2/3306/must_not"}, api.calls)
 	})
 
-	// FailoverOverrun counts on it: past its timeout, an attempt may still
+	// HookOverrun counts on it: past its timeout, an attempt may still
 	// register and get promoted
 	t.Run("bounded by CandidateTimeout", func(t *testing.T) {
 		api := &orcAPI{}

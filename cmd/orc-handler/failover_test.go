@@ -286,6 +286,8 @@ func TestHookTimeoutOutlastsTheBudget(t *testing.T) {
 	timeout := time.Hour
 
 	assert.GreaterOrEqual(t, hookTimeout(timeout), timeout+orchestrator.SourcePodWait+orchestrator.ProbeTimeout+ackWait)
+	// an attempt cut at the hook's overrun still has time to acknowledge
+	assert.GreaterOrEqual(t, hookTimeout(timeout), timeout+orchestrator.HookOverrun+ackWait)
 }
 
 func TestIsSourceRecovered(t *testing.T) {

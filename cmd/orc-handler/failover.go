@@ -384,6 +384,12 @@ func failover(ctx context.Context, g *gate, source, target string, deadline time
 		return errors.Wrapf(err, "recover the transactions stranded on %s", source)
 	}
 
+	// the worker's own timeout starts only once its exec is running; this
+	// bounds the exec launches and API calls around it, so no attempt succeeds
+	// after the operator reports the failover aborted
+	ctx, cancel := context.WithDeadline(ctx, deadline.Add(orchestrator.HookOverrun))
+	defer cancel()
+
 	log.Info("Applying missing binary logs", "candidate", candidate.Hostname, "source", source)
 
 	if err := runWorker(ctx, c, source, candidate.Hostname, "-timeout", timeout.String()); err != nil {
@@ -405,7 +411,7 @@ func failover(ctx context.Context, g *gate, source, target string, deadline time
 }
 
 // workerTimeout is what is left of the budget for the worker: the steps before
-// it must not push a success past the deadline FailoverOverrun counts from. The
+// it must not push a success past the deadline HookOverrun counts from. The
 // worker takes a zero timeout as no limit.
 func workerTimeout(deadline, now time.Time) (time.Duration, error) {
 	timeout := deadline.Sub(now)

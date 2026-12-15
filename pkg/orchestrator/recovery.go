@@ -39,11 +39,15 @@ const (
 	promotionSlack = 30 * time.Second
 )
 
+// HookOverrun is how long past its timeout the hook may still succeed: the
+// worker fetches the binary logs until the timeout, then the hook probes the
+// source and registers the candidate. Everything before the worker is spent
+// from the timeout. The hook enforces it as a deadline.
+const HookOverrun = ProbeTimeout + CandidateTimeout + HookExecSlack
+
 // FailoverOverrun is how long past its timeout a failover may still succeed:
-// the worker fetches the binary logs until the timeout, then the hook probes
-// the source, registers the candidate, and orchestrator promotes it.
-// Everything before the worker is spent from the timeout.
-const FailoverOverrun = ProbeTimeout + CandidateTimeout + HookExecSlack + promotionSlack
+// the hook's overrun, then orchestrator promotes the candidate.
+const FailoverOverrun = HookOverrun + promotionSlack
 
 // Recovery is an entry of orchestrator's recovery audit.
 type Recovery struct {
