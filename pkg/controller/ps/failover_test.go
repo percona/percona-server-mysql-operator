@@ -1083,11 +1083,9 @@ func TestObserveFailoverIsBounded(t *testing.T) {
 	require.NoError(t, err)
 
 	orcPod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      orchestrator.PodName(cr, 0),
-			Namespace: cr.Namespace,
-			Labels:    orchestrator.MatchLabels(cr),
-		},
+		Name:      orchestrator.PodName(cr, 0),
+		Namespace: cr.Namespace,
+		Labels:    orchestrator.MatchLabels(cr),
 		Status: corev1.PodStatus{
 			Phase: corev1.PodRunning,
 			Conditions: []corev1.PodCondition{
