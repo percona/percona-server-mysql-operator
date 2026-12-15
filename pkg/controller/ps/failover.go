@@ -174,21 +174,9 @@ type failoverObservation struct {
 func (r *PerconaServerMySQLReconciler) failoverOf(ctx context.Context, cr *apiv1.PerconaServerMySQL, source string) (orchestrator.Failover, bool) {
 	log := logf.FromContext(ctx).WithName("failoverOf")
 
-	pods, err := k8s.PodsByLabels(ctx, r.Client, orchestrator.MatchLabels(cr), cr.Namespace)
+	leader, err := getOrcLeaderPod(ctx, r.Client, r.ClientCmd, cr)
 	if err != nil {
-		log.V(1).Info("Could not list the orchestrator pods", "error", err.Error())
-		return orchestrator.Failover{}, false
-	}
-
-	// a pod on a lost node stays Running for minutes, and each exec into it
-	// would wait for its timeout
-	pods = slices.DeleteFunc(pods, func(pod corev1.Pod) bool {
-		return !k8s.IsPodReady(pod) || pod.DeletionTimestamp != nil
-	})
-
-	leader, err := orchestratorRaftLeader(ctx, r.ClientCmd, pods)
-	if err != nil || leader == nil {
-		log.V(1).Info("Could not find the orchestrator raft leader", "error", err)
+		log.V(1).Info("Could not find the orchestrator raft leader", "error", err.Error())
 		return orchestrator.Failover{}, false
 	}
 
