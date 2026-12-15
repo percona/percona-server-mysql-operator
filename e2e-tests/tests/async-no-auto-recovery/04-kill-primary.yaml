@@ -30,9 +30,9 @@ commands:
       kubectl -n "${NAMESPACE}" delete pod "${primary_before}" --force --grace-period=0
 
       retry=0
-      until [[ $(get_cluster_condition "${cluster}" AsyncFailoverBlocked) == "True" ]]; do
+      until [[ $(get_cluster_condition_reason "${cluster}" PrimaryWritable) == "AutoRecoveryDisabled" ]]; do
           if [[ ${retry} -ge 24 ]]; then
-              echo "AsyncFailoverBlocked never became True"
+              echo "PrimaryWritable never became False with AutoRecoveryDisabled"
               kubectl -n "${NAMESPACE}" get ps "${cluster}" -o jsonpath='{.status.conditions}'
               exit 1
           fi

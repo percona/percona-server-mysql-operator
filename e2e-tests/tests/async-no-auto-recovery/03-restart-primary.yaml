@@ -37,9 +37,9 @@ commands:
       fi
 
       retry=0
-      until [[ $(get_cluster_condition "${cluster}" AsyncFailoverBlocked) == "False" ]]; do
+      until [[ $(get_cluster_condition "${cluster}" PrimaryWritable) == "True" ]]; do
           if [[ ${retry} -ge 24 ]]; then
-              echo "AsyncFailoverBlocked never went back to False"
+              echo "PrimaryWritable never went back to True"
               kubectl -n "${NAMESPACE}" get ps "${cluster}" -o jsonpath='{.status.conditions}'
               exit 1
           fi
