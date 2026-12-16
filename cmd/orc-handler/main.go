@@ -45,6 +45,11 @@ var commands = []command{
 		usage: "print the recoveries whose hook is still in flight",
 		run:   runClaims,
 	},
+	{
+		name:  "failovers",
+		usage: "print the sources whose failover timeout is still running",
+		run:   runFailovers,
+	},
 }
 
 func main() {
