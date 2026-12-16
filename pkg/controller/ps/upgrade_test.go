@@ -22,6 +22,7 @@ import (
 
 	apiv1 "github.com/percona/percona-server-mysql-operator/api/v1"
 	"github.com/percona/percona-server-mysql-operator/pkg/clientcmd"
+	"github.com/percona/percona-server-mysql-operator/pkg/controller/psrestore"
 	"github.com/percona/percona-server-mysql-operator/pkg/mysql"
 	"github.com/percona/percona-server-mysql-operator/pkg/naming"
 	"github.com/percona/percona-server-mysql-operator/pkg/orchestrator"
@@ -1075,6 +1076,54 @@ func TestOrchestratorRaftLeader(t *testing.T) {
 			assert.Equal(t, tt.expected, leader.Name)
 		})
 	}
+}
+
+func TestDeleteMySQLPodsWithoutOrcLeader(t *testing.T) {
+	cr := readDefaultCRForUpgrade("test-cluster", "test-ns")
+	cr.Spec.MySQL.ClusterType = apiv1.ClusterTypeAsync
+
+	raftStateCmd := []string{"sh", "-c", fmt.Sprintf(`curl -s -u "%s:$(cat %s/%s)" "localhost:3000/api/raft-state"`, apiv1.UserOrchestrator, orchestrator.CredsMountPath, apiv1.UserOrchestrator)}
+	followerResp, _ := json.Marshal("Follower")
+
+	objects := func(orcReady bool) []client.Object {
+		var objs []client.Object
+		for i := range 2 {
+			p := readyPod(mysql.PodName(cr, i), cr.Namespace)
+			p.Labels = mysql.MatchLabels(cr)
+			objs = append(objs, &p)
+		}
+		for i := range 2 {
+			p := notReadyPod(orchestrator.PodName(cr, i), cr.Namespace)
+			if orcReady {
+				p = readyPod(orchestrator.PodName(cr, i), cr.Namespace)
+			}
+			p.Labels = orchestrator.MatchLabels(cr)
+			objs = append(objs, &p)
+		}
+		return objs
+	}
+
+	t.Run("waits while ready orchestrators have no raft leader", func(t *testing.T) {
+		cl := fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(objects(true)...).Build()
+		fc := &fakeClient{scripts: []fakeClientScript{
+			{cmd: raftStateCmd, stdout: followerResp},
+			{cmd: raftStateCmd, stdout: followerResp},
+		}}
+		r := &PerconaServerMySQLReconciler{Client: cl, ClientCmd: fc}
+
+		err := r.deleteMySQLPods(t.Context(), cr)
+		require.ErrorIs(t, err, psrestore.ErrWaitingTermination)
+		assert.Equal(t, 2, fc.execCount)
+	})
+
+	t.Run("skips the switchover without a ready orchestrator", func(t *testing.T) {
+		cl := fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(objects(false)...).Build()
+		fc := &fakeClient{}
+		r := &PerconaServerMySQLReconciler{Client: cl, ClientCmd: fc}
+
+		require.NoError(t, r.deleteMySQLPods(t.Context(), cr))
+		assert.Equal(t, 0, fc.execCount)
+	})
 }
 
 func TestPodToUpdate(t *testing.T) {
