@@ -1060,6 +1060,11 @@ func TestForcePromoteCandidate(t *testing.T) {
 		}
 	}
 
+	withProblems := func(i *orchestrator.Instance, problems ...string) *orchestrator.Instance {
+		i.Problems = problems
+		return i
+	}
+
 	tests := map[string]struct {
 		instances  []*orchestrator.Instance
 		value      string
@@ -1083,6 +1088,14 @@ func TestForcePromoteCandidate(t *testing.T) {
 			},
 			value: forcePromoteAny,
 			want:  "mysql-2",
+		},
+		"a replica with problems holding every GTID is picked": {
+			instances: []*orchestrator.Instance{
+				withProblems(inst("mysql-1", "mysql-0", uuid+":1-160"), "not_replicating"),
+				inst("mysql-2", "mysql-0", uuid+":1-114"),
+			},
+			value: forcePromoteAny,
+			want:  "mysql-1",
 		},
 		"instances without a source are not candidates": {
 			instances: []*orchestrator.Instance{

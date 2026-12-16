@@ -130,6 +130,24 @@ func TestSplitCandidate(t *testing.T) {
 		require.ErrorIs(t, err, errNoStartedReplica)
 	})
 
+	t.Run("a replica with problems holding every GTID is the candidate", func(t *testing.T) {
+		ranked := []*orchestrator.Instance{
+			replica("mysql-0", "", 0),
+			replica("mysql-1", "mysql-0", 200),
+			replica("mysql-2", "mysql-0", 100),
+		}
+		ranked[1].ExecutedGtidSet = "3e11fa47-71ca-11e1-9e33-c80aa9429562:1-114"
+		ranked[2].ExecutedGtidSet = "3e11fa47-71ca-11e1-9e33-c80aa9429562:1-160"
+		ranked[2].Problems = []string{"not_replicating"}
+
+		candidate, others, err := chooseCandidate(ranked, "mysql-0", "", map[string]bool{"mysql-1": true, "mysql-2": true})
+		require.NoError(t, err)
+		require.NotNil(t, candidate)
+		assert.Equal(t, "mysql-2", candidate.Hostname)
+		require.Len(t, others, 1)
+		assert.Equal(t, "mysql-1", others[0].Hostname)
+	})
+
 	t.Run("replicas whose GTID sets diverged", func(t *testing.T) {
 		diverged := []*orchestrator.Instance{
 			replica("mysql-0", "", 0),
