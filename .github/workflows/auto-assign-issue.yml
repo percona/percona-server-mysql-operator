@@ -20,6 +20,8 @@ jobs:
     steps:
       - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
+          retries: 3
+          retry-exempt-status-codes: "400,401,404,422"   # unlike the default, retry 403 (rate limit)
           script: |
             // 1. Candidate pool = every individual user listed in .github/CODEOWNERS
             // No ref: defaults to the default branch. schedule payloads carry no
@@ -49,13 +51,34 @@ jobs:
               for (const a of i.assignees || [])
                 if (a.login.toLowerCase() in load) load[a.login.toLowerCase()]++;
 
-            // 3. Pick the least-loaded person (ties broken randomly), never the issue author
-            const pickFor = (issue) => {
+            // 3. Candidates from least to most loaded (ties broken randomly), never the issue author
+            const unassignable = new Set();
+            const candidatesFor = (issue) => {
               const author = issue.user.login.toLowerCase();
-              const pool = team.filter(u => u.toLowerCase() !== author);
-              const min = Math.min(...pool.map(u => load[u.toLowerCase()]));
-              const best = pool.filter(u => load[u.toLowerCase()] === min);
-              return best[Math.floor(Math.random() * best.length)];
+              return team
+                .filter(u => u.toLowerCase() !== author && !unassignable.has(u))
+                .map(u => ({ u, load: load[u.toLowerCase()], tie: Math.random() }))
+                .sort((a, b) => a.load - b.load || a.tie - b.tie)
+                .map(c => c.u);
+            };
+
+            // Returns the assigned user, or undefined if nobody could be assigned
+            const assign = async (issue) => {
+              for (const pick of candidatesFor(issue)) {
+                try {
+                  const { data } = await github.rest.issues.addAssignees({
+                    ...context.repo, issue_number: issue.number, assignees: [pick],
+                  });
+                  // GitHub silently ignores users without repo access instead of returning an error
+                  if (data.assignees?.some(a => a.login.toLowerCase() === pick.toLowerCase())) return pick;
+                  unassignable.add(pick);
+                  core.warning(`${pick} cannot be assigned, check CODEOWNERS and repo access`);
+                } catch (e) {
+                  core.warning(`#${issue.number} -> ${pick} failed: ${e.message}`);
+                  // Rate limit or missing permission: other candidates would fail too
+                  if ([403, 429].includes(e.status)) return;
+                }
+              }
             };
 
             // 4. Which issues to handle
@@ -65,12 +88,15 @@ jobs:
               : open.filter(i => !i.assignees?.length);
 
             core.info('Load before: ' + JSON.stringify(load));
+            const failed = [];
             for (const issue of targets) {
-              const pick = pickFor(issue);
-              await github.rest.issues.addAssignees({
-                ...context.repo, issue_number: issue.number, assignees: [pick],
-              });
+              const pick = await assign(issue);
+              if (!pick) {
+                failed.push(`#${issue.number}`);
+                continue;
+              }
               load[pick.toLowerCase()]++;
               core.info(`#${issue.number} -> ${pick}`);
             }
-            core.info(`Assigned ${targets.length} issue(s). Load after: ` + JSON.stringify(load));
+            core.info(`Assigned ${targets.length - failed.length} of ${targets.length} issue(s). Load after: ` + JSON.stringify(load));
+            if (failed.length) core.setFailed(`Could not assign: ${failed.join(', ')}`);
