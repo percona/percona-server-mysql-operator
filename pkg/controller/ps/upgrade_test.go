@@ -1324,6 +1324,7 @@ func TestSmartUpdateMySQL(t *testing.T) {
 				allInstancesScript,
 				{stdout: primaryFromOrchestrator(0)},
 				allInstancesScript,
+				{stdout: []byte("[]")}, // no unacknowledged recoveries
 				{stdout: primaryFromOrchestrator(0)},
 				{stdout: downtimeResp},
 				{stdout: primaryFromOrchestrator(1)},

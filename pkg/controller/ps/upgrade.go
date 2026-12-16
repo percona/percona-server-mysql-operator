@@ -366,6 +366,10 @@ func (r *PerconaServerMySQLReconciler) switchOverAsync(
 		return errors.Wrap(err, "switchover catch-up")
 	}
 
+	// A recovery left active blocks the takeover. reconcileAsyncFailover
+	// would acknowledge it, but it runs after smartUpdate.
+	r.reconcileStaleRecoveries(ctx, cr, orcPod)
+
 	err = orchestrator.EnsureNodeIsPrimary(ctx, r.ClientCmd, orcPod, cluster, target.GetName(), mysql.DefaultPort, catchUp)
 	if err != nil {
 		return errors.Wrap(err, "ensure node is primary")
