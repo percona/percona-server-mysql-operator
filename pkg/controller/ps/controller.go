@@ -1661,6 +1661,7 @@ func (r *PerconaServerMySQLReconciler) reconcileReplication(ctx context.Context,
 	cluster, err := orchestrator.ResolveCluster(ctx, r.ClientCmd, pod, cr.ClusterHint())
 	if err != nil {
 		if errors.Is(err, orchestrator.ErrSplitTopology) {
+			log.Info("Split topology detected, starting recovery")
 			return r.recoverAsyncSplitTopology(ctx, cr, pod)
 		}
 		return errors.Wrap(err, "resolve cluster")

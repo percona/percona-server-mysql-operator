@@ -21,15 +21,36 @@ import (
 	"github.com/percona/percona-server-mysql-operator/pkg/orchestrator"
 )
 
-func asyncSplitRecoveryAllowed(cr *apiv1.PerconaServerMySQL) bool {
+func asyncSplitRecoveryAllowed(cr *apiv1.PerconaServerMySQL) (bool, string) {
 	spec := cr.MySQLSpec()
 	_, forced := cr.Annotations[naming.AnnotationForcePromote.String()]
-	return cr.AppliedIsAsync() && spec.IsAsync() && spec.AutoRecovery && !cr.Spec.Pause && !forced &&
-		!cr.PVCResizeInProgress() && spec.Size >= 2 && spec.VolumeSpec != nil && spec.VolumeSpec.PersistentVolumeClaim != nil
+	if !cr.AppliedIsAsync() || !spec.IsAsync() {
+		return false, "async mode not enabled"
+	}
+	if !spec.AutoRecovery {
+		return false, "auto recovery not enabled"
+	}
+	if cr.Spec.Pause {
+		return false, "cr is paused"
+	}
+	if forced {
+		return false, "forced promotion in progress"
+	}
+	if cr.PVCResizeInProgress() {
+		return false, "PVC resize in progress"
+	}
+	if spec.Size < 2 {
+		return false, "not enough replicas"
+	}
+	if spec.VolumeSpec == nil || spec.VolumeSpec.PersistentVolumeClaim == nil {
+		return false, "volume spec not configured"
+	}
+	return true, ""
 }
 
 func (r *PerconaServerMySQLReconciler) recoverAsyncSplitTopology(ctx context.Context, cr *apiv1.PerconaServerMySQL, orc *corev1.Pod) error {
-	if !asyncSplitRecoveryAllowed(cr) {
+	if ok, reason := asyncSplitRecoveryAllowed(cr); !ok {
+		logf.FromContext(ctx).Info("Async split recovery not allowed", "reason", reason)
 		return nil
 	}
 
