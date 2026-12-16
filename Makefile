@@ -317,6 +317,8 @@ release: manifests
 		-e "/^  pmm:/,/^    image:/{s#image: .*#image: $(IMAGE_PMM_CLIENT)#}" \
 		-e "/^  logcollector:/,/^    image:/{s#image: .*#image: $(IMAGE_LOG_COLLECTOR)#}" \
 		deploy/cr.yaml
+	MYSQL_VER=$$(grep -m1 '^    image:' deploy/cr.yaml | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+'); \
+	$(SED) -i -e "/^    autoConfig:/,/^      version:/{s#version: .*#version: $$MYSQL_VER#}" deploy/cr.yaml
 	$(SED) -i \
 		-e "/^#      binlogServer:/,/^#        image:/{s|^#        image: .*|#        image: $(IMAGE_BINLOG_SERVER)|}" \
 		deploy/backup/restore.yaml
