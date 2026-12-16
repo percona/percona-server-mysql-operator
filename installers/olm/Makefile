@@ -31,6 +31,8 @@ BUNDLE_SKIP_DIGEST_FAILURE ?= 0
 BUNDLE_DEV_REPO ?= $(REGISTRY)/$(DEV_REPOSITORY)/$(NAME)
 BUNDLE_PROD_REPO ?= $(REGISTRY)/$(PROD_REPOSITORY)/$(NAME)
 
+# Catalog images are always built, pushed and applied from the development repository.
+CATALOG_REPO ?= $(REGISTRY)/$(DEV_REPOSITORY)/$(NAME)
 CATALOG_BUNDLE_LIMIT ?= 2
 CATALOG_PREVIOUS_MINORS ?=
 CATALOG_PLATFORM ?= linux/amd64
@@ -170,7 +172,7 @@ $(BUNDLE_TYPES:%=catalog-build-push/%): catalog-build-push/%: tools check-versio
 		CONFIRM_PUSH='$(CONFIRM_PUSH)' \
 		./build-catalog.sh build \
 			'$*' \
-			'$(BUNDLE_DEV_REPO)' \
+			'$(CATALOG_REPO)' \
 			'$(BUNDLE_DEV_REPO)'; \
 	else \
 		echo "[olm] Skipping catalog build and push"; \
@@ -191,7 +193,7 @@ $(BUNDLE_TYPES:%=deploy/%): deploy/%: tools check-version check-csv-version
 	$(MAKE) catalog-build-push/$*
 	CATALOG_NAMESPACE='$(CATALOG_NAMESPACE)' \
 	NAME='$(NAME)' \
-	bash ./build-catalog.sh apply '$*' '$(BUNDLE_DEV_REPO)'
+	bash ./build-catalog.sh apply '$*' '$(CATALOG_REPO)'
 
 # ==============================================================================
 # Production Rules
@@ -227,16 +229,18 @@ $(BUNDLE_TYPES:%=deploy-prod/%): deploy-prod/%: tools check-version check-csv-ve
 		CATALOG_PLATFORM='$(CATALOG_PLATFORM)' \
 		CONTAINER='$(CONTAINER)' \
 		CONFIRM_PUSH='$(CONFIRM_PUSH)' \
+		CATALOG_ENV=prod \
 		bash ./build-catalog.sh build \
 			'$*' \
-			'$(BUNDLE_DEV_REPO)' \
+			'$(CATALOG_REPO)' \
 			'$(BUNDLE_PROD_REPO)'; \
 	else \
 		echo "[olm] Skipping catalog build and push"; \
 	fi
 	CATALOG_NAMESPACE='$(CATALOG_NAMESPACE)' \
 	NAME='$(NAME)' \
-	bash ./build-catalog.sh apply '$*' '$(BUNDLE_DEV_REPO)'
+	CATALOG_ENV=prod \
+	bash ./build-catalog.sh apply '$*' '$(CATALOG_REPO)'
 
 # ==============================================================================
 # Image Rules

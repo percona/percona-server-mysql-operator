@@ -51,7 +51,7 @@ catalog_digest() {
 				2>/dev/null
 	)" || digest=""
 
-	if [[ -n "${digest}" && "${digest}" != "null" ]]; then
+	if [[ -n ${digest} && ${digest} != "null" ]]; then
 		echo -n "sha256:${digest#sha256:}"
 		return
 	fi
@@ -74,7 +74,7 @@ set_image_ref() {
 	digest_var="REDHAT_IMAGE_DIGEST_$(digest_key "${name}")"
 	digest="${!digest_var:-}"
 
-	if [[ -z "${digest}" ]]; then
+	if [[ -z ${digest} ]]; then
 		digest="$(catalog_digest "${repository}" "${tag}")" || digest=""
 	fi
 
@@ -88,15 +88,15 @@ set_image_ref() {
 		return
 	fi
 
-	if [[ -z "${digest}" ]]; then
-		if [[ "${BUNDLE_SKIP_DIGEST_FAILURE:-0}" != "1" ]]; then
+	if [[ -z ${digest} ]]; then
+		if [[ ${BUNDLE_SKIP_DIGEST_FAILURE:-0} != "1" ]]; then
 			abort "unable to resolve digest for ${redhat_registry}/${repository}:${tag}; set BUNDLE_SKIP_DIGEST_FAILURE=1 to continue with <DIGEST>"
 		fi
 
 		digest="<DIGEST>"
 	fi
 
-	if [[ "${digest}" != "<DIGEST>" ]]; then
+	if [[ ${digest} != "<DIGEST>" ]]; then
 		digest="sha256:${digest#sha256:}"
 	fi
 
@@ -113,13 +113,13 @@ validate_certified_tag() {
 		IMAGE_OPERATOR)
 			expected="${redhat_operator_tag}"
 			;;
-		IMAGE_MYSQL97 | IMAGE_MYSQL84 | IMAGE_MYSQL80)
+		IMAGE_MYSQL[0-9]*)
 			expected="${redhat_release}-ps-${source_tag}"
 			;;
-		IMAGE_ROUTER97 | IMAGE_ROUTER84 | IMAGE_ROUTER80)
+		IMAGE_ROUTER[0-9]*)
 			expected="${redhat_release}-router-${source_tag}"
 			;;
-		IMAGE_BACKUP97 | IMAGE_BACKUP84 | IMAGE_BACKUP80)
+		IMAGE_BACKUP[0-9]*)
 			expected="${redhat_release}-backup-${source_tag}"
 			;;
 		IMAGE_LOG_COLLECTOR)
@@ -145,7 +145,7 @@ validate_certified_tag() {
 			;;
 	esac
 
-	[[ "${tag}" == "${expected}" ]] \
+	[[ ${tag} == "${expected}" ]] \
 		|| abort "invalid Red Hat tag for ${key}: got '${tag}', expected '${expected}'"
 }
 
@@ -178,6 +178,21 @@ add_related_image() {
 	)"
 }
 
+# The MySQL release lines of release_versions, newest first: one line (for
+# example 9.7) per IMAGE_MYSQL<digits> key, read from the image tag.
+mysql_lines() {
+	local key
+	local line
+
+	for key in $(compgen -v IMAGE_MYSQL); do
+		[[ ${key} =~ ^IMAGE_MYSQL[0-9]+$ ]] || continue
+		line="$(grep -oE '[0-9]+\.[0-9]+' <<<"$(image_tag "${!key}")" | head -1)"
+		[[ -n ${line} && "IMAGE_MYSQL${line//./}" == "${key}" ]] \
+			|| abort "unable to read the MySQL release line of ${key}=${!key}"
+		echo "${line}"
+	done | sort -t. -k1,1nr -k2,2nr
+}
+
 # A component with one image per MySQL release line: ps, router or backup.
 add_versioned_related_image() {
 	local component="$1"
@@ -187,7 +202,7 @@ add_versioned_related_image() {
 	local key
 	local tag
 
-	for line in 9.7 8.4 8.0; do
+	for line in ${mysql_lines}; do
 		key="${key_prefix}${line//./}"
 		tag="$(image_tag "${!key}")"
 		add_related_image "${key}" "${name_prefix}${line}" "${redhat_containers_repository}" \
@@ -207,7 +222,7 @@ related_image_by_name() {
 require_release_image() {
 	local key="$1"
 
-	if [[ -z "${!key:-}" ]]; then
+	if [[ -z ${!key:-} ]]; then
 		abort "${key} is required in ${release_versions_file}"
 	fi
 }
@@ -215,7 +230,7 @@ require_release_image() {
 report_missing_digests() {
 	local item
 
-	[[ "${#redhat_missing_digests[@]}" -eq 0 ]] && return
+	[[ ${#redhat_missing_digests[@]} -eq 0 ]] && return
 
 	log "Digest resolution failed for the following image(s); <DIGEST> was used because BUNDLE_SKIP_DIGEST_FAILURE is enabled:"
 	for item in "${redhat_missing_digests[@]}"; do
@@ -225,22 +240,25 @@ report_missing_digests() {
 
 build_redhat_related_images() {
 	local key
+	local line
+	local mysql_lines
 	local logcollector_tag
 	local pillar
 
 	log "Building Red Hat related images from ${release_versions_file}"
 
-	[[ -f "${release_versions_file}" ]] \
+	[[ -f ${release_versions_file} ]] \
 		|| abort "release versions file not found: ${release_versions_file}"
 
 	# shellcheck source=/dev/null
 	source "${release_versions_file}"
 
+	mysql_lines="$(mysql_lines)" || exit 1
+	[[ -n ${mysql_lines} ]] || abort "no IMAGE_MYSQL<line> keys in ${release_versions_file}"
+
 	for key in \
 		IMAGE_OPERATOR \
-		IMAGE_MYSQL97 IMAGE_MYSQL84 IMAGE_MYSQL80 \
-		IMAGE_ROUTER97 IMAGE_ROUTER84 IMAGE_ROUTER80 \
-		IMAGE_BACKUP97 IMAGE_BACKUP84 IMAGE_BACKUP80 \
+		$(for line in ${mysql_lines}; do echo "IMAGE_MYSQL${line//./} IMAGE_ROUTER${line//./} IMAGE_BACKUP${line//./}"; done) \
 		IMAGE_HAPROXY \
 		IMAGE_ORCHESTRATOR \
 		IMAGE_TOOLKIT \
@@ -267,7 +285,7 @@ build_redhat_related_images() {
 	report_missing_digests
 
 	pillar="$(mysql_pillar)"
-	[[ -n "${pillar}" ]] || abort "unable to read the MySQL release line from deploy/cr.yaml"
+	[[ -n ${pillar} ]] || abort "unable to read the MySQL release line from deploy/cr.yaml"
 
 	jq -nc \
 		--arg operator "$(related_image_by_name operator)" \

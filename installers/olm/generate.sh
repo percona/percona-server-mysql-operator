@@ -30,7 +30,7 @@ abort() {
 }
 
 debug() {
-	if [[ "${OLM_VERBOSE:-0}" == "1" || "${OLM_VERBOSE:-false}" == "true" ]]; then
+	if [[ ${OLM_VERBOSE:-0} == "1" || ${OLM_VERBOSE:-false} == "true" ]]; then
 		log "$@"
 	fi
 }
@@ -39,7 +39,7 @@ run_quiet() {
 	local description="$1"
 	shift
 
-	if [[ "${OLM_VERBOSE:-0}" == "1" || "${OLM_VERBOSE:-false}" == "true" ]]; then
+	if [[ ${OLM_VERBOSE:-0} == "1" || ${OLM_VERBOSE:-false} == "true" ]]; then
 		"$@"
 		return
 	fi
@@ -47,7 +47,10 @@ run_quiet() {
 	local capture_file
 	capture_file="$(mktemp)"
 
-	"$@" >"${capture_file}" 2>&1 && { rm -f "${capture_file}"; return; }
+	"$@" >"${capture_file}" 2>&1 && {
+		rm -f "${capture_file}"
+		return
+	}
 
 	cat "${capture_file}" >&2
 	rm -f "${capture_file}"
@@ -84,7 +87,7 @@ release_version_value() {
 		| tr -d '"' \
 		| tail -1)"
 
-	if [[ -z "${version}" ]]; then
+	if [[ -z ${version} ]]; then
 		abort "Missing ${key} in ${release_versions_file}"
 	fi
 
@@ -114,18 +117,18 @@ resolve_openshift_versions() {
 	local openshift_min
 	local openshift_max
 
-	if [[ -n "${OPENSHIFT_VERSIONS:-}" ]]; then
+	if [[ -n ${OPENSHIFT_VERSIONS:-} ]]; then
 		echo -n "${OPENSHIFT_VERSIONS}"
 		return
 	fi
 
-	[[ -f "${release_versions_file}" ]] \
+	[[ -f ${release_versions_file} ]] \
 		|| abort "OPENSHIFT_VERSIONS is not set and ${release_versions_file} does not exist"
 
 	openshift_min="$(release_version_value "OPENSHIFT_MIN" | awk -F. '{ print "v" $1 "." $2 }')"
 	openshift_max="$(release_version_value "OPENSHIFT_MAX" | awk -F. '{ print "v" $1 "." $2 }')"
 
-	[[ -n "${openshift_min}" && -n "${openshift_max}" ]] \
+	[[ -n ${openshift_min} && -n ${openshift_max} ]] \
 		|| abort "OPENSHIFT_MIN and OPENSHIFT_MAX must be set in ${release_versions_file}"
 
 	echo -n "${openshift_min}-${openshift_max}"
@@ -135,9 +138,9 @@ load_distribution_hooks() {
 	local hook_file="distributions/${DISTRIBUTION}.sh"
 	local hook
 
-	[[ "${DISTRIBUTION}" == "community" || "${DISTRIBUTION}" == "certified" ]] \
+	[[ ${DISTRIBUTION} == "community" || ${DISTRIBUTION} == "certified" ]] \
 		|| abort "Unknown distribution: ${DISTRIBUTION}"
-	[[ -f "${hook_file}" ]] || abort "Distribution hooks not found: ${hook_file}"
+	[[ -f ${hook_file} ]] || abort "Distribution hooks not found: ${hook_file}"
 
 	log "Loading distribution hooks from ${hook_file}"
 	# shellcheck source=/dev/null
@@ -263,6 +266,9 @@ prepare_distribution() {
 	' >/dev/null <<<"${distribution_data}" \
 		|| abort "Distribution data is missing required images"
 
+	jq -e '[.images[] | select(type != "string" or . == "")] | length == 0' >/dev/null <<<"${distribution_data}" \
+		|| abort "Distribution data has empty images: $(jq -c '.images | with_entries(select(.value == "" or .value == null)) | keys' <<<"${distribution_data}")"
+
 	containerImage="$(jq -er '.images.operator' <<<"${distribution_data}")"
 	relatedImages="$(jq -c '.relatedImages // []' <<<"${distribution_data}")"
 }
@@ -274,7 +280,7 @@ build_examples() {
 	  $(yq eval -o=json "${repo_root}/deploy/cr.yaml"),
 	  $(yq eval -o=json "${repo_root}/deploy/backup/backup.yaml"),
 	  $(yq eval -o=json "${repo_root}/deploy/backup/restore.yaml")
-	]")
+	]") || return
 
 	# Set the example crVersion to the bundle version and the images to the ones
 	# of the bundle. Certified bundles also set initContainer to the certified
@@ -317,7 +323,7 @@ build_examples() {
 			else
 				.
 			end
-		)' <<<"${examples_json}")"
+		)' <<<"${examples_json}")" || return
 
 	# The OpenShift console fills CRD defaults into alm-examples, creating optional
 	# objects whose required fields have no default. An explicit null on the
@@ -376,7 +382,8 @@ render_csv() {
 	export nsRules
 	nsRules="$(yq eval '[.[] | {"serviceAccountName": strenv(account), "rules": .rules}]' operator_ns_roles.yaml)"
 	export examples
-	examples="$(build_examples)"
+	examples="$(build_examples)" || abort "failed to build alm-examples"
+	[[ -n ${examples} ]] || abort "empty alm-examples"
 
 	yq eval '
 	  .metadata.annotations["alm-examples"] = strenv(examples) |
@@ -421,7 +428,7 @@ normalize_bundle_permissions() {
 }
 
 validate_bundle() {
-	if [[ "${OLM_VERBOSE:-0}" == "1" || "${OLM_VERBOSE:-false}" == "true" ]] && command -v tree >/dev/null 2>&1; then
+	if [[ ${OLM_VERBOSE:-0} == "1" || ${OLM_VERBOSE:-false} == "true" ]] && command -v tree >/dev/null 2>&1; then
 		tree -C "${bundle_directory}"
 	fi
 

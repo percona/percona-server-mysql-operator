@@ -4,7 +4,7 @@ set -euo pipefail
 
 is_true() {
 	case "${1:-}" in
-		1|true|TRUE|yes|YES|y|Y)
+		1 | true | TRUE | yes | YES | y | Y)
 			return 0
 			;;
 		*)
@@ -26,7 +26,7 @@ confirm_push() {
 	else
 		read -r -p "Push bundle image ${image}? [y/N] " answer
 	fi
-	[[ "$answer" =~ ^(y|Y|yes|YES)$ ]]
+	[[ $answer =~ ^(y|Y|yes|YES)$ ]]
 }
 
 bundle_image() {
@@ -74,13 +74,13 @@ push_image() {
 main() {
 	local action="${1:-}"
 
-	if [[ "${action}" != "build" && "${action}" != "push" ]]; then
+	if [[ ${action} != "build" && ${action} != "push" ]]; then
 		echo "Usage: $0 build|push CONTAINER BUNDLE_DIR DISTRO VERSION BUNDLE_REPO" >&2
 		exit 1
 	fi
 
 	shift
-	if [[ "$#" -ne 5 ]]; then
+	if [[ $# -ne 5 ]]; then
 		echo "Usage: $0 build|push CONTAINER BUNDLE_DIR DISTRO VERSION BUNDLE_REPO" >&2
 		exit 1
 	fi

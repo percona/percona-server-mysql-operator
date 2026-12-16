@@ -63,6 +63,7 @@ Useful optional variables:
 | `DEV_REPOSITORY` | Repository namespace used for development bundle images and all catalog images. | `perconalab` |
 | `BUNDLE_DEV_REPO` | Repository used by development bundle images. | `docker.io/perconalab/percona-server-mysql-operator` |
 | `BUNDLE_PROD_REPO` | Repository used by production bundle images. | `docker.io/percona/percona-server-mysql-operator` |
+| `CATALOG_REPO` | Repository used to build, push and apply catalog images, for both development and release targets. | `docker.io/perconalab/percona-server-mysql-operator` |
 | `BUNDLE_PLATFORM` | Platform used when building current bundle images locally. | `linux/amd64` |
 | `BUNDLE_PACKAGE_CHANNEL` | Package channel used for the generated current bundle. | `stable` |
 | `CONFIRM_PUSH` | Ask for confirmation before pushing bundle and catalog images. Set to `0` for non-interactive runs. | `1` |
@@ -156,7 +157,7 @@ make push/community
 
 ## Build catalogs
 
-Catalog build targets render and push the catalog image to `BUNDLE_DEV_REPO`
+Catalog build targets render and push the catalog image to `CATALOG_REPO`
 with the `-dev-catalog` suffix. The current release bundle image must already
 exist in `BUNDLE_DEV_REPO` with the normal bundle tag.
 
@@ -277,7 +278,7 @@ make bundle-prod/certified VERSION=1.3.1
 Release deploy targets generate production bundles, build and push production
 bundle images, and build and push catalog images through
 `build-catalog.sh build` when `CATALOG_BUILD_PUSH=1`. Catalog images use
-`BUNDLE_DEV_REPO` with the `-prod-catalog` suffix; production deploys switch the
+`CATALOG_REPO` with the `-prod-catalog` suffix; production deploys switch the
 bundle image repository to `BUNDLE_PROD_REPO`.
 
 ```bash

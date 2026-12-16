@@ -21,7 +21,7 @@ build_distribution_data() {
 	local image_ref
 
 	pillar="$(mysql_pillar | tr -d '.')"
-	[[ -n "${pillar}" ]] || abort "unable to read the MySQL release line from deploy/cr.yaml"
+	[[ -n ${pillar} ]] || abort "unable to read the MySQL release line from deploy/cr.yaml"
 
 	for image_ref in \
 		"operator IMAGE_OPERATOR" \

@@ -12,9 +12,8 @@ push_trap_exit() {
 
 wait_registry() {
 	local port="$1"
-	local attempt
 
-	for attempt in $(seq 1 30); do
+	for _ in $(seq 1 30); do
 		if curl -fsSL "http://127.0.0.1:${port}/v2/" >/dev/null 2>&1; then
 			return 0
 		fi

@@ -54,7 +54,7 @@ require() {
 
 is_true() {
 	case "${1:-}" in
-		1|true|TRUE|yes|YES|y|Y) return 0 ;;
+		1 | true | TRUE | yes | YES | y | Y) return 0 ;;
 		*) return 1 ;;
 	esac
 }
@@ -77,7 +77,7 @@ configure_bundle_type() {
 }
 
 catalog_image() {
-	if [[ -n "$CATALOG_ENV" ]]; then
+	if [[ -n $CATALOG_ENV ]]; then
 		echo -n "${CATALOG_REPO}:${BUNDLE_TYPE}-${CATALOG_ENV}-catalog"
 		return
 	fi
@@ -89,7 +89,7 @@ current_bundle_image() {
 }
 
 previous_bundle_image() {
-	if [[ -n "$CATALOG_ENV" ]]; then
+	if [[ -n $CATALOG_ENV ]]; then
 		echo -n "${CATALOG_REPO}:$1-${BUNDLE_TYPE}-bundle-${CATALOG_ENV}-catalog"
 		return
 	fi
@@ -97,7 +97,7 @@ previous_bundle_image() {
 }
 
 catalog_source_name() {
-	if [[ -n "$CATALOG_ENV" ]]; then
+	if [[ -n $CATALOG_ENV ]]; then
 		echo -n "${BUNDLE_TYPE}-${CATALOG_ENV}"
 		return
 	fi
@@ -124,8 +124,8 @@ resolve_bundle_image() {
 	local platform_variant
 
 	IFS=/ read -r platform_os platform_arch platform_variant <<<"$CATALOG_RENDER_PLATFORM"
-	[[ -n "$platform_os" && -n "$platform_arch" ]] ||
-		die "invalid catalog render platform: $CATALOG_RENDER_PLATFORM"
+	[[ -n $platform_os && -n $platform_arch ]] \
+		|| die "invalid catalog render platform: $CATALOG_RENDER_PLATFORM"
 
 	manifest="$(
 		"$CONTAINER" buildx imagetools inspect "$image" \
@@ -173,20 +173,20 @@ download_operatorhub() {
 find_previous_versions() {
 	local operator_dir="${OPERATORHUB_DIR}/${OPERATOR_PATH}"
 
-	[[ -d "$operator_dir" ]] ||
-		die "operator directory not found: ${operator_dir}"
+	[[ -d $operator_dir ]] \
+		|| die "operator directory not found: ${operator_dir}"
 
 	find "$operator_dir" \
 		-mindepth 1 \
 		-maxdepth 1 \
 		-type d \
-		-exec basename {} \; |
-		grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' |
-		awk -v current="$BUNDLE_IMAGE_VERSION" '
+		-exec basename {} \; \
+		| grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' \
+		| awk -v current="$BUNDLE_IMAGE_VERSION" '
 			$0 != current && !seen[$0]++ { print }
-		' |
-		sort -t. -k1,1n -k2,2n -k3,3n |
-		select_previous_versions
+		' \
+		| sort -t. -k1,1n -k2,2n -k3,3n \
+		| select_previous_versions
 }
 
 # Reads versions sorted ascending. With CATALOG_PREVIOUS_MINORS=N keeps every
@@ -194,7 +194,7 @@ find_previous_versions() {
 # patches), plus older patches of the current minor line; otherwise the newest
 # CATALOG_BUNDLE_LIMIT versions.
 select_previous_versions() {
-	if [[ -z "$CATALOG_PREVIOUS_MINORS" ]]; then
+	if [[ -z $CATALOG_PREVIOUS_MINORS ]]; then
 		tail -n "$CATALOG_BUNDLE_LIMIT"
 		return
 	fi
@@ -243,7 +243,7 @@ confirm_build() {
 	read -r -p "Build and push these images? [y/N] " answer <"$tty_source"
 
 	case "$answer" in
-		y|Y|yes|YES) ;;
+		y | Y | yes | YES) ;;
 		*)
 			echo "[olm] Build and push skipped"
 			exit 0
@@ -255,17 +255,17 @@ write_bundle_dockerfile() {
 	local bundle_dir="$1"
 	local annotations="${bundle_dir}/metadata/annotations.yaml"
 
-	[[ -f "$annotations" ]] ||
-		die "bundle annotations not found: ${annotations}"
+	[[ -f $annotations ]] \
+		|| die "bundle annotations not found: ${annotations}"
 
-	[[ -d "${bundle_dir}/manifests" ]] ||
-		die "bundle manifests not found: ${bundle_dir}/manifests"
+	[[ -d "${bundle_dir}/manifests" ]] \
+		|| die "bundle manifests not found: ${bundle_dir}/manifests"
 
 	{
 		echo "FROM scratch"
 
-		yq -o=json '.annotations' "$annotations" |
-			jq -r '
+		yq -o=json '.annotations' "$annotations" \
+			| jq -r '
 				to_entries[] |
 				"LABEL \(.key)=\(.value | tostring | @json)"
 			'
@@ -372,13 +372,11 @@ run_build() {
 	local version
 
 	BUNDLE_IMAGE_VERSION="${BUNDLE_IMAGE_VERSION:-}"
-	[[ -n "$CATALOG_REPO" ]] || die "catalog repository is required"
-	[[ -n "$BUNDLE_REPO" ]] || die "bundle repository is required"
-	[[ -n "$BUNDLE_IMAGE_VERSION" ]] || die "BUNDLE_IMAGE_VERSION is required"
-	[[ "$CATALOG_BUNDLE_LIMIT" =~ ^[0-9]+$ ]] ||
-		die "CATALOG_BUNDLE_LIMIT must be a non-negative integer"
-	[[ -z "$CATALOG_PREVIOUS_MINORS" || "$CATALOG_PREVIOUS_MINORS" =~ ^[1-9][0-9]*$ ]] ||
-		die "CATALOG_PREVIOUS_MINORS must be a positive integer"
+	[[ -n $CATALOG_REPO ]] || die "catalog repository is required"
+	[[ -n $BUNDLE_REPO ]] || die "bundle repository is required"
+	[[ -n $BUNDLE_IMAGE_VERSION ]] || die "BUNDLE_IMAGE_VERSION is required"
+	[[ $CATALOG_BUNDLE_LIMIT =~ ^[0-9]+$ ]] || die "CATALOG_BUNDLE_LIMIT must be a non-negative integer"
+	[[ -z $CATALOG_PREVIOUS_MINORS || $CATALOG_PREVIOUS_MINORS =~ ^[1-9][0-9]*$ ]] || die "CATALOG_PREVIOUS_MINORS must be a positive integer"
 
 	for command in curl tar jq yq opm "$CONTAINER"; do
 		require "$command"
@@ -397,19 +395,19 @@ run_build() {
 	OLD_VERSIONS=()
 
 	while IFS= read -r version; do
-		[[ -n "$version" ]] && OLD_VERSIONS+=("$version")
+		[[ -n $version ]] && OLD_VERSIONS+=("$version")
 	done < <(find_previous_versions)
 
 	# Checked first: an empty array is "unbound" under set -u in bash 3.2 (macOS).
-	[[ "${#OLD_VERSIONS[@]}" -gt 0 || ( -z "$CATALOG_PREVIOUS_MINORS" && "$CATALOG_BUNDLE_LIMIT" -eq 0 ) ]] ||
-		die "no previous versions found in ${GITHUB_REPO}/${OPERATOR_PATH}"
+	[[ ${#OLD_VERSIONS[@]} -gt 0 || (-z $CATALOG_PREVIOUS_MINORS && $CATALOG_BUNDLE_LIMIT -eq 0) ]] \
+		|| die "no previous versions found in ${GITHUB_REPO}/${OPERATOR_PATH}"
 
-	if [[ -n "$CATALOG_PREVIOUS_MINORS" ]]; then
-		[[ "$(count_previous_minor_lines "${OLD_VERSIONS[@]}")" -eq "$CATALOG_PREVIOUS_MINORS" ]] ||
-			die "expected ${CATALOG_PREVIOUS_MINORS} previous minor lines, found: ${OLD_VERSIONS[*]}"
+	if [[ -n $CATALOG_PREVIOUS_MINORS ]]; then
+		[[ "$(count_previous_minor_lines "${OLD_VERSIONS[@]}")" -eq $CATALOG_PREVIOUS_MINORS ]] \
+			|| die "expected ${CATALOG_PREVIOUS_MINORS} previous minor lines, found: ${OLD_VERSIONS[*]}"
 	else
-		[[ "${#OLD_VERSIONS[@]}" -eq "$CATALOG_BUNDLE_LIMIT" ]] ||
-			die "expected ${CATALOG_BUNDLE_LIMIT} previous versions, found ${#OLD_VERSIONS[@]}"
+		[[ ${#OLD_VERSIONS[@]} -eq $CATALOG_BUNDLE_LIMIT ]] \
+			|| die "expected ${CATALOG_BUNDLE_LIMIT} previous versions, found ${#OLD_VERSIONS[@]}"
 	fi
 
 	confirm_build
@@ -426,7 +424,7 @@ run_apply() {
 	local image
 
 	require kubectl
-	[[ -n "$CATALOG_REPO" ]] || die "catalog repository is required"
+	[[ -n $CATALOG_REPO ]] || die "catalog repository is required"
 
 	source_name="$(catalog_source_name)"
 	image="$(catalog_image)"
