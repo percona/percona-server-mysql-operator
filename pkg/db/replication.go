@@ -269,25 +269,27 @@ func (m *ReplicationDBManager) ResetGroupReplicationPersistedVars(ctx context.Co
 	return nil
 }
 
-// IndependentGTID returns the executed GTIDs only for a read-only server
-// without any replication channels, including stopped or named channels.
-func (m *ReplicationDBManager) IndependentGTID(ctx context.Context) (string, bool, error) {
-	const query = `SELECT @@hostname, @@global.gtid_executed
-		WHERE @@global.read_only AND @@global.super_read_only
-		AND NOT EXISTS (SELECT 1 FROM replication_connection_configuration)`
+// ReadOnlyGTID returns the executed GTIDs and replication sources of a
+// read-only server. sources lists the hosts of every channel, including
+// stopped or named ones, comma-separated; it is empty for a server without
+// channels. ok is false if the server is writable.
+func (m *ReplicationDBManager) ReadOnlyGTID(ctx context.Context) (executed, sources string, ok bool, err error) {
+	const query = `SELECT @@hostname, @@global.gtid_executed,
+		IFNULL((SELECT GROUP_CONCAT(HOST ORDER BY HOST) FROM replication_connection_configuration), '')
+		WHERE @@global.read_only AND @@global.super_read_only`
 
 	// --raw preserves the newlines between GTID sources. The hostname
 	// distinguishes an empty GTID set from a query returning no rows.
 	var out, stderr bytes.Buffer
 	if err := m.db.execWithArgs(ctx, query, &out, &stderr, "--skip-column-names", "--raw"); err != nil {
-		return "", false, err
+		return "", "", false, err
 	}
 	if out.Len() == 0 {
-		return "", false, nil
+		return "", "", false, nil
 	}
-	host, executed, ok := strings.Cut(out.String(), "\t")
-	if !ok || host != m.db.pod.Name {
-		return "", false, errors.Errorf("unexpected GTID response for %s", m.db.pod.Name)
+	cols := strings.Split(out.String(), "\t")
+	if len(cols) != 3 || cols[0] != m.db.pod.Name {
+		return "", "", false, errors.Errorf("unexpected GTID response for %s", m.db.pod.Name)
 	}
-	return strings.TrimSpace(executed), true, nil
+	return strings.TrimSpace(cols[1]), strings.TrimSpace(cols[2]), true, nil
 }

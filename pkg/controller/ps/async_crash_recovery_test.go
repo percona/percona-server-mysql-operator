@@ -69,6 +69,7 @@ type splitTopologyCmd struct {
 	fakeDiscoverClientCmd
 	instances   []*orchestrator.Instance
 	positions   map[string]string
+	sources     map[string]string
 	recoveries  []orchestrator.Recovery
 	manual      bool
 	unreachable string
@@ -95,10 +96,10 @@ func (f *splitTopologyCmd) Exec(_ context.Context, pod *corev1.Pod, _ string, cm
 			return fmt.Errorf("connection refused")
 		}
 		if pos, ok := f.positions[pod.Name]; ok {
-			_, err := fmt.Fprintf(out, "%s\t%s\n", pod.Name, pos)
+			_, err := fmt.Fprintf(out, "%s\t%s\t%s\n", pod.Name, pos, f.sources[pod.Name])
 			return err
 		}
-		return nil // WHERE excluded a writable server or one with a channel.
+		return nil // WHERE excluded a writable server.
 	}
 	return fmt.Errorf("unexpected exec on %s", pod.Name)
 }
@@ -125,7 +126,7 @@ func newSplitFixture(t *testing.T) *splitFixture {
 	orcSTS := &appsv1.StatefulSet{Name: orchestrator.Name(cr), Namespace: cr.Namespace}
 	orcSTS.Status.ReadyReplicas = 1
 	secret := &corev1.Secret{Name: cr.InternalSecretName(), Namespace: cr.Namespace, Data: map[string][]byte{string(apiv1.UserOperator): []byte("test")}}
-	fc := &splitTopologyCmd{positions: map[string]string{}}
+	fc := &splitTopologyCmd{positions: map[string]string{}, sources: map[string]string{}}
 	builder := fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(sts, orcSTS, &orc, secret)
 	var pods []*corev1.Pod
 	for i, pos := range []string{"", asyncUUID + ":1-200", asyncUUID + ":1-300"} {
@@ -158,7 +159,17 @@ func TestReconcileAsyncSplitTopology(t *testing.T) {
 			f.cmd.positions[name(1)] = f.cmd.positions[name(2)]
 		}},
 		{name: "diverged", change: func(f *splitFixture) { f.cmd.positions[name(0)] = asyncUUID + ":301" }},
-		{name: "MySQL is writable or has a channel", change: func(f *splitFixture) { delete(f.cmd.positions, name(2)) }},
+		{name: "MySQL is writable", change: func(f *splitFixture) { delete(f.cmd.positions, name(2)) }},
+		{name: "replica of the kept source", want: []int{0, 2}, change: func(f *splitFixture) {
+			f.cmd.sources[name(0)] = mysql.PodFQDN(f.cr, f.pods[2])
+		}},
+		{name: "replica of another source", change: func(f *splitFixture) {
+			f.cmd.sources[name(0)] = mysql.PodFQDN(f.cr, f.pods[1])
+		}},
+		{name: "a single source left", change: func(f *splitFixture) {
+			f.cmd.sources[name(0)] = mysql.PodFQDN(f.cr, f.pods[2])
+			f.cmd.sources[name(1)] = mysql.PodFQDN(f.cr, f.pods[2])
+		}},
 		{name: "stale Orchestrator roles", want: []int{2}, change: func(f *splitFixture) {
 			f.cmd.instances[2].ReadOnly = false
 			f.cmd.instances[0].MasterKey = f.cmd.instances[1].Key
@@ -166,7 +177,7 @@ func TestReconcileAsyncSplitTopology(t *testing.T) {
 		{name: "most advanced pod not discovered", want: []int{2}, change: func(f *splitFixture) {
 			f.cmd.instances = f.cmd.instances[:2]
 		}},
-		{name: "undiscovered pod is not independent", change: func(f *splitFixture) {
+		{name: "undiscovered pod is writable", change: func(f *splitFixture) {
 			f.cmd.instances = f.cmd.instances[:2]
 			delete(f.cmd.positions, name(2))
 		}},
@@ -246,4 +257,45 @@ func TestReconcileAsyncSplitTopology(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A restart that stops partway leaves a replica of the kept source next to
+// the remaining sources. The next attempt must restart those, not stall.
+func TestReconcileAsyncSplitTopologyResumes(t *testing.T) {
+	ctx := t.Context()
+	f := newSplitFixture(t)
+	failed := false
+	f.builder.WithInterceptorFuncs(interceptor.Funcs{
+		Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			if obj.GetName() == f.pods[1].Name && !failed {
+				failed = true
+				return fmt.Errorf("delete failed")
+			}
+			return c.Delete(ctx, obj, opts...)
+		},
+	})
+	for _, p := range f.pods {
+		f.builder.WithObjects(p)
+	}
+	cl := f.builder.Build()
+	r := &PerconaServerMySQLReconciler{Client: cl, ClientCmd: f.cmd, Recorder: record.NewFakeRecorder(10)}
+
+	require.ErrorContains(t, r.reconcileReplication(ctx, f.cr), "delete failed")
+
+	// mysql-0 comes back as a replica of mysql-2.
+	rejoined := f.pods[0].DeepCopy()
+	rejoined.ResourceVersion = ""
+	require.NoError(t, cl.Create(ctx, rejoined))
+	f.cmd.positions[rejoined.Name] = f.cmd.positions[f.pods[2].Name]
+	f.cmd.sources[rejoined.Name] = mysql.PodFQDN(f.cr, f.pods[2])
+
+	require.NoError(t, r.reconcileReplication(ctx, f.cr))
+
+	pods, err := k8s.PodsByLabels(ctx, cl, mysql.MatchLabels(f.cr), f.cr.Namespace)
+	require.NoError(t, err)
+	var got []string
+	for _, p := range pods {
+		got = append(got, p.Name)
+	}
+	require.ElementsMatch(t, []string{f.pods[0].Name, f.pods[2].Name}, got)
 }
