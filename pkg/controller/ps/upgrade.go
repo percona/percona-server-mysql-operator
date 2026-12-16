@@ -92,6 +92,10 @@ func (r *PerconaServerMySQLReconciler) smartUpdate(ctx context.Context, sts *app
 			log.Info("Can't start/continue 'SmartUpdate': no ready pod to identify the primary")
 			return nil
 		}
+		if errors.Is(err, orchestrator.ErrSplitTopology) {
+			log.Info("Can't start/continue 'SmartUpdate': waiting for split topology recovery")
+			return nil
+		}
 		if err != nil {
 			return errors.Wrap(err, "get primary pod")
 		}

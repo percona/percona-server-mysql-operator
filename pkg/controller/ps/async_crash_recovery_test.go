@@ -54,12 +54,12 @@ func TestCoveringGTIDSet(t *testing.T) {
 				require.NoError(t, err)
 				sets = append(sets, s)
 			}
-			got, ok := coveringGTIDSet(sets)
-			require.Equal(t, tc.wantOK, ok)
-			if ok {
+			got := coveringGTIDSet(sets)
+			require.Equal(t, tc.wantOK, got >= 0)
+			if got >= 0 {
 				want, err := gtid.Parse(tc.want)
 				require.NoError(t, err)
-				require.Equal(t, want, got)
+				require.Equal(t, want, sets[got])
 			}
 		})
 	}
@@ -170,27 +170,17 @@ func TestReconcileAsyncSplitTopology(t *testing.T) {
 			f.cmd.instances = f.cmd.instances[:2]
 			delete(f.cmd.positions, name(2))
 		}},
-		{name: "unexpected live instance", change: func(f *splitFixture) {
-			f.cmd.instances = append(f.cmd.instances, &orchestrator.Instance{Alias: name(3), IsLastCheckValid: true})
-		}},
 		{name: "unreachable former instance", want: []int{2}, change: func(f *splitFixture) {
 			f.cmd.instances = append(f.cmd.instances, &orchestrator.Instance{Alias: name(3)})
 		}},
-		{name: "unexpected ordinal", change: func(f *splitFixture) { f.pods[2].Name = name(3) }},
-		{name: "different owner", change: func(f *splitFixture) { f.pods[0].OwnerReferences = nil }},
 		{name: "not ready", change: func(f *splitFixture) { f.pods[2].Status.Conditions = nil }},
 		{name: "missing", want: []int{0, 1}, change: func(f *splitFixture) { f.pods = f.pods[:2] }},
 		{name: "recently recreated", change: func(f *splitFixture) { f.pods[2].CreationTimestamp = metav1.Now() }},
 		{name: "disabled", change: func(f *splitFixture) { f.cr.Spec.MySQL.AutoRecovery = false }},
 		{name: "no PVC", change: func(f *splitFixture) { f.cr.Spec.MySQL.VolumeSpec.PersistentVolumeClaim = nil }},
 		{name: "manual recovery", change: func(f *splitFixture) { f.cmd.manual = true }},
-		{name: "downtime", change: func(f *splitFixture) { f.cmd.instances[2].IsDowntimed = true }},
-		{name: "downtime with failed poll", change: func(f *splitFixture) {
-			f.cmd.instances[2].IsLastCheckValid = false
-			f.cmd.instances[2].IsDowntimed = true
-		}},
 		{name: "active recovery", change: func(f *splitFixture) { f.cmd.recoveries = []orchestrator.Recovery{{IsActive: true}} }},
-		{name: "upgrade", change: func(f *splitFixture) { f.pods[2].Labels[controllerRevisionHash] = "old" }},
+		{name: "pending rollout", want: []int{2}, change: func(f *splitFixture) { f.pods[2].Labels[controllerRevisionHash] = "old" }},
 		{name: "backup", change: func(f *splitFixture) {
 			b := new(apiv1.PerconaServerMySQLBackup)
 			b.Name, b.Namespace = "backup", f.cr.Namespace

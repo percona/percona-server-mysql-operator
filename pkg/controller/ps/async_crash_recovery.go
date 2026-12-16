@@ -3,14 +3,12 @@ package ps
 import (
 	"bytes"
 	"context"
-	"slices"
+	"strings"
 	"time"
 
 	"github.com/pkg/errors"
-	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -23,19 +21,19 @@ import (
 	"github.com/percona/percona-server-mysql-operator/pkg/orchestrator"
 )
 
-// OrderedReady can bring back successively more advanced pods, each of
-// which bootstraps as an independent read-only source. Leave the complete
-// source running so the other pods find it when they bootstrap again.
-func (r *PerconaServerMySQLReconciler) recoverAsyncSplitTopology(
-	ctx context.Context,
-	cr *apiv1.PerconaServerMySQL,
-	orc *corev1.Pod,
-	instances []*orchestrator.Instance,
-) error {
+func asyncSplitRecoveryAllowed(cr *apiv1.PerconaServerMySQL) bool {
 	spec := cr.MySQLSpec()
 	_, forced := cr.Annotations[naming.AnnotationForcePromote.String()]
-	if !cr.AppliedIsAsync() || !spec.IsAsync() || !spec.AutoRecovery || cr.Spec.Pause || forced ||
-		cr.PVCResizeInProgress() || spec.Size < 2 || spec.VolumeSpec == nil || spec.VolumeSpec.PersistentVolumeClaim == nil {
+	return cr.AppliedIsAsync() && spec.IsAsync() && spec.AutoRecovery && !cr.Spec.Pause && !forced &&
+		!cr.PVCResizeInProgress() && spec.Size >= 2 && spec.VolumeSpec != nil && spec.VolumeSpec.PersistentVolumeClaim != nil
+}
+
+// OrderedReady can bring back successively more advanced pods, each of
+// which bootstraps as an independent read-only source. Keep the pod whose
+// GTID set covers all the others and restart the rest, so they find it as
+// a donor when they bootstrap again.
+func (r *PerconaServerMySQLReconciler) recoverAsyncSplitTopology(ctx context.Context, cr *apiv1.PerconaServerMySQL, orc *corev1.Pod) error {
+	if !asyncSplitRecoveryAllowed(cr) {
 		return nil
 	}
 
@@ -57,103 +55,63 @@ func (r *PerconaServerMySQLReconciler) recoverAsyncSplitTopology(
 		}
 	}
 
-	pods, err := r.asyncRecoveryPods(ctx, cr)
-	if err != nil || len(pods) == 0 {
+	pods, err := k8s.PodsByLabels(ctx, r.Client, mysql.MatchLabels(cr), cr.Namespace)
+	if err != nil {
 		return err
 	}
-
-	// Discovery can lag behind MySQL. Respect maintenance and avoid
-	// electing a source if a live instance is outside our GTID comparison.
-	for _, inst := range instances {
-		known := slices.ContainsFunc(pods, func(p *corev1.Pod) bool { return p.Name == inst.Alias })
-		if (known && inst.IsDowntimed) || (!known && inst.IsLastCheckValid) {
+	if len(pods) != int(cr.MySQLSpec().Size) || !allPodsReady(pods) {
+		return nil
+	}
+	for _, p := range pods {
+		// Throttle retries if a restart leaves the same split.
+		if time.Since(p.CreationTimestamp.Time) < time.Minute {
 			return nil
 		}
 	}
 
 	sets, err := r.independentGTIDs(ctx, cr, pods)
-	if err != nil || len(sets) == 0 {
+	if err != nil || sets == nil {
 		return err
 	}
 
-	primaryGTID, ok := coveringGTIDSet(sets)
-	if !ok {
+	keep := coveringGTIDSet(sets)
+	if keep < 0 {
 		logf.FromContext(ctx).Info("Cannot recover split topology: no single set covers all transactions")
 		return nil
 	}
 
-	primaryIdx := slices.IndexFunc(sets, func(s gtid.Set) bool {
-		return primaryGTID.IsSubsetOf(s)
-	})
-
-	primary := pods[primaryIdx]
-
-	for _, pod := range pods {
-		if pod.Name == primary.Name {
+	for i := range pods {
+		if i == keep {
 			continue
 		}
+		pod := &pods[i]
 		if err := r.Delete(ctx, pod, client.Preconditions{UID: &pod.UID, ResourceVersion: &pod.ResourceVersion}); err != nil {
 			return errors.Wrapf(err, "restart %s after split topology", pod.Name)
 		}
-		r.Recorder.Eventf(cr, corev1.EventTypeNormal, "AsyncReplicaRestart", "Restarting %s to rejoin %s", pod.Name, primary.Name)
+		r.Recorder.Eventf(cr, corev1.EventTypeNormal, "AsyncReplicaRestart", "Restarting %s to rejoin %s", pod.Name, pods[keep].Name)
 	}
 	return nil
 }
 
-// asyncRecoveryPods returns the whole StatefulSet in ordinal order, or nil
-// while pods are starting or being upgraded.
-func (r *PerconaServerMySQLReconciler) asyncRecoveryPods(ctx context.Context, cr *apiv1.PerconaServerMySQL) ([]*corev1.Pod, error) {
-	pods, err := k8s.PodsByLabels(ctx, r.Client, mysql.MatchLabels(cr), cr.Namespace)
-	if err != nil {
-		return nil, err
-	}
-	if len(pods) != int(cr.MySQLSpec().Size) || !allPodsReady(pods) {
-		return nil, nil
-	}
-	sts := new(appsv1.StatefulSet)
-	if err := r.Get(ctx, mysql.NamespacedName(cr), sts); err != nil {
-		return nil, err
-	}
-	if sts.Status.ObservedGeneration != sts.Generation || sts.Status.UpdateRevision == "" || stsChanged(sts, pods) {
-		return nil, nil
-	}
-
-	ordered := make([]*corev1.Pod, len(pods))
-	for i := range pods {
-		p := &pods[i]
-		// Throttle retries if a restart leaves the same split.
-		if !metav1.IsControlledBy(p, sts) || time.Since(p.CreationTimestamp.Time) < time.Minute {
-			return nil, nil
-		}
-		ordinal, err := getPodIndexFromHostname(p.Name)
-		if err != nil || ordinal < 0 || ordinal >= len(pods) || p.Name != mysql.PodName(cr, ordinal) {
-			return nil, nil
-		}
-		ordered[ordinal] = p
-	}
-	return ordered, nil
-}
-
-// Check MySQL directly before deleting anything. Orchestrator's poll can
-// predate a promotion or a replica connecting to its source.
-func (r *PerconaServerMySQLReconciler) independentGTIDs(ctx context.Context,
-	cr *apiv1.PerconaServerMySQL, pods []*corev1.Pod,
-) ([]gtid.Set, error) {
+// independentGTIDs reads gtid_executed from every pod, or returns nil if
+// any pod is in manual recovery or still replicating. It checks MySQL
+// directly because Orchestrator's poll can lag behind.
+func (r *PerconaServerMySQLReconciler) independentGTIDs(ctx context.Context, cr *apiv1.PerconaServerMySQL, pods []corev1.Pod) ([]gtid.Set, error) {
 	pass, err := k8s.UserPassword(ctx, r.Client, cr, apiv1.UserOperator)
 	if err != nil {
 		return nil, err
 	}
 	sets := make([]gtid.Set, len(pods))
-	for i := range sets {
-		p := pods[i]
-		// Manual recovery can bypass the startup and readiness checks.
+	for i := range pods {
+		p := &pods[i]
+		// The healthcheck reports Ready while these markers exist.
 		var markers, stderr bytes.Buffer
 		cmd := []string{"sh", "-c", `for file do if test -e "$file"; then echo "$file"; fi; done`, "sh",
 			"/var/lib/mysql/no-bootstrap", "/var/lib/mysql/sleep-forever", fullClusterCrashFile, naming.ClusterSetRecoveryFile}
 		if err := r.ClientCmd.Exec(ctx, p, mysql.AppName, cmd, nil, &markers, &stderr, false); err != nil {
 			return nil, errors.Wrapf(err, "check recovery markers on %s", p.Name)
 		}
-		if markers.Len() != 0 {
+		if strings.TrimSpace(markers.String()) != "" {
 			return nil, nil
 		}
 		mgr := db.NewReplicationManager(p, r.ClientCmd, apiv1.UserOperator, pass, mysql.PodFQDN(cr, p))
@@ -164,27 +122,24 @@ func (r *PerconaServerMySQLReconciler) independentGTIDs(ctx context.Context,
 		if !independent {
 			return nil, nil
 		}
-		sets[i], err = gtid.Parse(executed)
-		if err != nil {
+		if sets[i], err = gtid.Parse(executed); err != nil {
 			return nil, errors.Wrapf(err, "parse GTIDs of %s", p.Name)
 		}
 	}
-
 	return sets, nil
 }
 
-// coveringGTIDSet returns the set that contains every transaction in sets.
-// It returns false if histories diverged and no single set covers the union.
-func coveringGTIDSet(sets []gtid.Set) (gtid.Set, bool) {
+// coveringGTIDSet returns the index of the first set that contains every
+// transaction in sets, or -1 if histories diverged.
+func coveringGTIDSet(sets []gtid.Set) int {
 	all := make(gtid.Set)
-	for _, executed := range sets {
-		all.AddSet(executed)
+	for _, s := range sets {
+		all.AddSet(s)
 	}
-
-	for _, executed := range sets {
-		if all.IsSubsetOf(executed) {
-			return executed, true
+	for i, s := range sets {
+		if all.IsSubsetOf(s) {
+			return i
 		}
 	}
-	return gtid.Set{}, false
+	return -1
 }
