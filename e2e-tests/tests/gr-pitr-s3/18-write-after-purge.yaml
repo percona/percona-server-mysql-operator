@@ -1,0 +1,20 @@
+apiVersion: kuttl.dev/v1beta1
+kind: TestStep
+commands:
+  - timeout: 300
+    script: |-
+      set -o errexit
+      set -o pipefail
+      set -o xtrace
+
+      source ../../functions
+
+      cluster_name=$(get_cluster_name)
+      host="-h $(get_router_service "${cluster_name}")"
+
+      last=$(get_binlog_server_index "${cluster_name}" | tail -1)
+      kubectl -n "${NAMESPACE}" create configmap 18-binlogs-after-purge --from-literal=last="${last}"
+
+      # The binlog server rotates its binlogs by size (rewriteFileSize=16K, set in step 17).
+      fill_binlog "${host}"
+
