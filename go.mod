@@ -16,7 +16,7 @@ require (
 	github.com/go-openapi/runtime v0.33.6
 	github.com/go-openapi/strfmt v0.27.5
 	github.com/go-openapi/swag v0.29.3
-	github.com/go-openapi/validate v1.0.3
+	github.com/go-openapi/validate v1.0.4
 	github.com/go-sql-driver/mysql v1.11.0
 	github.com/gocarina/gocsv v0.0.0-20230616125104-99d496ca653d
 	github.com/golang/mock v1.6.0
@@ -70,7 +70,7 @@ require (
 	github.com/go-openapi/analysis v1.0.2 // indirect
 	github.com/go-openapi/jsonpointer v1.0.3 // indirect
 	github.com/go-openapi/jsonreference v1.0.3 // indirect
-	github.com/go-openapi/loads v0.25.4 // indirect
+	github.com/go-openapi/loads v0.25.5 // indirect
 	github.com/go-openapi/runtime/server-middleware v0.33.5 // indirect
 	github.com/go-openapi/spec v1.0.2 // indirect
 	github.com/go-openapi/swag/cmdutils v0.29.3 // indirect
