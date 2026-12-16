@@ -16,6 +16,7 @@ import (
 	apiv1 "github.com/percona/percona-server-mysql-operator/api/v1"
 	failoverlock "github.com/percona/percona-server-mysql-operator/cmd/internal/failover"
 	"github.com/percona/percona-server-mysql-operator/pkg/naming"
+	"github.com/percona/percona-server-mysql-operator/pkg/orchestrator"
 )
 
 func TestPodName(t *testing.T) {
@@ -128,22 +129,10 @@ func TestBudget(t *testing.T) {
 	t.Run("the first attempt gets the whole timeout", func(t *testing.T) {
 		g := testGate(t)
 
-		remaining, _, err := budget(g, source, timeout)
+		_, remaining, err := budget(g, source, timeout, testPolicy)
 
 		require.NoError(t, err)
 		assert.InDelta(t, timeout, remaining, float64(time.Minute))
-	})
-
-	t.Run("only the first attempt starts the clock", func(t *testing.T) {
-		g := testGate(t)
-
-		_, started, err := budget(g, source, timeout)
-		require.NoError(t, err)
-		assert.True(t, started)
-
-		_, started, err = budget(g, source, timeout)
-		require.NoError(t, err)
-		assert.False(t, started)
 	})
 
 	t.Run("later attempts get what is left", func(t *testing.T) {
@@ -151,7 +140,7 @@ func TestBudget(t *testing.T) {
 		markSeen(t, g, source)
 		backdateSeen(t, g, source, 40*time.Minute)
 
-		remaining, _, err := budget(g, source, timeout)
+		_, remaining, err := budget(g, source, timeout, testPolicy)
 
 		require.NoError(t, err)
 		assert.InDelta(t, 20*time.Minute, remaining, float64(time.Minute))
@@ -162,7 +151,7 @@ func TestBudget(t *testing.T) {
 		markSeen(t, g, source)
 		backdateSeen(t, g, source, 2*timeout)
 
-		remaining, _, err := budget(g, source, timeout)
+		_, remaining, err := budget(g, source, timeout, testPolicy)
 
 		require.NoError(t, err)
 		assert.Negative(t, remaining)
@@ -175,14 +164,14 @@ func TestBudget(t *testing.T) {
 		g := testGate(t)
 
 		for range 5 {
-			remaining, _, err := budget(g, source, timeout)
+			_, remaining, err := budget(g, source, timeout, testPolicy)
 			require.NoError(t, err)
 			require.Positive(t, remaining)
 		}
 
 		backdateSeen(t, g, source, 2*timeout)
 
-		remaining, _, err := budget(g, source, timeout)
+		_, remaining, err := budget(g, source, timeout, testPolicy)
 		require.NoError(t, err)
 		assert.Negative(t, remaining)
 	})
@@ -193,7 +182,7 @@ func TestBudget(t *testing.T) {
 		markSeen(t, g, source)
 		backdateSeen(t, g, source, timeout+time.Hour)
 
-		remaining, _, err := budget(g, source, timeout)
+		_, remaining, err := budget(g, source, timeout, testPolicy)
 
 		require.NoError(t, err)
 		assert.Negative(t, remaining)
@@ -208,7 +197,7 @@ func TestBudget(t *testing.T) {
 
 		require.NoError(t, g.refreshSeen(source))
 
-		remaining, _, err := budget(g, source, timeout)
+		_, remaining, err := budget(g, source, timeout, testPolicy)
 		require.NoError(t, err)
 		assert.Negative(t, remaining)
 	})
@@ -218,7 +207,7 @@ func TestBudget(t *testing.T) {
 		markSeen(t, g, source)
 		require.NoError(t, backdate(t, g, seenDir, source, seenIdle+time.Minute))
 
-		remaining, _, err := budget(g, source, timeout)
+		_, remaining, err := budget(g, source, timeout, testPolicy)
 		require.NoError(t, err)
 		assert.InDelta(t, timeout, remaining, float64(time.Minute))
 
@@ -226,7 +215,22 @@ func TestBudget(t *testing.T) {
 		at, ok, err := g.firstSeen(source)
 		require.NoError(t, err)
 		require.True(t, ok)
-		assert.WithinDuration(t, time.Now(), at, time.Minute)
+		assert.WithinDuration(t, time.Now(), at.first, time.Minute)
+	})
+
+	// the flags only change with orchestrator's config, which may be reloaded
+	// while a failover is timed; the operator reports it by the pinned values
+	t.Run("later attempts keep the first attempt's timeout and policy", func(t *testing.T) {
+		g := testGate(t)
+		_, _, err := budget(g, source, timeout, apiv1.FailoverPolicyAbort)
+		require.NoError(t, err)
+
+		mark, remaining, err := budget(g, source, time.Minute, apiv1.FailoverPolicyForce)
+
+		require.NoError(t, err)
+		assert.Equal(t, timeout, mark.timeout)
+		assert.Equal(t, apiv1.FailoverPolicyAbort, mark.policy)
+		assert.InDelta(t, timeout, remaining, float64(time.Minute))
 	})
 
 	t.Run("sources are timed apart", func(t *testing.T) {
@@ -234,10 +238,32 @@ func TestBudget(t *testing.T) {
 		markSeen(t, g, source)
 		backdateSeen(t, g, source, 2*timeout)
 
-		remaining, _, err := budget(g, "other-host", timeout)
+		_, remaining, err := budget(g, "other-host", timeout, testPolicy)
 
 		require.NoError(t, err)
 		assert.Positive(t, remaining)
+	})
+}
+
+func TestPinnedTimeout(t *testing.T) {
+	t.Run("nothing timed", func(t *testing.T) {
+		assert.Zero(t, pinnedTimeout(testGate(t), source))
+	})
+
+	t.Run("the timeout of the first attempt", func(t *testing.T) {
+		g := testGate(t)
+		_, _, err := budget(g, source, 2*time.Hour, apiv1.FailoverPolicyAbort)
+		require.NoError(t, err)
+
+		assert.Equal(t, 2*time.Hour, pinnedTimeout(g, source))
+	})
+
+	t.Run("an idle mark pins nothing", func(t *testing.T) {
+		g := testGate(t)
+		markSeen(t, g, source)
+		require.NoError(t, backdate(t, g, seenDir, source, seenIdle+time.Minute))
+
+		assert.Zero(t, pinnedTimeout(g, source))
 	})
 }
 
@@ -259,7 +285,9 @@ func TestTimedOutAborts(t *testing.T) {
 func TestHookTimeoutOutlastsTheBudget(t *testing.T) {
 	timeout := time.Hour
 
-	assert.GreaterOrEqual(t, hookTimeout(timeout), timeout+sourcePodWait+probeTimeout+ackWait)
+	assert.GreaterOrEqual(t, hookTimeout(timeout), timeout+orchestrator.SourcePodWait+orchestrator.ProbeTimeout+ackWait)
+	// an attempt cut at the hook's overrun still has time to acknowledge
+	assert.GreaterOrEqual(t, hookTimeout(timeout), timeout+orchestrator.HookOverrun+ackWait)
 }
 
 func TestIsSourceRecovered(t *testing.T) {
@@ -369,4 +397,20 @@ func TestRetry(t *testing.T) {
 		err := retry(ctx, time.Minute, func() error { return errors.New("connection refused") })
 		require.EqualError(t, err, "connection refused")
 	})
+}
+
+// The worker gets only what the steps before it left of the budget, and never
+// the zero it would take as no limit.
+func TestWorkerTimeout(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+
+	timeout, err := workerTimeout(now.Add(90*time.Second), now)
+	require.NoError(t, err)
+	assert.Equal(t, 90*time.Second, timeout)
+
+	_, err = workerTimeout(now, now)
+	assert.EqualError(t, err, "the budget ran out 0s ago, before the worker started")
+
+	_, err = workerTimeout(now.Add(-time.Second), now)
+	assert.EqualError(t, err, "the budget ran out 1s ago, before the worker started")
 }

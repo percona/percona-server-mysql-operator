@@ -713,6 +713,10 @@ func (r *PerconaServerMySQLReconciler) doReconcile(
 	if err := r.reconcileOrchestrator(ctx, cr); err != nil {
 		return errors.Wrap(err, "orchestrator")
 	}
+	// before replication, which fails on the same orchestrator lookups
+	if err := r.reconcileFailoverConditions(ctx, cr); err != nil {
+		return errors.Wrap(err, "failover conditions")
+	}
 	if err := r.reconcileReplication(ctx, cr); err != nil {
 		return errors.Wrap(err, "replication")
 	}

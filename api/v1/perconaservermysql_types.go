@@ -1166,7 +1166,8 @@ const (
 	ConditionAwaitingExternalBootstrap   string = "AwaitingExternalBootstrap"
 	ConditionMySQLConfigSynced                  = "MySQLConfigSynced"
 	ConditionClusterTypeSwitchInProgress string = "ClusterTypeSwitchInProgress"
-	ConditionAsyncFailoverBlocked        string = "AsyncFailoverBlocked"
+	ConditionPrimaryWritable             string = "PrimaryWritable"
+	ConditionFailoverInProgress          string = "FailoverInProgress"
 	ConditionReplicationLagging          string = "ReplicationLagging"
 
 	// ConditionBinlogPurgeInProgress reports the binlog purge requested with the
@@ -1183,6 +1184,8 @@ const (
 
 	// Deprecated, preserved only for backward compatibility
 	ConditionClusterSetReplicationRunning string = "ClusterSetReplicationRunning"
+	// Deprecated: replaced by ConditionPrimaryWritable and ConditionFailoverInProgress from crVersion 1.4.0.
+	ConditionAsyncFailoverBlocked string = "AsyncFailoverBlocked"
 )
 
 const (

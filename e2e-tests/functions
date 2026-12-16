@@ -1990,6 +1990,14 @@ get_cluster_condition() {
 		-o jsonpath="{.status.conditions[?(@.type==\"${type}\")].status}"
 }
 
+get_cluster_condition_reason() {
+	local cluster=$1
+	local type=$2
+
+	kubectl -n "${NAMESPACE}" get ps "${cluster}" \
+		-o jsonpath="{.status.conditions[?(@.type==\"${type}\")].reason}"
+}
+
 get_primary_from_haproxy() {
 	local haproxy_pod=$1
 	local haproxy_pod_ip=$(kubectl -n "${NAMESPACE}" get pods ${haproxy_pod} -o jsonpath="{.status.podIP}")
