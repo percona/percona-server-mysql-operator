@@ -31,10 +31,7 @@ func MostUpToDate(replicas []*Instance) (InstanceKey, error) {
 		return InstanceKey{}, errors.New("no replicas to rank")
 	}
 
-	tier := slices.DeleteFunc(slices.Clone(replicas), func(i *Instance) bool { return len(i.Problems) > 0 })
-	if len(tier) == 0 {
-		tier = replicas
-	}
+	tier := replicas
 
 	sets := make(map[*Instance]gtid.Set, len(tier))
 	for _, replica := range tier {
@@ -81,6 +78,7 @@ func MostUpToDate(replicas []*Instance) (InstanceKey, error) {
 	return slices.MinFunc(complete, func(a, b *Instance) int {
 		return cmp.Or(
 			cmp.Compare(rank(errant[a]), rank(errant[b])),
+			cmp.Compare(rank(len(a.Problems) > 0), rank(len(b.Problems) > 0)),
 			comparePromotion(a, b),
 		)
 	}).Key, nil

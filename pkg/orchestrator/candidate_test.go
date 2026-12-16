@@ -196,14 +196,35 @@ func TestMostUpToDate(t *testing.T) {
 			},
 			want: "mysql-2",
 		},
-		"a replica with problems comes last even with more GTIDs": {
+		"a replica with problems still wins when it holds more GTIDs": {
 			replicas: []*Instance{
 				withGTIDs(instance("mysql-1", "mysql-0", "binlog.000004", 100, "not_replicating"), u+":1-160"),
 				withGTIDs(instance("mysql-2", "mysql-0", "binlog.000004", 100), u+":1-114"),
 			},
+			want: "mysql-1",
+		},
+		"problems break a tie between equal GTID sets": {
+			replicas: []*Instance{
+				withGTIDs(instance("mysql-1", "mysql-0", "binlog.000004", 900, "not_replicating"), u+":1-160"),
+				withGTIDs(instance("mysql-2", "mysql-0", "binlog.000004", 100), u+":1-160"),
+			},
 			want: "mysql-2",
 		},
-		"only replicas with problems are ranked among themselves": {
+		"errant transactions weigh more than problems": {
+			replicas: []*Instance{
+				withUUID(withGTIDs(instance("mysql-1", "mysql-0", "binlog.000004", 900), u+":1-160,\n"+v+":1-3"), v),
+				withGTIDs(instance("mysql-2", "mysql-0", "binlog.000004", 100, "not_replicating"), u+":1-160"),
+			},
+			want: "mysql-2",
+		},
+		"a replica with problems holding the only copy of some GTIDs is not skipped": {
+			replicas: []*Instance{
+				withGTIDs(instance("mysql-1", "mysql-0", "binlog.000004", 900), u+":1-114"),
+				withGTIDs(instance("mysql-2", "mysql-0", "binlog.000004", 100, "not_replicating"), u+":1-100:115-120"),
+			},
+			wantErr: ErrDivergedReplicas,
+		},
+		"replicas that all have problems are ranked by GTIDs": {
 			replicas: []*Instance{
 				withGTIDs(instance("mysql-1", "mysql-0", "binlog.000004", 900, "not_replicating"), u+":1-114"),
 				withGTIDs(instance("mysql-2", "mysql-0", "binlog.000004", 100, "not_replicating"), u+":1-160"),
@@ -244,12 +265,12 @@ func TestMostUpToDate(t *testing.T) {
 			},
 			wantErrMsg: "parse executed GTID set of mysql-1",
 		},
-		"an unparsable set on a replica with problems is ignored when others are healthy": {
+		"an unparsable set on a replica with problems is an error": {
 			replicas: []*Instance{
 				withGTIDs(instance("mysql-1", "mysql-0", "binlog.000004", 900, "not_replicating"), "garbage"),
 				withGTIDs(instance("mysql-2", "mysql-0", "binlog.000004", 100), u+":1"),
 			},
-			want: "mysql-2",
+			wantErrMsg: "parse executed GTID set of mysql-1",
 		},
 		"no replicas": {
 			wantErrMsg: "no replicas to rank",
