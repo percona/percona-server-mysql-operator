@@ -269,27 +269,22 @@ func (m *ReplicationDBManager) ResetGroupReplicationPersistedVars(ctx context.Co
 	return nil
 }
 
-// ReadOnlyGTID returns the executed GTIDs and replication sources of a
-// read-only server. sources lists the hosts of every channel, including
-// stopped or named ones, comma-separated; it is empty for a server without
-// channels. ok is false if the server is writable.
-func (m *ReplicationDBManager) ReadOnlyGTID(ctx context.Context) (executed, sources string, ok bool, err error) {
+// GTIDState returns the executed GTIDs of a server, the hosts of all its
+// replication channels, including stopped or named ones, comma-separated
+// (empty for a server without channels), and whether it accepts writes.
+func (m *ReplicationDBManager) GTIDState(ctx context.Context) (executed, sources string, writable bool, err error) {
 	const query = `SELECT @@hostname, @@global.gtid_executed,
-		IFNULL((SELECT GROUP_CONCAT(HOST ORDER BY HOST) FROM replication_connection_configuration), '')
-		WHERE @@global.read_only AND @@global.super_read_only`
+		IFNULL((SELECT GROUP_CONCAT(HOST ORDER BY HOST) FROM replication_connection_configuration), ''),
+		NOT (@@global.read_only AND @@global.super_read_only)`
 
-	// --raw preserves the newlines between GTID sources. The hostname
-	// distinguishes an empty GTID set from a query returning no rows.
+	// --raw preserves the newlines between GTID sources.
 	var out, stderr bytes.Buffer
 	if err := m.db.execWithArgs(ctx, query, &out, &stderr, "--skip-column-names", "--raw"); err != nil {
 		return "", "", false, err
 	}
-	if out.Len() == 0 {
-		return "", "", false, nil
-	}
-	cols := strings.Split(out.String(), "\t")
-	if len(cols) != 3 || cols[0] != m.db.pod.Name {
+	cols := strings.Split(strings.TrimSpace(out.String()), "\t")
+	if len(cols) != 4 || cols[0] != m.db.pod.Name {
 		return "", "", false, errors.Errorf("unexpected GTID response for %s", m.db.pod.Name)
 	}
-	return strings.TrimSpace(cols[1]), strings.TrimSpace(cols[2]), true, nil
+	return strings.TrimSpace(cols[1]), strings.TrimSpace(cols[2]), cols[3] == "1", nil
 }

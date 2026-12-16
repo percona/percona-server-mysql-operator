@@ -70,6 +70,7 @@ type splitTopologyCmd struct {
 	instances   []*orchestrator.Instance
 	positions   map[string]string
 	sources     map[string]string
+	writable    map[string]bool
 	recoveries  []orchestrator.Recovery
 	manual      bool
 	unreachable string
@@ -95,11 +96,12 @@ func (f *splitTopologyCmd) Exec(_ context.Context, pod *corev1.Pod, _ string, cm
 		if pod.Name == f.unreachable {
 			return fmt.Errorf("connection refused")
 		}
-		if pos, ok := f.positions[pod.Name]; ok {
-			_, err := fmt.Fprintf(out, "%s\t%s\t%s\n", pod.Name, pos, f.sources[pod.Name])
-			return err
+		writable := 0
+		if f.writable[pod.Name] {
+			writable = 1
 		}
-		return nil // WHERE excluded a writable server.
+		_, err := fmt.Fprintf(out, "%s\t%s\t%s\t%d\n", pod.Name, f.positions[pod.Name], f.sources[pod.Name], writable)
+		return err
 	}
 	return fmt.Errorf("unexpected exec on %s", pod.Name)
 }
@@ -126,7 +128,7 @@ func newSplitFixture(t *testing.T) *splitFixture {
 	orcSTS := &appsv1.StatefulSet{Name: orchestrator.Name(cr), Namespace: cr.Namespace}
 	orcSTS.Status.ReadyReplicas = 1
 	secret := &corev1.Secret{Name: cr.InternalSecretName(), Namespace: cr.Namespace, Data: map[string][]byte{string(apiv1.UserOperator): []byte("test")}}
-	fc := &splitTopologyCmd{positions: map[string]string{}, sources: map[string]string{}}
+	fc := &splitTopologyCmd{positions: map[string]string{}, sources: map[string]string{}, writable: map[string]bool{}}
 	builder := fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(sts, orcSTS, &orc, secret)
 	var pods []*corev1.Pod
 	for i, pos := range []string{"", asyncUUID + ":1-200", asyncUUID + ":1-300"} {
@@ -159,7 +161,16 @@ func TestReconcileAsyncSplitTopology(t *testing.T) {
 			f.cmd.positions[name(1)] = f.cmd.positions[name(2)]
 		}},
 		{name: "diverged", change: func(f *splitFixture) { f.cmd.positions[name(0)] = asyncUUID + ":301" }},
-		{name: "MySQL is writable", change: func(f *splitFixture) { delete(f.cmd.positions, name(2)) }},
+		{name: "kept source is writable", want: []int{2}, change: func(f *splitFixture) { f.cmd.writable[name(2)] = true }},
+		{name: "writable source wins a tie", want: []int{2}, change: func(f *splitFixture) {
+			f.cmd.positions[name(1)] = f.cmd.positions[name(2)]
+			f.cmd.writable[name(2)] = true
+		}},
+		{name: "writable source does not cover", change: func(f *splitFixture) { f.cmd.writable[name(1)] = true }},
+		{name: "two writable sources", change: func(f *splitFixture) {
+			f.cmd.writable[name(1)] = true
+			f.cmd.writable[name(2)] = true
+		}},
 		{name: "replica of the kept source", want: []int{0, 2}, change: func(f *splitFixture) {
 			f.cmd.sources[name(0)] = mysql.PodFQDN(f.cr, f.pods[2])
 		}},
@@ -176,10 +187,6 @@ func TestReconcileAsyncSplitTopology(t *testing.T) {
 		}},
 		{name: "most advanced pod not discovered", want: []int{2}, change: func(f *splitFixture) {
 			f.cmd.instances = f.cmd.instances[:2]
-		}},
-		{name: "undiscovered pod is writable", change: func(f *splitFixture) {
-			f.cmd.instances = f.cmd.instances[:2]
-			delete(f.cmd.positions, name(2))
 		}},
 		{name: "unreachable former instance", want: []int{2}, change: func(f *splitFixture) {
 			f.cmd.instances = append(f.cmd.instances, &orchestrator.Instance{Alias: name(3)})
@@ -288,6 +295,7 @@ func TestReconcileAsyncSplitTopologyResumes(t *testing.T) {
 	require.NoError(t, cl.Create(ctx, rejoined))
 	f.cmd.positions[rejoined.Name] = f.cmd.positions[f.pods[2].Name]
 	f.cmd.sources[rejoined.Name] = mysql.PodFQDN(f.cr, f.pods[2])
+	f.cmd.writable[f.pods[2].Name] = true // Orchestrator fixes the non-writable source.
 
 	require.NoError(t, r.reconcileReplication(ctx, f.cr))
 

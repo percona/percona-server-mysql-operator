@@ -28,10 +28,6 @@ func asyncSplitRecoveryAllowed(cr *apiv1.PerconaServerMySQL) bool {
 		!cr.PVCResizeInProgress() && spec.Size >= 2 && spec.VolumeSpec != nil && spec.VolumeSpec.PersistentVolumeClaim != nil
 }
 
-// OrderedReady can bring back successively more advanced pods, each of
-// which bootstraps as an independent read-only source. Keep the pod whose
-// GTID set covers all the others and restart the rest, so they find it as
-// a donor when they bootstrap again.
 func (r *PerconaServerMySQLReconciler) recoverAsyncSplitTopology(ctx context.Context, cr *apiv1.PerconaServerMySQL, orc *corev1.Pod) error {
 	if !asyncSplitRecoveryAllowed(cr) {
 		return nil
@@ -76,16 +72,22 @@ func (r *PerconaServerMySQLReconciler) recoverAsyncSplitTopology(ctx context.Con
 
 	// Pods that already replicate are left alone: a partial restart has
 	// rejoined them, and recovery resumes with the remaining sources.
+	// Orchestrator makes a source writable once a replica joins it, so list
+	// writable sources first: such a source must be the one kept.
 	var sources []int
-	var sets []gtid.Set
-	for i, m := range members {
-		if m.sources == "" {
-			sources = append(sources, i)
-			sets = append(sets, m.executed)
+	for _, writable := range []bool{true, false} {
+		for i, m := range members {
+			if m.sources == "" && m.writable == writable {
+				sources = append(sources, i)
+			}
 		}
 	}
 	if len(sources) < 2 {
 		return nil
+	}
+	sets := make([]gtid.Set, len(sources))
+	for k, i := range sources {
+		sets[k] = members[i].executed
 	}
 
 	k := coveringGTIDSet(sets)
@@ -95,8 +97,16 @@ func (r *PerconaServerMySQLReconciler) recoverAsyncSplitTopology(ctx context.Con
 	}
 	keep := sources[k]
 
-	// A replica of any other source would lose it to the restart.
+	// A replica of any other source would lose it to the restart, and a
+	// writable source other than the kept one may have taken writes.
 	keepHost := mysql.PodFQDN(cr, &pods[keep])
+	for _, i := range sources {
+		if i != keep && members[i].writable {
+			logf.FromContext(ctx).Info("Cannot recover split topology: another source is writable",
+				"pod", pods[i].Name, "keep", pods[keep].Name)
+			return nil
+		}
+	}
 	for i, m := range members {
 		if m.sources != "" && m.sources != keepHost {
 			logf.FromContext(ctx).Info("Cannot recover split topology: replica follows another source",
@@ -121,11 +131,12 @@ func (r *PerconaServerMySQLReconciler) recoverAsyncSplitTopology(ctx context.Con
 type splitMember struct {
 	executed gtid.Set
 	sources  string // replication source hosts; empty for an independent source
+	writable bool
 }
 
-// splitMembers reads gtid_executed and the replication sources of every pod,
-// or returns nil if any pod is in manual recovery or writable. It checks
-// MySQL directly because Orchestrator's poll can lag behind.
+// splitMembers reads the GTID state of every pod, or returns nil if any pod
+// is in manual recovery. It checks MySQL directly because Orchestrator's
+// poll can lag behind.
 func (r *PerconaServerMySQLReconciler) splitMembers(ctx context.Context, cr *apiv1.PerconaServerMySQL, pods []corev1.Pod) ([]splitMember, error) {
 	pass, err := k8s.UserPassword(ctx, r.Client, cr, apiv1.UserOperator)
 	if err != nil {
@@ -145,14 +156,11 @@ func (r *PerconaServerMySQLReconciler) splitMembers(ctx context.Context, cr *api
 			return nil, nil
 		}
 		mgr := db.NewReplicationManager(p, r.ClientCmd, apiv1.UserOperator, pass, mysql.PodFQDN(cr, p))
-		executed, sources, readOnly, err := mgr.ReadOnlyGTID(ctx)
+		executed, sources, writable, err := mgr.GTIDState(ctx)
 		if err != nil {
 			return nil, errors.Wrapf(err, "inspect %s", p.Name)
 		}
-		if !readOnly {
-			return nil, nil
-		}
-		members[i].sources = sources
+		members[i].sources, members[i].writable = sources, writable
 		if members[i].executed, err = gtid.Parse(executed); err != nil {
 			return nil, errors.Wrapf(err, "parse GTIDs of %s", p.Name)
 		}
