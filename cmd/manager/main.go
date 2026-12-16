@@ -143,6 +143,7 @@ func main() {
 		Recorder:      mgr.GetEventRecorderFor("ps-controller"),
 		ClientCmd:     cliCmd,
 		Crons:         ps.NewCronRegistry(),
+		APIReader:     mgr.GetAPIReader(),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "ps-controller")
 		os.Exit(1)
@@ -164,6 +165,7 @@ func main() {
 		ServerVersion:    serverVersion,
 		ClientCmd:        cliCmd,
 		NewStorageClient: storage.NewClient,
+		APIReader:        mgr.GetAPIReader(),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "PerconaServerMySQLRestore")
 		os.Exit(1)
