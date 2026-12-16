@@ -32,14 +32,25 @@ func TestEnsurePrimaryLabel(t *testing.T) {
 		return p.Labels[naming.LabelMySQLPrimary] == "true"
 	}
 
-	t.Run("labels an unlabelled primary and leaves other pods alone", func(t *testing.T) {
-		pods := []corev1.Pod{*pod("mysql-0", false), *pod("mysql-1", true)}
+	t.Run("moves the label from a stale pod to an unlabelled primary", func(t *testing.T) {
+		pods := []corev1.Pod{*pod("mysql-0", false), *pod("mysql-1", true), *pod("mysql-2", false)}
+		cl := fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(&pods[0], &pods[1], &pods[2]).Build()
+		r := &PerconaServerMySQLReconciler{Client: cl}
+
+		require.NoError(t, r.ensurePrimaryLabel(t.Context(), pods, "mysql-0"))
+		assert.True(t, isPrimary(t, cl, "mysql-0"))
+		assert.False(t, isPrimary(t, cl, "mysql-1"))
+		assert.False(t, isPrimary(t, cl, "mysql-2"))
+	})
+
+	t.Run("removes the label from a replica when both are labelled", func(t *testing.T) {
+		pods := []corev1.Pod{*pod("mysql-0", true), *pod("mysql-1", true)}
 		cl := fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(&pods[0], &pods[1]).Build()
 		r := &PerconaServerMySQLReconciler{Client: cl}
 
 		require.NoError(t, r.ensurePrimaryLabel(t.Context(), pods, "mysql-0"))
 		assert.True(t, isPrimary(t, cl, "mysql-0"))
-		assert.True(t, isPrimary(t, cl, "mysql-1"))
+		assert.False(t, isPrimary(t, cl, "mysql-1"))
 	})
 
 	t.Run("does not update an already labelled primary", func(t *testing.T) {
@@ -55,13 +66,14 @@ func TestEnsurePrimaryLabel(t *testing.T) {
 		require.NoError(t, r.ensurePrimaryLabel(t.Context(), pods, "mysql-0"))
 	})
 
-	t.Run("ignores a primary without a pod", func(t *testing.T) {
-		pods := []corev1.Pod{*pod("mysql-1", false)}
-		cl := fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(&pods[0]).Build()
+	t.Run("leaves the labels alone for a primary without a pod", func(t *testing.T) {
+		pods := []corev1.Pod{*pod("mysql-1", true), *pod("mysql-2", false)}
+		cl := fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(&pods[0], &pods[1]).Build()
 		r := &PerconaServerMySQLReconciler{Client: cl}
 
 		require.NoError(t, r.ensurePrimaryLabel(t.Context(), pods, "mysql-0"))
-		assert.False(t, isPrimary(t, cl, "mysql-1"))
+		assert.True(t, isPrimary(t, cl, "mysql-1"))
+		assert.False(t, isPrimary(t, cl, "mysql-2"))
 	})
 
 	t.Run("a failed label is retried on the next call", func(t *testing.T) {

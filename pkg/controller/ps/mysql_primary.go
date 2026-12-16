@@ -123,22 +123,39 @@ func (r *PerconaServerMySQLReconciler) removePrimaryLabel(ctx context.Context, p
 	})
 }
 
-// ensurePrimaryLabel labels the pod named primary unless it already is. It never
-// removes the label from other pods: moving it is left to orchestrator's hooks.
+// ensurePrimaryLabel makes the pod named primary the only one with the primary
+// label. A hook that failed half-way can leave the label on the old primary.
 func (r *PerconaServerMySQLReconciler) ensurePrimaryLabel(ctx context.Context, pods []corev1.Pod, primary string) error {
-	for i := range pods {
-		if pods[i].Name != primary {
-			continue
-		}
-		if pods[i].Labels[naming.LabelMySQLPrimary] == "true" {
-			return nil
-		}
+	log := logf.FromContext(ctx)
 
-		logf.FromContext(ctx).Info("Labelling primary pod", "primary", primary)
-		return r.assignPrimaryLabel(ctx, &pods[i])
+	var primaryPod *corev1.Pod
+	for i := range pods {
+		if pods[i].Name == primary {
+			primaryPod = &pods[i]
+			break
+		}
+	}
+	if primaryPod == nil {
+		return nil
 	}
 
-	return nil
+	for i := range pods {
+		if pods[i].Name == primary || pods[i].Labels[naming.LabelMySQLPrimary] != "true" {
+			continue
+		}
+
+		log.Info("Removing primary label", "pod", pods[i].Name, "primary", primary)
+		if err := r.removePrimaryLabel(ctx, &pods[i]); err != nil {
+			return errors.Wrapf(err, "remove primary label from %s", pods[i].Name)
+		}
+	}
+
+	if primaryPod.Labels[naming.LabelMySQLPrimary] == "true" {
+		return nil
+	}
+
+	log.Info("Labelling primary pod", "primary", primary)
+	return r.assignPrimaryLabel(ctx, primaryPod)
 }
 
 // assignPrimaryLabel assigns the primary label to a pod
