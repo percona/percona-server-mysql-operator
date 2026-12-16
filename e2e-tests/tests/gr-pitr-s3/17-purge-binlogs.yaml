@@ -1,0 +1,69 @@
+apiVersion: kuttl.dev/v1beta1
+kind: TestStep
+commands:
+  - timeout: 900
+    script: |-
+      set -o errexit
+      set -o pipefail
+      set -o xtrace
+
+      source ../../functions
+
+      cluster_name=$(get_cluster_name)
+      host="-h $(get_router_service "${cluster_name}")"
+
+      # The binlog server writes its own binary logs and rotates them only when
+      # they reach rewriteFileSize (128M by default), FLUSH BINARY LOGS on MySQL
+      # doesn't rotate them. Use small files to get several binlogs to purge.
+      binlog_server_uid=$(kubectl -n "${NAMESPACE}" get pod "${cluster_name}-binlog-server-0" -o jsonpath='{.metadata.uid}')
+      kubectl -n "${NAMESPACE}" patch ps "${cluster_name}" --type merge \
+          -p '{"spec":{"backup":{"pitr":{"binlogServer":{"rewriteFileSize":"16K"}}}}}'
+
+      retry=0
+      until [[ $(kubectl -n "${NAMESPACE}" get pod "${cluster_name}-binlog-server-0" -o jsonpath='{.metadata.uid}' 2>/dev/null) != "${binlog_server_uid}" ]] \
+          && kubectl -n "${NAMESPACE}" wait --for=condition=Ready "pod/${cluster_name}-binlog-server-0" --timeout=10s; do
+          sleep 5
+          retry=$((retry + 1))
+          if [[ ${retry} -ge 60 ]]; then
+              echo "binlog server was not restarted with the new rewriteFileSize"
+              exit 1
+          fi
+      done
+
+      # ~160K of writes rolls several 16K binlog files.
+      fill_binlog "${host}"
+      fill_binlog "${host}"
+
+      retry=0
+      until [[ $(get_binlog_server_index "${cluster_name}" | wc -l) -ge 3 ]]; do
+          sleep 10
+          retry=$((retry + 1))
+          if [[ ${retry} -ge 30 ]]; then
+              echo "binlog server did not upload at least 3 binary logs"
+              get_binlog_server_index "${cluster_name}"
+              exit 1
+          fi
+      done
+
+      index=$(get_binlog_server_index "${cluster_name}")
+      echo "${index}"
+
+      # The latest binary log can't be purged. Purge binary logs before the
+      # second to last one (it is kept, like with MySQL's PURGE BINARY LOGS TO),
+      # so the target stays valid even if the binlog server rotates once more
+      # before it is stopped.
+      count=$(echo "${index}" | wc -l)
+      up_to=$(echo "${index}" | sed -n "$((count - 2))p")
+      next=$(echo "${index}" | sed -n "$((count - 1))p")
+      first=$(echo "${index}" | head -1)
+      purged_count=$((count - 2))
+
+      kubectl -n "${NAMESPACE}" create configmap 17-purge-binlogs \
+          --from-literal=first="${first}" \
+          --from-literal=upTo="${up_to}" \
+          --from-literal=next="${next}" \
+          --from-literal=purgedCount="${purged_count}"
+
+      kubectl -n "${NAMESPACE}" annotate ps "${cluster_name}" "percona.com/purge-binlogs-to=${next}"
+
+
