@@ -89,6 +89,10 @@ func main() {
 
 	setupLog.Info("Build info", "GitCommit", GitCommit, "BuildTime", BuildTime)
 
+	if ps.ValidateTelemetryEnv() != nil {
+		setupLog.Info("Invalid DISABLE_TELEMETRY value, telemetry stays enabled", "value", os.Getenv("DISABLE_TELEMETRY"))
+	}
+
 	ctx := ctrl.SetupSignalHandler()
 
 	options, err := configureOptions(metricsAddrFlag, probeAddrFlag, enableLeaderElectionFlag)
