@@ -73,6 +73,9 @@ type PerconaServerMySQLReconciler struct {
 	Recorder      record.EventRecorder
 	ClientCmd     clientcmd.Client
 	Crons         CronRegistry
+	// APIReader reads directly from the API server, bypassing the cache.
+	// It is used where a stale read is unsafe and must be set.
+	APIReader client.Reader
 
 	CertWaitPoll    time.Duration
 	CertWaitTimeout time.Duration
@@ -732,6 +735,9 @@ func (r *PerconaServerMySQLReconciler) doReconcile(
 	}
 	if err := r.reconcileMySQLRouter(ctx, cr); err != nil {
 		return errors.Wrap(err, "MySQL router")
+	}
+	if err := r.reconcileBinlogPurge(ctx, cr); err != nil {
+		return errors.Wrap(err, "binlog purge")
 	}
 	if err := r.reconcileBinlogServer(ctx, cr); err != nil {
 		return errors.Wrap(err, "binlog server")
@@ -2130,6 +2136,11 @@ func (r *PerconaServerMySQLReconciler) reconcileBinlogServer(ctx context.Context
 	}
 
 	logger := logf.FromContext(ctx).WithName("BinlogServer")
+
+	if cr.BinlogPurgeInProgress() {
+		logger.V(1).Info("Binlog purge is in progress, binlog server is stopped")
+		return nil
+	}
 
 	config, err := binlogserver.GetConfiguration(ctx, r.Client, cr, cr.Spec.Backup.PiTR.BinlogServer)
 	if err != nil {
