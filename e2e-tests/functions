@@ -2350,6 +2350,89 @@ get_primary_from_group_replication() {
 		| cut -d'.' -f1
 }
 
+# check_backup_source_role verifies that the backup was taken from a pod with
+# the expected role (primary or replica) based on the primary pod label.
+check_backup_source_role() {
+	local backup_name=$1
+	local expected_role=$2
+
+	local source_pod primary_pod
+	source_pod=$(kubectl -n "${NAMESPACE}" get ps-backup "${backup_name}" -o jsonpath='{.status.backupSource}' | cut -d'.' -f1)
+	primary_pod=$(get_primary_from_label)
+
+	if [[ -z ${source_pod} || -z ${primary_pod} ]]; then
+		echo "backup ${backup_name}: source pod '${source_pod}' or primary pod '${primary_pod}' is empty"
+		return 1
+	fi
+
+	case "${expected_role}" in
+		primary)
+			if [[ ${source_pod} != "${primary_pod}" ]]; then
+				echo "backup ${backup_name} was taken from ${source_pod}, expected primary ${primary_pod}"
+				return 1
+			fi
+			;;
+		replica)
+			if [[ ${source_pod} == "${primary_pod}" ]]; then
+				echo "backup ${backup_name} was taken from primary ${primary_pod}, expected a replica"
+				return 1
+			fi
+			;;
+		*)
+			echo "unknown backup source role: ${expected_role}"
+			return 1
+			;;
+	esac
+}
+
+# check_backup_ran_on_primary verifies that xtrabackup was actually executed on
+# the primary pod and nowhere else. The sidecar writes the xtrabackup/xbcloud
+# output to /var/log/xtrabackup/<backup-name>.log (emptyDir) only on the pod
+# that ran the backup, so exactly one pod, the primary, must have that file.
+# For async clusters it also checks xtrabackup's own --safe-slave-backup output,
+# which reports that the backed up host is not a replica.
+check_backup_ran_on_primary() {
+	local backup_name=$1
+	local cluster_name=${2:-$(get_cluster_name)}
+	local log_file="/var/log/xtrabackup/${backup_name}.log"
+
+	local primary_pod
+	primary_pod=$(get_primary_from_label)
+	if [[ -z ${primary_pod} ]]; then
+		echo "primary pod not found"
+		return 1
+	fi
+
+	local pods ran_on=()
+	pods=$(kubectl -n "${NAMESPACE}" get pods \
+		-l "$(pod_selector "${cluster_name}" database)" \
+		-o jsonpath='{.items[*].metadata.name}')
+	for pod in ${pods}; do
+		if kubectl -n "${NAMESPACE}" exec "${pod}" -c xtrabackup -- test -f "${log_file}"; then
+			ran_on+=("${pod}")
+		fi
+	done
+
+	if [[ ${#ran_on[@]} -ne 1 || ${ran_on[0]} != "${primary_pod}" ]]; then
+		echo "backup ${backup_name} ran on [${ran_on[*]}], expected only on primary ${primary_pod}"
+		return 1
+	fi
+
+	if ! kubectl -n "${NAMESPACE}" exec "${primary_pod}" -c xtrabackup -- grep -q 'completed OK!' "${log_file}"; then
+		echo "xtrabackup did not complete successfully on ${primary_pod}"
+		kubectl -n "${NAMESPACE}" exec "${primary_pod}" -c xtrabackup -- tail -n 50 "${log_file}" || true
+		return 1
+	fi
+
+	if [[ $(kubectl -n "${NAMESPACE}" get ps "${cluster_name}" -o jsonpath='{.spec.mysql.clusterType}') == "async" ]]; then
+		if ! kubectl -n "${NAMESPACE}" exec "${primary_pod}" -c xtrabackup -- grep -Eqi 'host is not a (slave|replica)' "${log_file}"; then
+			echo "xtrabackup on ${primary_pod} did not report a non-replica host"
+			kubectl -n "${NAMESPACE}" exec "${primary_pod}" -c xtrabackup -- grep -Ei 'slave|replica' "${log_file}" || true
+			return 1
+		fi
+	fi
+}
+
 verify_certificate_sans() {
 	local certificate=$1
 	local expected_sans=$2

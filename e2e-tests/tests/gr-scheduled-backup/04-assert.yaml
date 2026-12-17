@@ -2,6 +2,20 @@
 apiVersion: kuttl.dev/v1beta1
 kind: TestAssert
 timeout: 420
+commands:
+  - script: |-
+      set -o errexit
+      set -o xtrace
+
+      source ../../functions
+
+      # Without sourceRole/sourcePod, scheduled backups are taken from the GR primary.
+      names=$(kubectl get ps-backup -n "$NAMESPACE" -o jsonpath='{.items[?(@.status.state=="Succeeded")].metadata.name}')
+      [[ -n $names ]]
+      for name in $names; do
+        check_backup_source_role "$name" primary
+      done
+    timeout: 60
 ---
 kind: PerconaServerMySQLBackup
 apiVersion: ps.percona.com/v1

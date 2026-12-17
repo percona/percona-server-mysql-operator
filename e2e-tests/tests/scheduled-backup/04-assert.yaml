@@ -1,8 +1,30 @@
 apiVersion: kuttl.dev/v1beta1
 kind: TestAssert
 timeout: 420
+commands:
+  - script: |-
+      set -o errexit
+      set -o xtrace
+
+      source ../../functions
+
+      # The s3 schedule sets sourceRole: replica, it must be propagated to the
+      # created backups and the backups must not be taken from the primary.
+      names=$(kubectl get ps-backup -n "$NAMESPACE" -o jsonpath='{.items[?(@.status.state=="Succeeded")].metadata.name}')
+      [[ -n $names ]]
+      for name in $names; do
+        role=$(kubectl get ps-backup -n "$NAMESPACE" "$name" -o jsonpath='{.spec.sourceRole}')
+        if [[ $role != "replica" ]]; then
+          echo "backup $name has sourceRole '$role', expected replica"
+          exit 1
+        fi
+        check_backup_source_role "$name" replica
+      done
+    timeout: 60
 ---
 kind: PerconaServerMySQLBackup
 apiVersion: ps.percona.com/v1
+spec:
+  sourceRole: replica
 status:
   state: Succeeded
