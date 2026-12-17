@@ -11,10 +11,16 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	apiv1 "github.com/percona/percona-server-mysql-operator/api/v1"
 	failoverlock "github.com/percona/percona-server-mysql-operator/cmd/internal/failover"
 )
 
-const source = "cluster1-mysql-1.cluster1-mysql.ps-7382"
+const (
+	source = "cluster1-mysql-1.cluster1-mysql.ps-7382"
+
+	testTimeout = time.Hour
+	testPolicy  = apiv1.FailoverPolicyAbort
+)
 
 func testGate(t *testing.T) *gate {
 	t.Helper()
@@ -347,7 +353,7 @@ func TestGateFirstSeen(t *testing.T) {
 
 		require.NoError(t, err)
 		require.True(t, ok)
-		assert.WithinDuration(t, time.Now(), at, time.Minute)
+		assert.WithinDuration(t, time.Now(), at.first, time.Minute)
 	})
 
 	t.Run("later attempts keep counting from the first", func(t *testing.T) {
@@ -362,7 +368,7 @@ func TestGateFirstSeen(t *testing.T) {
 		first, ok, err := g.firstSeen(source)
 		require.NoError(t, err)
 		require.True(t, ok)
-		assert.WithinDuration(t, time.Now().Add(-time.Hour), first, time.Minute, "markSeen must not restart the clock")
+		assert.WithinDuration(t, time.Now().Add(-time.Hour), first.first, time.Minute, "markSeen must not restart the clock")
 	})
 
 	t.Run("attempts keep the mark from going idle", func(t *testing.T) {
@@ -437,13 +443,50 @@ func TestGateFirstSeen(t *testing.T) {
 		g := testGate(t)
 
 		for _, bad := range []string{"", ".", "..", "a/b"} {
-			_, _, err := g.markSeen(bad)
+			_, _, err := g.markSeen(bad, testTimeout, testPolicy)
 			require.Error(t, err, "markSeen(%q)", bad)
 
 			_, _, err = g.firstSeen(bad)
 			require.Error(t, err, "firstSeen(%q)", bad)
 		}
 	})
+}
+
+func TestParseSeen(t *testing.T) {
+	first := time.Date(2026, 12, 9, 10, 0, 0, 5e8, time.UTC)
+	mark := seen{first: first, timeout: 90 * time.Minute, policy: apiv1.FailoverPolicyForce}
+
+	got, err := parseSeen(mark.String())
+	require.NoError(t, err)
+	assert.Equal(t, mark, got)
+
+	tests := map[string]struct {
+		content string
+		want    string
+	}{
+		"first seen only": {
+			content: "2026-12-09T10:00:00Z",
+			want:    "want 3 fields, got 1",
+		},
+		"bad timeout": {
+			content: "2026-12-09T10:00:00Z forever Abort",
+			want:    `time: invalid duration "forever"`,
+		},
+		"no timeout": {
+			content: "2026-12-09T10:00:00Z 0s Abort",
+			want:    "timeout must be positive, got 0s",
+		},
+		"unknown policy": {
+			content: "2026-12-09T10:00:00Z 1h0m0s Retry",
+			want:    `unknown policy "Retry"`,
+		},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			_, err := parseSeen(tt.content)
+			assert.EqualError(t, err, tt.want)
+		})
+	}
 }
 
 func TestGateRefreshSeen(t *testing.T) {
@@ -458,7 +501,24 @@ func TestGateRefreshSeen(t *testing.T) {
 		first, ok, err := g.firstSeen(source)
 		require.NoError(t, err)
 		require.True(t, ok)
-		assert.WithinDuration(t, time.Now().Add(-time.Hour), first, time.Minute)
+		assert.WithinDuration(t, time.Now().Add(-time.Hour), first.first, time.Minute)
+	})
+
+	t.Run("keeping the mark stops it going idle during a long attempt", func(t *testing.T) {
+		g := testGate(t)
+		g.idle = keptClaimIdle
+		first, _, err := g.markSeen(source, testTimeout, testPolicy)
+		require.NoError(t, err)
+
+		stop := g.keepSeen(t.Context(), source)
+		t.Cleanup(stop)
+
+		time.Sleep(3 * keptClaimIdle)
+
+		got, ok, err := g.firstSeen(source)
+		require.NoError(t, err)
+		require.True(t, ok)
+		assert.True(t, first.first.Equal(got.first), "the clock must not restart")
 	})
 
 	t.Run("leaves a missing mark missing", func(t *testing.T) {
@@ -525,7 +585,7 @@ func TestGateNotifyOnce(t *testing.T) {
 func markSeen(t *testing.T, g *gate, source string) {
 	t.Helper()
 
-	_, _, err := g.markSeen(source)
+	_, _, err := g.markSeen(source, testTimeout, testPolicy)
 	require.NoError(t, err)
 }
 
@@ -537,8 +597,13 @@ func backdateSeen(t *testing.T, g *gate, source string, by time.Duration) {
 	path, err := g.markPath(seenDir, source)
 	require.NoError(t, err)
 
-	first := time.Now().Add(-by).Format(time.RFC3339Nano)
-	require.NoError(t, os.WriteFile(path, []byte(first), 0o644))
+	content, err := os.ReadFile(path)
+	require.NoError(t, err)
+	mark, err := parseSeen(string(content))
+	require.NoError(t, err)
+
+	mark.first = time.Now().Add(-by)
+	require.NoError(t, os.WriteFile(path, []byte(mark.String()), 0o644))
 }
 
 func backdate(t *testing.T, g *gate, dir, host string, by time.Duration) error {

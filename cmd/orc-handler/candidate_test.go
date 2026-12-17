@@ -6,6 +6,7 @@ import (
 	"io"
 	"regexp"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -19,16 +20,19 @@ import (
 // orcAPI answers the orchestrator API calls the hook makes through exec,
 // recording the endpoints in the order they were called
 type orcAPI struct {
-	calls  []string
-	failed map[string]bool
-	bodies map[string]any
+	calls     []string
+	failed    map[string]bool
+	bodies    map[string]any
+	deadlines []time.Time
 }
 
 var endpointRe = regexp.MustCompile(`localhost:\d+/([^"]+)`)
 
-func (o *orcAPI) Exec(_ context.Context, _ *corev1.Pod, _ string, command []string, _ io.Reader, stdout, _ io.Writer, _ bool) error {
+func (o *orcAPI) Exec(ctx context.Context, _ *corev1.Pod, _ string, command []string, _ io.Reader, stdout, _ io.Writer, _ bool) error {
 	endpoint := endpointRe.FindStringSubmatch(command[len(command)-1])[1]
 	o.calls = append(o.calls, endpoint)
+	deadline, _ := ctx.Deadline()
+	o.deadlines = append(o.deadlines, deadline)
 
 	var resp any = map[string]string{"Code": "OK"}
 	if body, ok := o.bodies[endpoint]; ok {
@@ -173,6 +177,20 @@ func TestRegisterCandidate(t *testing.T) {
 		require.Error(t, registerCandidate(t.Context(), api, &corev1.Pod{}, candidate, others, orchestrator.PromotionRuleMustNot))
 
 		assert.Equal(t, []string{"api/register-candidate/mysql-2/3306/must_not"}, api.calls)
+	})
+
+	// HookOverrun counts on it: past its timeout, an attempt may still
+	// register and get promoted
+	t.Run("bounded by CandidateTimeout", func(t *testing.T) {
+		api := &orcAPI{}
+		start := time.Now()
+		require.NoError(t, registerCandidate(t.Context(), api, &corev1.Pod{}, candidate, others, orchestrator.PromotionRuleMustNot))
+
+		require.Len(t, api.deadlines, 3)
+		for _, deadline := range api.deadlines {
+			assert.False(t, deadline.IsZero())
+			assert.WithinDuration(t, start.Add(orchestrator.CandidateTimeout), deadline, time.Second)
+		}
 	})
 }
 
