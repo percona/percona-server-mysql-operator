@@ -623,6 +623,10 @@ type BackupSchedule struct {
 	// +kubebuilder:validation:Enum=full;incremental
 	// +kubebuilder:default:=full
 	Type BackupType `json:"type,omitempty"`
+	// SourceRole selects the role of the MySQL instance to take scheduled backups from.
+	// Overrides spec.backup.sourceRole and spec.backup.sourcePod for this schedule.
+	// +kubebuilder:validation:Enum=primary;replica
+	SourceRole BackupSourceRole `json:"sourceRole,omitempty"`
 }
 
 func (s *BackupSpec) GetInitSpec(cr *PerconaServerMySQL) InitContainerSpec {

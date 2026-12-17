@@ -22,6 +22,7 @@ func TestCreateScheduledBackup(t *testing.T) {
 	tests := map[string]struct {
 		clusterState apiv1.StatefulAppState
 		deadline     *int64
+		sourceRole   apiv1.BackupSourceRole
 		backupCount  int
 	}{
 		"skip while cluster is initializing": {
@@ -31,6 +32,11 @@ func TestCreateScheduledBackup(t *testing.T) {
 		"copy starting deadline": {
 			clusterState: apiv1.StateReady,
 			deadline:     new(int64(300)),
+			backupCount:  1,
+		},
+		"copy source role": {
+			clusterState: apiv1.StateReady,
+			sourceRole:   apiv1.BackupSourceRoleReplica,
 			backupCount:  1,
 		},
 	}
@@ -60,7 +66,7 @@ func TestCreateScheduledBackup(t *testing.T) {
 			t.Cleanup(func() { registry.crons.Stop() })
 
 			registry.createBackupJobFunc(t.Context(), cl, cluster, apiv1.BackupSchedule{
-				Name: "daily", Schedule: "0 0 * * *", StorageName: "s3",
+				Name: "daily", Schedule: "0 0 * * *", StorageName: "s3", SourceRole: tt.sourceRole,
 			})()
 
 			backups := &apiv1.PerconaServerMySQLBackupList{}
@@ -73,8 +79,61 @@ func TestCreateScheduledBackup(t *testing.T) {
 			assert.Equal(t, cluster.Name, backups.Items[0].Spec.ClusterName)
 			assert.Equal(t, "s3", backups.Items[0].Spec.StorageName)
 			assert.Equal(t, tt.deadline, backups.Items[0].Spec.StartingDeadlineSeconds)
+			assert.Equal(t, tt.sourceRole, backups.Items[0].Spec.SourceRole)
 		})
 	}
+}
+
+func TestReconcileScheduledBackupUpdatesSourceRole(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, apiv1.AddToScheme(scheme))
+
+	cr := &apiv1.PerconaServerMySQL{
+		Name: "cluster1", Namespace: "test-ns",
+		Spec: apiv1.PerconaServerMySQLSpec{
+			CRVersion: version.Version(),
+			Backup: &apiv1.BackupSpec{
+				Enabled: true,
+				Storages: map[string]*apiv1.BackupStorageSpec{
+					"s3": {Type: apiv1.BackupStorageS3},
+				},
+				Schedule: []apiv1.BackupSchedule{{
+					Name: "daily", Schedule: "0 0 * * *", StorageName: "s3", Type: apiv1.BackupTypeFull,
+				}},
+			},
+		},
+	}
+
+	registry := NewCronRegistry()
+	t.Cleanup(func() { registry.crons.Stop() })
+	r := &PerconaServerMySQLReconciler{
+		Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(cr).Build(),
+		Scheme: scheme,
+		Crons:  registry,
+	}
+
+	name := backupJobClusterPrefix(cr.Namespace+"-"+cr.Name) + "-daily"
+	getJob := func() backupScheduleJob {
+		v, ok := registry.backupJobs.Load(name)
+		require.True(t, ok)
+		return v.(backupScheduleJob)
+	}
+
+	require.NoError(t, r.reconcileScheduledBackup(t.Context(), cr))
+	first := getJob()
+	assert.Empty(t, first.SourceRole)
+
+	// Reconciling an unchanged schedule must keep the existing cron job.
+	require.NoError(t, r.reconcileScheduledBackup(t.Context(), cr))
+	assert.Equal(t, first.jobID, getJob().jobID)
+
+	// Changing sourceRole must re-register the job with the new value.
+	cr.Spec.Backup.Schedule[0].SourceRole = apiv1.BackupSourceRolePrimary
+	require.NoError(t, r.reconcileScheduledBackup(t.Context(), cr))
+	updated := getJob()
+	assert.Equal(t, apiv1.BackupSourceRolePrimary, updated.SourceRole)
+	assert.NotEqual(t, first.jobID, updated.jobID)
 }
 
 func TestGenerateBackupName(t *testing.T) {

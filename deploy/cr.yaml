@@ -863,11 +863,13 @@ spec:
 #      - keep: 0
 #        name: sat-night-backup
 #        schedule: 0 0 * * 6
+#        sourceRole: primary
 #        storageName: s3-us-west
 #        type: full
 #      - keep: 0
 #        name: daily-backup
 #        schedule: 0 0 * * *
+#        sourceRole: replica
 #        storageName: s3
 #        type: incremental
 #    backoffLimit: 6

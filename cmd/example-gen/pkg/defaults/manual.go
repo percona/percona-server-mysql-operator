@@ -264,12 +264,14 @@ func backupDefaults(spec *apiv1.BackupSpec) {
 			Schedule:    "0 0 * * 6",
 			StorageName: "s3-us-west",
 			Type:        apiv1.BackupTypeFull,
+			SourceRole:  apiv1.BackupSourceRolePrimary,
 		},
 		{
 			Name:        "daily-backup",
 			Schedule:    "0 0 * * *",
 			StorageName: "s3",
 			Type:        apiv1.BackupTypeIncremental,
+			SourceRole:  apiv1.BackupSourceRoleReplica,
 		},
 	}
 	spec.Storages = map[string]*apiv1.BackupStorageSpec{
