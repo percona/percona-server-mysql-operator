@@ -5,6 +5,8 @@ import (
 	"context"
 	"os"
 	"regexp"
+	"strconv"
+	"strings"
 
 	v "github.com/hashicorp/go-version"
 	"github.com/pkg/errors"
@@ -165,11 +167,25 @@ func parseHAProxyVersion(output []byte) (string, error) {
 }
 
 func telemetryEnabled() bool {
-	value, ok := os.LookupEnv("DISABLE_TELEMETRY")
-	if ok {
-		return value != "true"
+	enabled, _ := parseTelemetryEnv()
+	return enabled
+}
+
+func ValidateTelemetryEnv() error {
+	_, err := parseTelemetryEnv()
+	return err
+}
+
+func parseTelemetryEnv() (bool, error) {
+	value := strings.TrimSpace(os.Getenv("DISABLE_TELEMETRY"))
+	if value == "" {
+		return true, nil
 	}
-	return true
+	disabled, err := strconv.ParseBool(value)
+	if err != nil {
+		return true, errors.Errorf("invalid DISABLE_TELEMETRY value %q, telemetry stays enabled", value)
+	}
+	return !disabled, nil
 }
 
 func versionUpgradeEnabled(cr *apiv1.PerconaServerMySQL) bool {
