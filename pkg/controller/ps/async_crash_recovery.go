@@ -23,7 +23,6 @@ import (
 
 func asyncSplitRecoveryAllowed(cr *apiv1.PerconaServerMySQL) (bool, string) {
 	spec := cr.MySQLSpec()
-	_, forced := cr.Annotations[naming.AnnotationForcePromote.String()]
 	if !cr.AppliedIsAsync() || !spec.IsAsync() {
 		return false, "async mode not enabled"
 	}
@@ -33,7 +32,7 @@ func asyncSplitRecoveryAllowed(cr *apiv1.PerconaServerMySQL) (bool, string) {
 	if cr.Spec.Pause {
 		return false, "cr is paused"
 	}
-	if forced {
+	if _, forced := cr.Annotations[naming.AnnotationForcePromote.String()]; forced {
 		return false, "forced promotion in progress"
 	}
 	if cr.PVCResizeInProgress() {
