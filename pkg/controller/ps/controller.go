@@ -671,9 +671,14 @@ func (r *PerconaServerMySQLReconciler) doReconcile(
 		return nil
 	}
 
-	// Do not apply GR configuration while async replication is still catching up
-	if !cr.Spec.Pause && cr.AppliedIsAsync() && cr.MySQLSpec().IsGR() &&
+	// Do not apply GR configuration while async replication is still catching up.
+	// This also holds off pause: scaling the async StatefulSet to zero would leave
+	// teardownAsync waiting for pods that nothing scales back up after unpause.
+	if cr.AppliedIsAsync() && cr.MySQLSpec().IsGR() &&
 		meta.IsStatusConditionTrue(cr.Status.Conditions, apiv1.ConditionClusterTypeSwitchInProgress) {
+		if cr.Spec.Pause {
+			log.Info("Deferring pause until the clusterType switch from async to GR completes")
+		}
 		return nil
 	}
 	if err := r.reconcileStaleAdvertisedAddresses(ctx, cr); err != nil {
