@@ -90,6 +90,7 @@ generate: controller-gen mockgen ## Generate code containing DeepCopy, DeepCopyI
 	yq eval '.rules' config/rbac/cluster/clusterrole_additional.yaml >> config/rbac/cluster/role.yaml
 	$(CONTROLLER_GEN) object:headerFile="LICENSE-HEADER" paths="./..." ## Generate code containing DeepCopy, DeepCopyInto, and DeepCopyObject method implementations.
 	go generate ./...
+	$(MAKE) mocks
 	$(MAKE) fix
 	$(MAKE) check-deadcode
 
@@ -98,6 +99,9 @@ fmt: ## Run go fmt against code.
 
 vet: ## Run go vet against code.
 	go vet ./...
+
+mocks: ## Generate mocks from .mockery.yaml.
+	go tool mockery
 
 fix: ## Run go fix against code.
 	go fix ./...
