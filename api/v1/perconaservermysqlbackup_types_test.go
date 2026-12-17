@@ -15,32 +15,62 @@ func TestPerconaServerMySQLBackup_GetSourceRole(t *testing.T) {
 		backupRole  BackupSourceRole
 		clusterRole BackupSourceRole
 		crVersion   string
+		clusterType ClusterType
+		appliedType ClusterType
 		noCluster   bool
 		expected    BackupSourceRole
 	}{
-		"defaults to primary for current version": {
-			crVersion: "1.4.0",
-			expected:  BackupSourceRolePrimary,
-		},
-		"defaults to primary for empty crVersion": {
-			expected: BackupSourceRolePrimary,
-		},
-		"defaults to replica for older crVersion": {
-			crVersion: "1.3.0",
-			expected:  BackupSourceRoleReplica,
-		},
-		"cluster role overrides default": {
+		"async defaults to primary for current version": {
 			crVersion:   "1.4.0",
+			clusterType: ClusterTypeAsync,
+			expected:    BackupSourceRolePrimary,
+		},
+		"async defaults to primary for empty crVersion": {
+			clusterType: ClusterTypeAsync,
+			expected:    BackupSourceRolePrimary,
+		},
+		"async defaults to replica for older crVersion": {
+			crVersion:   "1.3.0",
+			clusterType: ClusterTypeAsync,
+			expected:    BackupSourceRoleReplica,
+		},
+		"group replication defaults to replica": {
+			crVersion:   "1.4.0",
+			clusterType: ClusterTypeGR,
+			expected:    BackupSourceRoleReplica,
+		},
+		"group replication defaults to replica for older crVersion": {
+			crVersion:   "1.3.0",
+			clusterType: ClusterTypeGR,
+			expected:    BackupSourceRoleReplica,
+		},
+		"applied cluster type from status is used": {
+			crVersion:   "1.4.0",
+			clusterType: ClusterTypeGR,
+			appliedType: ClusterTypeAsync,
+			expected:    BackupSourceRolePrimary,
+		},
+		"cluster role overrides async default": {
+			crVersion:   "1.4.0",
+			clusterType: ClusterTypeAsync,
 			clusterRole: BackupSourceRoleReplica,
 			expected:    BackupSourceRoleReplica,
 		},
+		"cluster role overrides group replication default": {
+			crVersion:   "1.4.0",
+			clusterType: ClusterTypeGR,
+			clusterRole: BackupSourceRolePrimary,
+			expected:    BackupSourceRolePrimary,
+		},
 		"cluster role applies for older crVersion": {
 			crVersion:   "1.3.0",
+			clusterType: ClusterTypeAsync,
 			clusterRole: BackupSourceRolePrimary,
 			expected:    BackupSourceRolePrimary,
 		},
 		"backup role overrides cluster role": {
 			crVersion:   "1.4.0",
+			clusterType: ClusterTypeAsync,
 			clusterRole: BackupSourceRolePrimary,
 			backupRole:  BackupSourceRoleReplica,
 			expected:    BackupSourceRoleReplica,
@@ -56,10 +86,14 @@ func TestPerconaServerMySQLBackup_GetSourceRole(t *testing.T) {
 			bcp := &PerconaServerMySQLBackup{Spec: PerconaServerMySQLBackupSpec{SourceRole: tt.backupRole}}
 			var cluster *PerconaServerMySQL
 			if !tt.noCluster {
-				cluster = &PerconaServerMySQL{Spec: PerconaServerMySQLSpec{
-					CRVersion: tt.crVersion,
-					Backup:    &BackupSpec{SourceRole: tt.clusterRole},
-				}}
+				cluster = &PerconaServerMySQL{
+					Spec: PerconaServerMySQLSpec{
+						CRVersion: tt.crVersion,
+						MySQL:     MySQLSpec{ClusterType: tt.clusterType},
+						Backup:    &BackupSpec{SourceRole: tt.clusterRole},
+					},
+					Status: PerconaServerMySQLStatus{ClusterType: tt.appliedType},
+				}
 			}
 			assert.Equal(t, tt.expected, bcp.GetSourceRole(cluster))
 		})
