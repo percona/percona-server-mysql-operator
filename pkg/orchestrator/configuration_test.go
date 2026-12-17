@@ -236,6 +236,32 @@ func TestConfigMapDataUserConfiguration(t *testing.T) {
 		assert.Contains(t, data, `"RecoverIntermediateMasterClusterFilters":[]`)
 	})
 
+	// orchestrator decodes its config with encoding/json, which matches field
+	// names ignoring case, so another spelling would override the operator's
+	t.Run("operator keys are kept whatever their case in the user configuration", func(t *testing.T) {
+		cr := &apiv1.PerconaServerMySQL{}
+		cr.Spec.CRVersion = "1.4.0"
+		cr.Spec.Orchestrator.Configuration = `{
+			"recoverMasterClusterFilters": [".*"],
+			"RECOVERINTERMEDIATEMASTERCLUSTERFILTERS": [".*"],
+			"failMasterPromotionOnLagMinutes": 30,
+			"raftDataDir": "/tmp"
+		}`
+
+		cfg := parse(t, cr)
+		for _, k := range []string{
+			"recoverMasterClusterFilters",
+			"RECOVERINTERMEDIATEMASTERCLUSTERFILTERS",
+			"failMasterPromotionOnLagMinutes",
+			"raftDataDir",
+		} {
+			_, ok := cfg[k]
+			assert.Falsef(t, ok, "%s must not be in the ConfigMap", k)
+		}
+		assert.Equal(t, []any{}, cfg["RecoverMasterClusterFilters"])
+		assert.Equal(t, []any{}, cfg["RecoverIntermediateMasterClusterFilters"])
+	})
+
 	t.Run("automated recovery follows the baked filters with autoRecovery", func(t *testing.T) {
 		cr := &apiv1.PerconaServerMySQL{}
 		cr.Spec.CRVersion = "1.4.0"

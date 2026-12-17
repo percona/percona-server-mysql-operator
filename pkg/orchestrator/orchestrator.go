@@ -580,6 +580,17 @@ var autoRecoveryConfigKeys = map[string]bool{
 	"RecoverIntermediateMasterClusterFilters": true,
 }
 
+// hasConfigKey matches k against keys ignoring case, as orchestrator's
+// encoding/json decoding of its config does
+func hasConfigKey(keys map[string]bool, k string) bool {
+	for key := range keys {
+		if strings.EqualFold(key, k) {
+			return true
+		}
+	}
+	return false
+}
+
 // AutoRecoveryOff reports whether orchestrator is kept from recovering the
 // cluster on its own.
 func AutoRecoveryOff(cr *apiv1.PerconaServerMySQL) bool {
@@ -764,7 +775,9 @@ func configuration(cr *apiv1.PerconaServerMySQL) (map[string]any, error) {
 			return nil, errors.New("spec.orchestrator.configuration: must be a JSON object")
 		}
 		for k, v := range userConfig {
-			if reservedOrchestratorConfigKeys[k] || (post130 && failoverConfigKeys[k]) || (autoRecoveryOff && autoRecoveryConfigKeys[k]) {
+			if hasConfigKey(reservedOrchestratorConfigKeys, k) ||
+				(post130 && hasConfigKey(failoverConfigKeys, k)) ||
+				(autoRecoveryOff && hasConfigKey(autoRecoveryConfigKeys, k)) {
 				continue
 			}
 			config[k] = v
