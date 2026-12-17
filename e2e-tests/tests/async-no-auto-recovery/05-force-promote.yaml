@@ -37,8 +37,5 @@ commands:
           exit 1
       fi
 
-      if [[ $(get_primary_from_label) != "${primary_after}" ]]; then
-          echo "the primary moved away from ${primary_after} on its own"
-          exit 1
-      fi
+      check_primary_label "${primary_after}"
     timeout: 900

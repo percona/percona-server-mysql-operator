@@ -1951,6 +1951,19 @@ get_primary_from_label() {
 	kubectl -n "${NAMESPACE}" get pods -l mysql.percona.com/primary=true -ojsonpath="{.items[0].metadata.name}"
 }
 
+# check_primary_label fails unless the expected pod is the only one with the
+# primary label; get_primary_from_label can't see a second one
+check_primary_label() {
+	local expected=$1
+	local labelled
+
+	labelled=$(kubectl -n "${NAMESPACE}" get pods -l mysql.percona.com/primary=true -o jsonpath='{.items[*].metadata.name}')
+	if [[ ${labelled} != "${expected}" ]]; then
+		echo "primary label is on '${labelled}', expected only ${expected}"
+		return 1
+	fi
+}
+
 # wait_for_primary waits until the primary label sits on the expected pod, or on
 # any pod other than the one named when the expectation is "changed".
 wait_for_primary() {

@@ -31,16 +31,22 @@ commands:
           retry=$((retry + 1))
       done
 
-      if [[ $(get_primary_from_label) != "${primary}" ]]; then
-          echo "the primary moved away from ${primary} although autoRecovery is off"
-          exit 1
-      fi
-
       retry=0
       until [[ $(get_cluster_condition "${cluster}" PrimaryWritable) == "True" ]]; do
           if [[ ${retry} -ge 24 ]]; then
               echo "PrimaryWritable never went back to True"
               kubectl -n "${NAMESPACE}" get ps "${cluster}" -o jsonpath='{.status.conditions}'
+              exit 1
+          fi
+          sleep 5
+          retry=$((retry + 1))
+      done
+
+      # the recreated pod starts without the label, it comes back once the
+      # primary is writable
+      retry=0
+      until check_primary_label "${primary}"; do
+          if [[ ${retry} -ge 12 ]]; then
               exit 1
           fi
           sleep 5
