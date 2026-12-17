@@ -255,6 +255,7 @@ func backupDefaults(spec *apiv1.BackupSpec) {
 	podSpecDefaults(&spec.PiTR.BinlogServer.PodSpec, ImageBinlogServer, corev1.ResourceRequirements{}, "", 30, nil, nil)
 	spec.PiTR.BinlogServer.Size = 1
 	spec.SourcePod = SourcePod
+	spec.SourceRole = apiv1.BackupSourceRolePrimary
 	spec.ServiceAccountName = "some-service-account"
 	spec.BackoffLimit = new(int32(6))
 	spec.Schedule = []apiv1.BackupSchedule{

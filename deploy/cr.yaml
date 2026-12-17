@@ -853,6 +853,7 @@ spec:
 #        rewriteFileSize: ""
 #        sslMode: ""
 #    sourcePod: ps-cluster1-mysql-1
+#    sourceRole: primary
     image: perconalab/percona-server-mysql-operator:main-backup8.4
     imagePullPolicy: Always
 #    imagePullSecrets:

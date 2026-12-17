@@ -594,11 +594,15 @@ func (r *PerconaServerMySQLBackupReconciler) getBackupSource(ctx context.Context
 	log := logf.FromContext(ctx)
 
 	var sourcePod string
-	if cr.Spec.SourcePod != "" {
+	switch {
+	case cr.Spec.SourcePod != "":
 		sourcePod = cr.Spec.SourcePod
-	} else if cluster.Spec.Backup.SourcePod != "" {
+	case cr.Spec.SourceRole != "":
+		// An explicit role in the backup overrides the cluster-level source pod.
+	case cluster.Spec.Backup.SourcePod != "":
 		sourcePod = cluster.Spec.Backup.SourcePod
-	} else if cluster.Spec.MySQL.Size == 1 {
+	}
+	if sourcePod == "" && cluster.Spec.MySQL.Size == 1 {
 		sourcePod = mysql.PodName(cluster, 0)
 	}
 
@@ -625,15 +629,25 @@ func (r *PerconaServerMySQLBackupReconciler) getBackupSource(ctx context.Context
 		return "", errors.Wrap(err, "get topology")
 	}
 
-	var source string
-	if len(top.Replicas) < 1 {
-		source = top.Primary
-		log.Info("no replicas found, using primary as the backup source", "primary", top.Primary)
-	} else {
-		source = top.Replicas[0]
+	role := cr.GetSourceRole(cluster)
+	switch role {
+	case apiv1.BackupSourceRolePrimary:
+		if top.Primary == "" {
+			return "", errors.New("primary not found")
+		}
+		return top.Primary, nil
+	case apiv1.BackupSourceRoleReplica:
+		if len(top.Replicas) < 1 {
+			if top.Primary == "" {
+				return "", errors.New("neither replicas nor primary found")
+			}
+			log.Info("no replicas found, using primary as the backup source", "primary", top.Primary)
+			return top.Primary, nil
+		}
+		return top.Replicas[0], nil
+	default:
+		return "", errors.Errorf("unknown backup source role %q", role)
 	}
-
-	return source, nil
 }
 
 func (r *PerconaServerMySQLBackupReconciler) renewDowntime(
@@ -657,6 +671,14 @@ func (r *PerconaServerMySQLBackupReconciler) renewDowntime(
 	}
 
 	log := logf.FromContext(ctx)
+
+	// Never downtime the primary: orchestrator skips recovery of downtimed
+	// instances, so it would block failover while the backup is running.
+	if instance.MasterKey.Hostname == "" {
+		log.V(1).Info("Backup source is the primary, skipping downtime", "source", backupSource)
+		return nil
+	}
+
 	renewalThreshold := 1 * time.Minute
 
 	if instance.IsDowntimed {

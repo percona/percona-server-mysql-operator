@@ -245,8 +245,9 @@ func TestBackupStatusErrStateDesc(t *testing.T) {
 				func(cluster *apiv1.PerconaServerMySQL) {
 					cluster.Namespace = namespace
 					cluster.Spec.Backup = &apiv1.BackupSpec{
-						Image:   "some-image",
-						Enabled: true,
+						Image:     "some-image",
+						Enabled:   true,
+						SourcePod: "ps-cluster1-mysql-0",
 						Storages: map[string]*apiv1.BackupStorageSpec{
 							cr.Spec.StorageName: {
 								Type: apiv1.BackupStorageGCS,
@@ -261,6 +262,10 @@ func TestBackupStatusErrStateDesc(t *testing.T) {
 				},
 			),
 			obj: []client.Object{
+				&corev1.Pod{
+					Name:      "ps-cluster1-mysql-0",
+					Namespace: cluster.Namespace,
+				},
 				&corev1.Secret{
 					Name:      cluster.InternalSecretName(),
 					Namespace: cluster.Namespace,
@@ -1266,6 +1271,27 @@ func TestGetBackupSource(t *testing.T) {
 			want: "ps-cluster1-mysql-1.ps-cluster1-mysql.test-ns",
 		},
 		{
+			name: "sourceRole in backup overrides sourcePod from cluster",
+			cr: &apiv1.PerconaServerMySQLBackup{
+				Name:      "test-backup",
+				Namespace: "test-ns",
+				Spec: apiv1.PerconaServerMySQLBackupSpec{
+					SourceRole: apiv1.BackupSourceRolePrimary,
+				},
+			},
+			cluster: &apiv1.PerconaServerMySQL{
+				Name:      "ps-cluster1",
+				Namespace: "test-ns",
+				Spec: apiv1.PerconaServerMySQLSpec{
+					MySQL: apiv1.MySQLSpec{
+						PodSpec: apiv1.PodSpec{Size: 1},
+					},
+					Backup: &apiv1.BackupSpec{SourcePod: "ps-cluster1-mysql-1"},
+				},
+			},
+			want: "ps-cluster1-mysql-0.ps-cluster1-mysql.test-ns",
+		},
+		{
 			name: "single node cluster",
 			cr: &apiv1.PerconaServerMySQLBackup{
 				Name:      "test-backup",
@@ -1544,10 +1570,10 @@ func TestRenewDowntime(t *testing.T) {
 		}
 	}
 
-	// instanceJSON renders an orchestrator api/instance/ response with the given
-	// downtime state.
+	// instanceJSON renders an orchestrator api/instance/ response for a replica
+	// with the given downtime state.
 	instanceJSON := func(isDowntimed bool, endTimestamp string) string {
-		return fmt.Sprintf(`{"IsDowntimed":%t,"DowntimeEndTimestamp":%q}`, isDowntimed, endTimestamp)
+		return fmt.Sprintf(`{"MasterKey":{"Hostname":"test-mysql-1","Port":3306},"IsDowntimed":%t,"DowntimeEndTimestamp":%q}`, isDowntimed, endTimestamp)
 	}
 
 	orcTimestamp := func(in time.Duration) string {
@@ -1581,6 +1607,13 @@ func TestRenewDowntime(t *testing.T) {
 			cluster:           asyncWithOrc(),
 			pods:              []client.Object{backupPod, orchestratorPod},
 			wantBeginDowntime: true,
+		},
+		{
+			name:              "primary is never downtimed",
+			instanceResp:      `{"MasterKey":{"Hostname":"","Port":0},"IsDowntimed":false}`,
+			cluster:           asyncWithOrc(),
+			pods:              []client.Object{backupPod, orchestratorPod},
+			wantBeginDowntime: false,
 		},
 		{
 			name:              "downtime far from completion is left untouched",

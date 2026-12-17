@@ -570,8 +570,14 @@ type CABundleSecretSelector struct {
 }
 
 type BackupSpec struct {
-	Enabled                  bool                          `json:"enabled,omitempty"`
-	SourcePod                string                        `json:"sourcePod,omitempty"`
+	Enabled   bool   `json:"enabled,omitempty"`
+	SourcePod string `json:"sourcePod,omitempty"`
+	// SourceRole selects the role of the MySQL instance to take backups from
+	// when sourcePod is not set. Applies to both on-demand and scheduled backups
+	// and can be overridden by spec.sourceRole in PerconaServerMySQLBackup.
+	// Defaults to primary (replica for crVersion < 1.4.0).
+	// +kubebuilder:validation:Enum=primary;replica
+	SourceRole               BackupSourceRole              `json:"sourceRole,omitempty"`
 	Image                    string                        `json:"image,omitempty"`
 	ImagePullSecrets         []corev1.LocalObjectReference `json:"imagePullSecrets,omitempty"`
 	ImagePullPolicy          corev1.PullPolicy             `json:"imagePullPolicy,omitempty"`
