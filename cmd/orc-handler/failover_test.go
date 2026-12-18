@@ -77,6 +77,24 @@ func TestRunFailoverSkipsNonFailoverRecoveries(t *testing.T) {
 	}
 }
 
+// A co-master ring is never built by the operator, but a re-provisioned
+// primary can bootstrap into one. Its recovery promotes the other co-master,
+// so it goes through the gate like a dead primary.
+func TestRunFailoverGatesDeadCoMaster(t *testing.T) {
+	tests := []string{
+		"DeadCoMaster",
+		"DeadCoMasterAndSomeReplicas",
+	}
+
+	for _, failureType := range tests {
+		t.Run(failureType, func(t *testing.T) {
+			err := runFailover(t.Context(), []string{"-failure-type", failureType})
+
+			require.EqualError(t, err, "source flag should not be empty")
+		})
+	}
+}
+
 // A planned takeover synthesizes a DeadMaster recovery on a primary that is
 // alive, frozen and already caught up with, so there is nothing to splice.
 func TestRunFailoverSkipsPlannedTakeovers(t *testing.T) {

@@ -117,9 +117,14 @@ const (
 // ReasonableReplicationLagSeconds.
 const ProblemReplicationLag = "replication_lag"
 
+// masterFailoverAnalyses are the recoveries that make a replica writable in
+// place of a dead primary. The operator never builds co-masters, but a
+// re-provisioned primary can bootstrap into a ring with its replica.
 var masterFailoverAnalyses = map[string]bool{
-	"DeadMaster":                true,
-	"DeadMasterAndSomeReplicas": true,
+	"DeadMaster":                  true,
+	"DeadMasterAndSomeReplicas":   true,
+	"DeadCoMaster":                true,
+	"DeadCoMasterAndSomeReplicas": true,
 }
 
 func IsMasterFailover(analysis string) bool {
