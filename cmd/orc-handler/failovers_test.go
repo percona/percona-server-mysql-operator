@@ -23,9 +23,9 @@ func TestFailovers(t *testing.T) {
 
 	t.Run("lists when each source was first seen", func(t *testing.T) {
 		g := testGate(t)
-		first, _, err := g.markSeen(source, testTimeout, testPolicy)
+		first, _, err := g.markSeen(source, testTimeout, testPolicy, "")
 		require.NoError(t, err)
-		_, _, err = g.markSeen(source, testTimeout, testPolicy)
+		_, _, err = g.markSeen(source, testTimeout, testPolicy, "")
 		require.NoError(t, err)
 
 		got, err := g.failovers()
@@ -40,7 +40,7 @@ func TestFailovers(t *testing.T) {
 
 	t.Run("lists the candidate once an attempt picked one", func(t *testing.T) {
 		g := testGate(t)
-		first, _, err := g.markSeen(source, testTimeout, testPolicy)
+		first, _, err := g.markSeen(source, testTimeout, testPolicy, "")
 		require.NoError(t, err)
 		_, err = g.recordCandidate(source, "cluster1-mysql-2")
 		require.NoError(t, err)
@@ -56,7 +56,7 @@ func TestFailovers(t *testing.T) {
 	t.Run("leaves out a mark gone idle", func(t *testing.T) {
 		g := testGate(t)
 		g.idle = time.Millisecond
-		_, _, err := g.markSeen(source, testTimeout, testPolicy)
+		_, _, err := g.markSeen(source, testTimeout, testPolicy, "")
 		require.NoError(t, err)
 
 		time.Sleep(10 * time.Millisecond)
@@ -81,7 +81,7 @@ func TestFailovers(t *testing.T) {
 
 	t.Run("leaves out a cleared mark", func(t *testing.T) {
 		g := testGate(t)
-		_, _, err := g.markSeen(source, testTimeout, testPolicy)
+		_, _, err := g.markSeen(source, testTimeout, testPolicy, "")
 		require.NoError(t, err)
 		require.NoError(t, g.clearSeen(source))
 
@@ -95,7 +95,7 @@ func TestFailovers(t *testing.T) {
 func TestRecordCandidate(t *testing.T) {
 	t.Run("reports the first and a changed candidate", func(t *testing.T) {
 		g := testGate(t)
-		first, _, err := g.markSeen(source, testTimeout, testPolicy)
+		first, _, err := g.markSeen(source, testTimeout, testPolicy, "")
 		require.NoError(t, err)
 
 		for _, step := range []struct {

@@ -41,6 +41,20 @@ func runFailover(ctx context.Context, args []string) error {
 		return err
 	}
 
+	if *failureType == nonWriteableMaster {
+		if *source == "" {
+			return errors.New("source flag should not be empty")
+		}
+
+		err := checkWritable(ctx, *source)
+		if err != nil {
+			// unacknowledged, the failed recovery would keep orchestrator from
+			// starting a DeadMaster one on this cluster
+			ackRecovery(ctx, *uid)
+		}
+		return err
+	}
+
 	if !orchestrator.IsMasterFailover(*failureType) {
 		log.Info("Recovery does not promote a replica, nothing to apply", "failureType", *failureType)
 		return nil
@@ -96,7 +110,12 @@ func (c *cluster) attempt(ctx context.Context, g *gate, source, target string, t
 		return nil
 	}
 
-	mark, remaining, err := budget(g, source, timeout, policy)
+	sourceUUID, err := c.serverUUID(ctx, source)
+	if err != nil {
+		return err
+	}
+
+	mark, remaining, err := budget(g, source, timeout, policy, sourceUUID)
 	if err != nil {
 		return err
 	}
@@ -105,7 +124,7 @@ func (c *cluster) attempt(ctx context.Context, g *gate, source, target string, t
 	if remaining <= 0 {
 		err = c.timedOut(ctx, g, source, target, mark.timeout, mark.policy)
 	} else {
-		err = c.failover(ctx, g, source, target, mark.first.Add(mark.timeout), mark.policy)
+		err = c.failover(ctx, g, source, target, mark.sourceUUID, mark.first.Add(mark.timeout), mark.policy)
 	}
 	stopSeen()
 
@@ -129,6 +148,23 @@ func (c *cluster) attempt(ctx context.Context, g *gate, source, target string, t
 	}
 
 	return err
+}
+
+// serverUUID returns the server_uuid orchestrator last read from source. While
+// source is unreachable that is still the failed primary's, not that of a pod
+// re-provisioned in its place.
+func (c *cluster) serverUUID(ctx context.Context, source string) (string, error) {
+	orcPod, err := orchestrator.GetReadyPod(ctx, c.client, c.cr)
+	if err != nil {
+		return "", errors.Wrap(err, "get ready orchestrator pod")
+	}
+
+	instance, err := orchestrator.GetInstance(ctx, c.cliCmd, orcPod, source, mysql.DefaultPort)
+	if err != nil {
+		return "", errors.Wrapf(err, "get %s from orchestrator", source)
+	}
+
+	return instance.ServerUUID, nil
 }
 
 // unprotected reports whether the cluster runs without backups. The source's
@@ -245,8 +281,8 @@ func pinnedTimeout(g *gate, source string) time.Duration {
 // budget returns the failover's first-seen mark and what is left of its
 // timeout, measured from the first attempt rather than per attempt; the first
 // attempt's timeout and policy hold for the later ones too
-func budget(g *gate, source string, timeout time.Duration, policy apiv1.FailoverPolicy) (seen, time.Duration, error) {
-	mark, _, err := g.markSeen(source, timeout, policy)
+func budget(g *gate, source string, timeout time.Duration, policy apiv1.FailoverPolicy, sourceUUID string) (seen, time.Duration, error) {
+	mark, _, err := g.markSeen(source, timeout, policy, sourceUUID)
 	if err != nil {
 		return seen{}, 0, err
 	}
@@ -368,7 +404,7 @@ func guardedFailover(ctx context.Context, g *gate, source, uid string, do func(c
 
 // failover recovers the source's stranded transactions onto the candidate by
 // deadline, the end of the failover's budget
-func (c *cluster) failover(ctx context.Context, g *gate, source, target string, deadline time.Time, policy apiv1.FailoverPolicy) error {
+func (c *cluster) failover(ctx context.Context, g *gate, source, target, sourceUUID string, deadline time.Time, policy apiv1.FailoverPolicy) error {
 	log := log.WithName("failover")
 
 	orcPod, candidate, others, err := c.candidateFor(ctx, source, target)
@@ -410,7 +446,12 @@ func (c *cluster) failover(ctx context.Context, g *gate, source, target string, 
 
 	log.Info("Applying missing binary logs", "candidate", candidate.Hostname, "source", source)
 
-	if err := runWorker(ctx, c, source, candidate.Hostname, "-timeout", timeout.String()); err != nil {
+	args := []string{"-timeout", timeout.String()}
+	if sourceUUID != "" {
+		args = append(args, "-source-uuid", sourceUUID)
+	}
+
+	if err := runWorker(ctx, c, source, candidate.Hostname, args...); err != nil {
 		return err
 	}
 
