@@ -431,6 +431,36 @@ func TestWorkerTimeout(t *testing.T) {
 	assert.EqualError(t, err, "the budget ran out 1s ago, before the worker started")
 }
 
+func TestWorkerArgs(t *testing.T) {
+	const uuid = "fcc71086-fadd-11f1-98b4-a8a159366a35"
+
+	tests := map[string]struct {
+		sourceUUID string
+		check      bool
+		want       []string
+	}{
+		"the pinned server_uuid is checked": {
+			sourceUUID: uuid,
+			check:      true,
+			want:       []string{"-timeout", "1m0s", "-source-uuid", uuid},
+		},
+		"a worker that may predate the check is not asked to": {
+			sourceUUID: uuid,
+			want:       []string{"-timeout", "1m0s"},
+		},
+		"no server_uuid was pinned": {
+			check: true,
+			want:  []string{"-timeout", "1m0s"},
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, tt.want, workerArgs(time.Minute, tt.sourceUUID, tt.check))
+		})
+	}
+}
+
 const (
 	deadSource   = "cluster1-mysql-0.cluster1-mysql.ps"
 	bestReplica  = "cluster1-mysql-1.cluster1-mysql.ps"
@@ -640,7 +670,7 @@ func TestClusterFailover(t *testing.T) {
 			}
 			c := testCluster(t, api, pods)
 
-			err := c.failover(t.Context(), testGate(t), deadSource, "", "", time.Now().Add(time.Hour), apiv1.FailoverPolicyAbort)
+			err := c.failover(t.Context(), testGate(t), deadSource, "", "", true, time.Now().Add(time.Hour), apiv1.FailoverPolicyAbort)
 
 			switch {
 			case tt.wantErr != nil:
@@ -660,7 +690,7 @@ func TestClusterFailover(t *testing.T) {
 		api := testOrcAPI()
 		c := testCluster(t, api, clusterPods())
 
-		require.NoError(t, c.failover(t.Context(), testGate(t), deadSource, "", "", time.Now().Add(30*time.Minute), apiv1.FailoverPolicyAbort))
+		require.NoError(t, c.failover(t.Context(), testGate(t), deadSource, "", "", true, time.Now().Add(30*time.Minute), apiv1.FailoverPolicyAbort))
 
 		require.Greater(t, len(api.calls), 1)
 		assert.InDelta(t, 30*time.Minute, workerBudget(t, api.calls[1]), float64(time.Minute))
@@ -671,7 +701,7 @@ func TestClusterFailover(t *testing.T) {
 		pods := slices.DeleteFunc(clusterPods(), func(p *corev1.Pod) bool { return p.Name == "cluster1-mysql-0" })
 		c := testCluster(t, api, pods)
 
-		err := c.failover(t.Context(), testGate(t), deadSource, "", "", time.Now(), apiv1.FailoverPolicyAbort)
+		err := c.failover(t.Context(), testGate(t), deadSource, "", "", true, time.Now(), apiv1.FailoverPolicyAbort)
 
 		require.ErrorIs(t, err, errNoSourcePod)
 		assert.Equal(t, []string{clusterEndpoint}, api.calls)
@@ -792,7 +822,7 @@ func TestClusterAttempt(t *testing.T) {
 		c.cr.Spec.Backup = nil
 		g := testGate(t)
 
-		require.NoError(t, c.attempt(t.Context(), g, deadSource, "", time.Hour, apiv1.FailoverPolicyAbort))
+		require.NoError(t, c.attempt(t.Context(), g, deadSource, "", true, time.Hour, apiv1.FailoverPolicyAbort))
 
 		assert.Empty(t, api.calls)
 		assert.Equal(t, []string{naming.EventFailoverUnprotected}, eventReasons(t, c))
@@ -809,7 +839,7 @@ func TestClusterAttempt(t *testing.T) {
 		require.NoError(t, err)
 		backdateSeen(t, g, deadSource, 2*time.Hour)
 
-		err = c.attempt(t.Context(), g, deadSource, "", time.Hour, apiv1.FailoverPolicyForce)
+		err = c.attempt(t.Context(), g, deadSource, "", true, time.Hour, apiv1.FailoverPolicyForce)
 
 		require.ErrorContains(t, err, "within 1h0m0s")
 		assert.Equal(t, []string{instanceEndpoint}, api.calls)
@@ -823,7 +853,7 @@ func TestClusterAttempt(t *testing.T) {
 		require.NoError(t, err)
 		backdateSeen(t, g, deadSource, 90*time.Minute)
 
-		require.NoError(t, c.attempt(t.Context(), g, deadSource, "", time.Hour, apiv1.FailoverPolicyAbort))
+		require.NoError(t, c.attempt(t.Context(), g, deadSource, "", true, time.Hour, apiv1.FailoverPolicyAbort))
 
 		require.Greater(t, len(api.calls), 2)
 		assert.InDelta(t, 30*time.Minute, workerBudget(t, api.calls[2]), float64(time.Minute))
@@ -835,7 +865,7 @@ func TestClusterAttempt(t *testing.T) {
 		c := testCluster(t, api, clusterPods())
 		g := testGate(t)
 
-		err := c.attempt(t.Context(), g, deadSource, "", time.Hour, apiv1.FailoverPolicyAbort)
+		err := c.attempt(t.Context(), g, deadSource, "", true, time.Hour, apiv1.FailoverPolicyAbort)
 
 		require.True(t, isSourceRecovered(err))
 		_, ok, err := g.firstSeen(deadSource)
@@ -856,7 +886,7 @@ func TestClusterAttempt(t *testing.T) {
 		c := testCluster(t, api, clusterPods())
 		g := testGate(t)
 
-		require.Error(t, c.attempt(t.Context(), g, deadSource, "", time.Hour, apiv1.FailoverPolicyAbort))
+		require.Error(t, c.attempt(t.Context(), g, deadSource, "", true, time.Hour, apiv1.FailoverPolicyAbort))
 
 		mark, ok, err := g.firstSeen(deadSource)
 		require.NoError(t, err)
