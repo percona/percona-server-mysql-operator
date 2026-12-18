@@ -2,6 +2,7 @@ package ps
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -120,12 +121,7 @@ func (r *PerconaServerMySQLReconciler) smartUpdate(ctx context.Context, sts *app
 			return p.Name == last.Name
 		})
 
-		target, err := selectPrimaryCandidate(secondaries)
-		if err != nil {
-			return errors.Wrap(err, "select primary candidate")
-		}
-
-		if err := r.switchOverAndWait(ctx, cr, last, target); err != nil {
+		if err := r.switchOverAndWait(ctx, cr, last, secondaries); err != nil {
 			return errors.Wrap(err, "switchover")
 		}
 	}
@@ -282,20 +278,26 @@ func selectPrimaryCandidate(pods []corev1.Pod) (*corev1.Pod, error) {
 func (r *PerconaServerMySQLReconciler) switchOverAndWait(
 	ctx context.Context,
 	cr *apiv1.PerconaServerMySQL,
-	primary *corev1.Pod, target *corev1.Pod,
+	primary *corev1.Pod, candidates []corev1.Pod,
 ) error {
 	log := logf.FromContext(ctx)
 
-	log.Info("switchover", "current", primary.Name, "target", target.Name)
-
+	var target *corev1.Pod
 	switch {
 	case cr.AppliedIsAsync():
-		err := r.switchOverAsync(ctx, cr, target)
+		var err error
+		target, err = r.switchOverAsync(ctx, cr, primary, candidates)
 		if err != nil {
 			return errors.Wrap(err, "switchover async")
 		}
 	case cr.AppliedIsGR():
-		err := r.switchOverGR(ctx, cr, primary, target)
+		var err error
+		target, err = selectPrimaryCandidate(candidates)
+		if err != nil {
+			return errors.Wrap(err, "select primary candidate")
+		}
+		log.Info("switchover", "current", primary.Name, "target", target.Name)
+		err = r.switchOverGR(ctx, cr, primary, target)
 		if err != nil {
 			if errors.Is(err, errPrimaryNotTheLowest) {
 				log.Info("MySQL version upgrade is in progress. Falling back to failover.")
@@ -345,24 +347,40 @@ func (r *PerconaServerMySQLReconciler) switchOverAndWait(
 func (r *PerconaServerMySQLReconciler) switchOverAsync(
 	ctx context.Context,
 	cr *apiv1.PerconaServerMySQL,
-	target *corev1.Pod,
-) error {
-	orcPod, err := getReadyOrcPod(ctx, r.Client, cr)
+	primary *corev1.Pod,
+	candidates []corev1.Pod,
+) (*corev1.Pod, error) {
+	log := logf.FromContext(ctx)
+
+	orcPod, err := r.orchestratorLeaderPod(ctx, cr)
 	if err != nil {
-		return errors.Wrap(err, "get ready orchestrator pod")
+		return nil, errors.Wrap(err, "get orchestrator raft leader")
 	}
 
 	cluster, err := orchestrator.ResolveCluster(ctx, r.ClientCmd, orcPod, cr.ClusterHint())
 	if err != nil {
-		return errors.Wrap(err, "resolve cluster")
+		return nil, errors.Wrap(err, "resolve cluster")
 	}
 
 	catchUp, err := orchestrator.SwitchoverCatchUp(cr)
 	if err != nil {
-		return errors.Wrap(err, "switchover catch-up")
+		return nil, errors.Wrap(err, "switchover catch-up")
 	}
 
-	log := logf.FromContext(ctx)
+	instances, err := orchestrator.Cluster(ctx, r.ClientCmd, orcPod, cluster)
+	if err != nil {
+		return nil, errors.Wrap(err, "get cluster instances")
+	}
+
+	target, err := asyncSwitchoverTarget(candidates, instances, catchUp)
+	if err != nil {
+		r.Recorder.Eventf(cr, corev1.EventTypeWarning, eventSwitchoverRefused,
+			"Not switching over from %s: %s", primary.Name, err)
+		return nil, err
+	}
+
+	log.Info("switchover", "current", primary.Name, "target", target.Name)
+
 	if err := r.markSwitchover(ctx, cr); err != nil {
 		log.Error(err, "failed to report the switchover")
 	}
@@ -375,10 +393,74 @@ func (r *PerconaServerMySQLReconciler) switchOverAsync(
 
 	err = orchestrator.EnsureNodeIsPrimary(ctx, r.ClientCmd, orcPod, cluster, target.GetName(), mysql.DefaultPort, catchUp)
 	if err != nil {
-		return errors.Wrap(err, "ensure node is primary")
+		r.Recorder.Eventf(cr, corev1.EventTypeWarning, eventSwitchoverFailed,
+			"Switchover from %s to %s failed: %s", primary.Name, target.Name, err)
+		return nil, errors.Wrap(err, "ensure node is primary")
 	}
 
-	return nil
+	return target, nil
+}
+
+const (
+	eventSwitchoverRefused = "SwitchoverRefused"
+	eventSwitchoverFailed  = "SwitchoverFailed"
+)
+
+var errNoFitReplica = errors.New("no replica is fit to take over")
+
+func asyncSwitchoverTarget(candidates []corev1.Pod, instances []*orchestrator.Instance, maxLag time.Duration) (*corev1.Pod, error) {
+	byAlias := make(map[string]*orchestrator.Instance, len(instances))
+	for _, inst := range instances {
+		byAlias[inst.Alias] = inst
+	}
+
+	pods := slices.Clone(candidates)
+	slices.SortFunc(pods, func(a, b corev1.Pod) int { return strings.Compare(a.Name, b.Name) })
+
+	var target *corev1.Pod
+	var targetLag int64
+	reasons := make([]string, 0, len(pods))
+	for i := range pods {
+		pod := &pods[i]
+		inst, ok := byAlias[pod.Name]
+		switch {
+		case !k8s.IsPodReady(*pod):
+			reasons = append(reasons, pod.Name+": pod is not ready")
+			continue
+		case !ok:
+			reasons = append(reasons, pod.Name+": unknown to orchestrator")
+			continue
+		}
+		if reason := inst.SwitchoverUnfitReason(maxLag); reason != "" {
+			reasons = append(reasons, pod.Name+": "+reason)
+			continue
+		}
+		if target == nil || inst.ReplicationLagSeconds.Int64 < targetLag {
+			target, targetLag = pod, inst.ReplicationLagSeconds.Int64
+		}
+	}
+
+	if target == nil {
+		return nil, fmt.Errorf("%w: %s", errNoFitReplica, strings.Join(reasons, "; "))
+	}
+	return target, nil
+}
+
+func (r *PerconaServerMySQLReconciler) orchestratorLeaderPod(ctx context.Context, cr *apiv1.PerconaServerMySQL) (*corev1.Pod, error) {
+	pods, err := k8s.PodsByLabels(ctx, r.Client, orchestrator.MatchLabels(cr), cr.Namespace)
+	if err != nil {
+		return nil, errors.Wrap(err, "get orchestrator pods")
+	}
+	pods = slices.DeleteFunc(pods, func(p corev1.Pod) bool { return !k8s.IsPodReady(p) })
+
+	leader, err := orchestratorRaftLeader(ctx, r.ClientCmd, pods)
+	if err != nil {
+		return nil, err
+	}
+	if leader == nil {
+		return nil, errors.New("no ready orchestrator pod is the raft leader")
+	}
+	return leader, nil
 }
 
 func isErrPrimaryNotTheLowest(err error) bool {
