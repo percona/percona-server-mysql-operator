@@ -2350,6 +2350,29 @@ get_primary_from_group_replication() {
 		| cut -d'.' -f1
 }
 
+# wait_for_succeeded_backups waits until at least one ps-backup in the namespace
+# is Succeeded and prints the names of all Succeeded backups.
+wait_for_succeeded_backups() {
+	local timeout=${1:-400}
+	local waited=0
+	local names
+
+	while [[ ${waited} -lt ${timeout} ]]; do
+		names=$(kubectl -n "${NAMESPACE}" get ps-backup \
+			-o jsonpath='{.items[?(@.status.state=="Succeeded")].metadata.name}')
+		if [[ -n ${names} ]]; then
+			echo "${names}"
+			return 0
+		fi
+		sleep 5
+		waited=$((waited + 5))
+	done
+
+	echo "timed out after ${timeout}s waiting for a Succeeded backup" >&2
+	kubectl -n "${NAMESPACE}" get ps-backup >&2 || true
+	return 1
+}
+
 # check_backup_source_role verifies that the backup was taken from a pod with
 # the expected role (primary or replica) based on the primary pod label.
 check_backup_source_role() {
