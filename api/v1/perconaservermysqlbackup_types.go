@@ -36,10 +36,17 @@ import (
 type PerconaServerMySQLBackupSpec struct {
 	// +kubebuilder:validation:Enum=full;incremental
 	// +kubebuilder:default:=full
-	Type             BackupType              `json:"type,omitempty"`
-	ClusterName      string                  `json:"clusterName"`
-	StorageName      string                  `json:"storageName"`
-	SourcePod        string                  `json:"sourcePod,omitempty"`
+	Type        BackupType `json:"type,omitempty"`
+	ClusterName string     `json:"clusterName"`
+	StorageName string     `json:"storageName"`
+	SourcePod   string     `json:"sourcePod,omitempty"`
+	// SourceRole selects the role of the MySQL instance to take the backup from
+	// when sourcePod is not set. Overrides spec.backup.sourceRole and
+	// spec.backup.sourcePod in the PerconaServerMySQL resource.
+	// Incremental backups always use the instance of the previous backup in their
+	// chain, since LSNs are instance-local; sourceRole does not apply to them.
+	// +kubebuilder:validation:Enum=primary;replica
+	SourceRole       BackupSourceRole        `json:"sourceRole,omitempty"`
 	ContainerOptions *BackupContainerOptions `json:"containerOptions,omitempty"`
 	// +kubebuilder:validation:Minimum=0
 	StartingDeadlineSeconds *int64 `json:"startingDeadlineSeconds,omitempty"`
@@ -82,6 +89,40 @@ const (
 const (
 	ConditionBackupLeaseAcquired = "BackupLeaseAcquired"
 )
+
+// BackupSourceRole is the role of the MySQL instance a backup is taken from.
+type BackupSourceRole string
+
+const (
+	BackupSourceRolePrimary BackupSourceRole = "primary"
+	BackupSourceRoleReplica BackupSourceRole = "replica"
+)
+
+// GetSourceRole returns the role of the MySQL instance the backup should be taken from.
+// The backup's spec.sourceRole takes precedence over the cluster's spec.backup.sourceRole.
+// If neither is set, the default depends on the cluster type:
+//   - async: primary, since replicas can lag behind without bound and produce stale backups
+//     (replica for crVersion < 1.4.0 to keep the previous behavior);
+//   - group replication: replica, since flow control keeps secondaries close to the primary
+//     and the backup does not add load to the primary.
+func (b *PerconaServerMySQLBackup) GetSourceRole(cluster *PerconaServerMySQL) BackupSourceRole {
+	if b.Spec.SourceRole != "" {
+		return b.Spec.SourceRole
+	}
+	if cluster == nil {
+		return BackupSourceRolePrimary
+	}
+	if cluster.Spec.Backup != nil && cluster.Spec.Backup.SourceRole != "" {
+		return cluster.Spec.Backup.SourceRole
+	}
+	if !cluster.AppliedIsAsync() {
+		return BackupSourceRoleReplica
+	}
+	if cluster.Spec.CRVersion != "" && cluster.CompareVersion("1.4.0") < 0 {
+		return BackupSourceRoleReplica
+	}
+	return BackupSourceRolePrimary
+}
 
 func (b *PerconaServerMySQLBackup) IsStartingDeadlineExceeded(cluster *PerconaServerMySQL, now time.Time) bool {
 	if b.Status.State != BackupNew && b.Status.State != BackupStarting {

@@ -129,6 +129,7 @@ func printBackup() error {
 			IncrementalBaseBackupName: new("some-backup"),
 			StorageName:               "minio",
 			SourcePod:                 defaults.SourcePod,
+			SourceRole:                apiv1.BackupSourceRolePrimary,
 			StartingDeadlineSeconds:   new(int64(0)),
 			SuspendedDeadlineSeconds:  new(int64(0)),
 		},

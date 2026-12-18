@@ -2,6 +2,20 @@
 apiVersion: kuttl.dev/v1beta1
 kind: TestAssert
 timeout: 420
+commands:
+  - script: |-
+      set -o errexit
+      set -o xtrace
+
+      source ../../functions
+
+      # Without sourceRole/sourcePod, group replication backups are taken from a replica.
+      # Step 03 only enables the schedule, so wait for a Succeeded backup first.
+      names=$(wait_for_succeeded_backups 400)
+      for name in $names; do
+        check_backup_source_role "$name" replica
+      done
+    timeout: 420
 ---
 kind: PerconaServerMySQLBackup
 apiVersion: ps.percona.com/v1

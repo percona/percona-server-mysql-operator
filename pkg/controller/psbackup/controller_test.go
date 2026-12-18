@@ -245,8 +245,9 @@ func TestBackupStatusErrStateDesc(t *testing.T) {
 				func(cluster *apiv1.PerconaServerMySQL) {
 					cluster.Namespace = namespace
 					cluster.Spec.Backup = &apiv1.BackupSpec{
-						Image:   "some-image",
-						Enabled: true,
+						Image:     "some-image",
+						Enabled:   true,
+						SourcePod: "ps-cluster1-mysql-0",
 						Storages: map[string]*apiv1.BackupStorageSpec{
 							cr.Spec.StorageName: {
 								Type: apiv1.BackupStorageGCS,
@@ -261,6 +262,10 @@ func TestBackupStatusErrStateDesc(t *testing.T) {
 				},
 			),
 			obj: []client.Object{
+				&corev1.Pod{
+					Name:      "ps-cluster1-mysql-0",
+					Namespace: cluster.Namespace,
+				},
 				&corev1.Secret{
 					Name:      cluster.InternalSecretName(),
 					Namespace: cluster.Namespace,
@@ -1266,6 +1271,27 @@ func TestGetBackupSource(t *testing.T) {
 			want: "ps-cluster1-mysql-1.ps-cluster1-mysql.test-ns",
 		},
 		{
+			name: "sourceRole in backup overrides sourcePod from cluster",
+			cr: &apiv1.PerconaServerMySQLBackup{
+				Name:      "test-backup",
+				Namespace: "test-ns",
+				Spec: apiv1.PerconaServerMySQLBackupSpec{
+					SourceRole: apiv1.BackupSourceRolePrimary,
+				},
+			},
+			cluster: &apiv1.PerconaServerMySQL{
+				Name:      "ps-cluster1",
+				Namespace: "test-ns",
+				Spec: apiv1.PerconaServerMySQLSpec{
+					MySQL: apiv1.MySQLSpec{
+						PodSpec: apiv1.PodSpec{Size: 1},
+					},
+					Backup: &apiv1.BackupSpec{SourcePod: "ps-cluster1-mysql-1"},
+				},
+			},
+			want: "ps-cluster1-mysql-0.ps-cluster1-mysql.test-ns",
+		},
+		{
 			name: "single node cluster",
 			cr: &apiv1.PerconaServerMySQLBackup{
 				Name:      "test-backup",
@@ -1345,6 +1371,200 @@ func TestGetBackupSource(t *testing.T) {
 				require.NoError(t, err)
 				assert.Equal(t, tt.want, got)
 			}
+		})
+	}
+}
+
+func TestGetBackupSourceIncrementalChain(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, apiv1.AddToScheme(scheme))
+
+	const ns = "test-ns"
+	source := func(i int) string {
+		return fmt.Sprintf("ps-cluster1-mysql-%d.ps-cluster1-mysql.%s", i, ns)
+	}
+
+	storage := &apiv1.BackupStorageSpec{
+		Type: apiv1.BackupStorageS3,
+		S3:   &apiv1.BackupStorageS3Spec{Bucket: "bucket", CredentialsSecret: "secret"},
+	}
+
+	newCluster := func(size int32) *apiv1.PerconaServerMySQL {
+		return &apiv1.PerconaServerMySQL{
+			Name:      "ps-cluster1",
+			Namespace: ns,
+			Spec: apiv1.PerconaServerMySQLSpec{
+				CRVersion: "1.4.0",
+				MySQL: apiv1.MySQLSpec{
+					ClusterType: apiv1.ClusterTypeAsync,
+					PodSpec:     apiv1.PodSpec{Size: size},
+				},
+				Backup: &apiv1.BackupSpec{
+					Enabled:  true,
+					Storages: map[string]*apiv1.BackupStorageSpec{"s3": storage},
+				},
+			},
+		}
+	}
+
+	fullBackup := func(src string) *apiv1.PerconaServerMySQLBackup {
+		return &apiv1.PerconaServerMySQLBackup{
+			Name:      "base-full",
+			Namespace: ns,
+			Spec: apiv1.PerconaServerMySQLBackupSpec{
+				ClusterName: "ps-cluster1",
+				StorageName: "s3",
+				Type:        apiv1.BackupTypeFull,
+			},
+			Status: apiv1.PerconaServerMySQLBackupStatus{
+				Type:         apiv1.BackupTypeFull,
+				State:        apiv1.BackupSucceeded,
+				Storage:      storage.DeepCopy(),
+				Destination:  "s3://bucket/base-full",
+				BackupSource: src,
+				CompletedAt:  &metav1.Time{Time: time.Now().Add(-2 * time.Hour)},
+			},
+		}
+	}
+
+	incrementalBackup := func(name, src string, completed time.Time) *apiv1.PerconaServerMySQLBackup {
+		return &apiv1.PerconaServerMySQLBackup{
+			Name:      name,
+			Namespace: ns,
+			Annotations: map[string]string{
+				string(naming.AnnotationBaseBackupName): "base-full",
+			},
+			Spec: apiv1.PerconaServerMySQLBackupSpec{
+				ClusterName: "ps-cluster1",
+				StorageName: "s3",
+				Type:        apiv1.BackupTypeIncremental,
+			},
+			Status: apiv1.PerconaServerMySQLBackupStatus{
+				Type:         apiv1.BackupTypeIncremental,
+				State:        apiv1.BackupSucceeded,
+				Storage:      storage.DeepCopy(),
+				Destination:  apiv1.BackupDestination("s3://bucket/base-full.incr/" + name),
+				BackupSource: src,
+				CompletedAt:  &metav1.Time{Time: completed},
+			},
+		}
+	}
+
+	newIncremental := func(mutate func(*apiv1.PerconaServerMySQLBackup)) *apiv1.PerconaServerMySQLBackup {
+		b := &apiv1.PerconaServerMySQLBackup{
+			Name:      "new-incr",
+			Namespace: ns,
+			Spec: apiv1.PerconaServerMySQLBackupSpec{
+				ClusterName: "ps-cluster1",
+				StorageName: "s3",
+				Type:        apiv1.BackupTypeIncremental,
+				SourceRole:  apiv1.BackupSourceRolePrimary,
+			},
+		}
+		if mutate != nil {
+			mutate(b)
+		}
+		return b
+	}
+
+	pods := []client.Object{
+		&corev1.Pod{Name: "ps-cluster1-mysql-0", Namespace: ns},
+		&corev1.Pod{Name: "ps-cluster1-mysql-1", Namespace: ns},
+		&corev1.Pod{Name: "ps-cluster1-mysql-2", Namespace: ns},
+	}
+
+	tests := []struct {
+		name        string
+		cluster     *apiv1.PerconaServerMySQL
+		cr          *apiv1.PerconaServerMySQLBackup
+		chain       []client.Object
+		noPods      bool
+		want        string
+		expectedErr string
+	}{
+		{
+			name:    "uses the source of the base full backup instead of sourceRole",
+			cluster: newCluster(3),
+			cr:      newIncremental(nil),
+			chain:   []client.Object{fullBackup(source(1))},
+			want:    source(1),
+		},
+		{
+			name:    "uses the source of the latest incremental backup in the chain",
+			cluster: newCluster(3),
+			cr:      newIncremental(nil),
+			chain: []client.Object{
+				fullBackup(source(1)),
+				incrementalBackup("incr-1", source(1), time.Now().Add(-time.Hour)),
+				incrementalBackup("incr-2", source(2), time.Now()),
+			},
+			want: source(2),
+		},
+		{
+			name:    "explicit sourcePod matching the chain is accepted",
+			cluster: newCluster(3),
+			cr: newIncremental(func(b *apiv1.PerconaServerMySQLBackup) {
+				b.Spec.SourcePod = "ps-cluster1-mysql-1"
+			}),
+			chain: []client.Object{fullBackup(source(1))},
+			want:  source(1),
+		},
+		{
+			name:    "explicit sourcePod different from the chain is rejected",
+			cluster: newCluster(3),
+			cr: newIncremental(func(b *apiv1.PerconaServerMySQLBackup) {
+				b.Spec.SourcePod = "ps-cluster1-mysql-0"
+			}),
+			chain:       []client.Object{fullBackup(source(1))},
+			expectedErr: "take a new full backup to change the backup source",
+		},
+		{
+			name:        "missing chain source pod is an error",
+			cluster:     newCluster(3),
+			cr:          newIncremental(nil),
+			chain:       []client.Object{fullBackup(source(1))},
+			noPods:      true,
+			expectedErr: "get source pod ps-cluster1-mysql-1 of the incremental backup chain",
+		},
+		{
+			name:    "unknown chain source falls back to regular selection",
+			cluster: newCluster(1),
+			cr:      newIncremental(nil),
+			chain:   []client.Object{fullBackup("")},
+			want:    source(0),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			objs := append([]client.Object{tt.cluster, tt.cr}, tt.chain...)
+			if !tt.noPods {
+				objs = append(objs, pods...)
+			}
+			cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).
+				WithIndex(&apiv1.PerconaServerMySQLBackup{}, "spec.clusterName", func(o client.Object) []string {
+					b, ok := o.(*apiv1.PerconaServerMySQLBackup)
+					if !ok {
+						return nil
+					}
+					return []string{b.Spec.ClusterName}
+				}).Build()
+
+			r := PerconaServerMySQLBackupReconciler{
+				Client:        cl,
+				Scheme:        scheme,
+				ServerVersion: &platform.ServerVersion{Platform: platform.Kubernetes},
+			}
+
+			got, err := r.getBackupSource(t.Context(), tt.cr, tt.cluster)
+			if tt.expectedErr != "" {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tt.expectedErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
 		})
 	}
 }
@@ -1544,10 +1764,10 @@ func TestRenewDowntime(t *testing.T) {
 		}
 	}
 
-	// instanceJSON renders an orchestrator api/instance/ response with the given
-	// downtime state.
+	// instanceJSON renders an orchestrator api/instance/ response for a replica
+	// with the given downtime state.
 	instanceJSON := func(isDowntimed bool, endTimestamp string) string {
-		return fmt.Sprintf(`{"IsDowntimed":%t,"DowntimeEndTimestamp":%q}`, isDowntimed, endTimestamp)
+		return fmt.Sprintf(`{"MasterKey":{"Hostname":"test-mysql-1","Port":3306},"IsDowntimed":%t,"DowntimeEndTimestamp":%q}`, isDowntimed, endTimestamp)
 	}
 
 	orcTimestamp := func(in time.Duration) string {
@@ -1581,6 +1801,13 @@ func TestRenewDowntime(t *testing.T) {
 			cluster:           asyncWithOrc(),
 			pods:              []client.Object{backupPod, orchestratorPod},
 			wantBeginDowntime: true,
+		},
+		{
+			name:              "primary is never downtimed",
+			instanceResp:      `{"MasterKey":{"Hostname":"","Port":0},"IsDowntimed":false}`,
+			cluster:           asyncWithOrc(),
+			pods:              []client.Object{backupPod, orchestratorPod},
+			wantBeginDowntime: false,
 		},
 		{
 			name:              "downtime far from completion is left untouched",
