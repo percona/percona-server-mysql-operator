@@ -3,6 +3,7 @@ package main
 import (
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/percona/percona-server-mysql-operator/pkg/orchestrator"
@@ -68,4 +69,51 @@ func TestSourceHoldsReplicas(t *testing.T) {
 			require.EqualError(t, err, tt.err)
 		})
 	}
+}
+
+// A replica that restarts while its primary's failover is pending can come up
+// as a primary of its own, holding everything the live pods hold but not what
+// was stranded. Only the hook may promote while that failover runs.
+func TestPendingFailover(t *testing.T) {
+	const other = "cluster1-mysql-0.cluster1-mysql.ps-7382"
+
+	t.Run("no failover is pending", func(t *testing.T) {
+		got, err := testGate(t).pendingFailover(source)
+
+		require.NoError(t, err)
+		assert.Empty(t, got)
+	})
+
+	t.Run("the failover of another source is pending", func(t *testing.T) {
+		g := testGate(t)
+		markSeen(t, g, other)
+
+		got, err := g.pendingFailover(source)
+
+		require.NoError(t, err)
+		assert.Equal(t, other, got)
+	})
+
+	// a primary that restarted comes back read-only while its own failover is
+	// timed, and must be made writable again
+	t.Run("the source's own failover does not count", func(t *testing.T) {
+		g := testGate(t)
+		markSeen(t, g, source)
+
+		got, err := g.pendingFailover(source)
+
+		require.NoError(t, err)
+		assert.Empty(t, got)
+	})
+
+	t.Run("a failover gone idle does not count", func(t *testing.T) {
+		g := testGate(t)
+		markSeen(t, g, other)
+		require.NoError(t, backdate(t, g, seenDir, other, 2*seenIdle))
+
+		got, err := g.pendingFailover(source)
+
+		require.NoError(t, err)
+		assert.Empty(t, got)
+	})
 }
