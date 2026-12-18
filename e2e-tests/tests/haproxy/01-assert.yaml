@@ -58,6 +58,10 @@ spec:
           value: "1"
         - name: STARTUP_CHECK_TIMEOUT
           value: "3"
+        - name: CLUSTER_NAME
+          value: haproxy
+        - name: HA_MAX_SLOTS
+          value: "9"
         imagePullPolicy: Always
         livenessProbe:
           exec:
@@ -123,9 +127,13 @@ spec:
         - /opt/percona/haproxy-entrypoint.sh
         env:
         - name: MYSQL_SERVICE
-          value: haproxy-mysql-proxy
+          value: haproxy-mysql
         - name: CLUSTER_TYPE
           value: async
+        - name: CLUSTER_NAME
+          value: haproxy
+        - name: HA_MAX_SLOTS
+          value: "9"
         imagePullPolicy: Always
         name: mysql-monit
         resources: {}

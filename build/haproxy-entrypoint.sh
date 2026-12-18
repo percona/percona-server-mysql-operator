@@ -3,6 +3,28 @@
 set -e
 set -o xtrace
 
+MYSQL_PORT=3306
+MYSQLX_PORT=33060
+MYSQL_ADMIN_PORT=33062
+
+# must be >= max cluster size
+MAX_SLOTS="${HA_MAX_SLOTS}"
+
+path_to_haproxy_cfg='/etc/haproxy/mysql'
+# ordinals of the current peers, written by haproxy_add_mysql_nodes.sh
+path_to_slots="${path_to_haproxy_cfg}/slots"
+
+# haproxy resolvers don't use the resolv.conf search list, so servers need the full name
+DOMAIN=$(awk '/^search/ { print $2; exit }' /etc/resolv.conf)
+
+# fastinter/downinter: confirm a failure and recheck a down server quickly
+SERVER_OPTIONS=${HA_SERVER_OPTIONS:-'inter 2000 fastinter 1000 downinter 2000 rise 1 fall 2 check weight 1'}
+
+send_proxy=''
+if [[ ${IS_PROXY_PROTOCOL} == "yes" ]]; then
+	send_proxy='send-proxy-v2'
+fi
+
 log() {
 	local message=$1
 	local date=$(/usr/bin/date +"%d/%b/%Y:%H:%M:%S.%3N")
@@ -10,34 +32,115 @@ log() {
 	echo "{\"time\":\"${date}\", \"message\": \"${message}\"}"
 }
 
+# init-state is available since haproxy 3.1
+supports_init_state() {
+	local version
+	version=$(haproxy -v | awk '/version/ { print $3; exit }')
+	[ "$(printf '%s\n' 3.1 "${version%%-*}" | sort -V | head -n1)" = 3.1 ]
+}
+
+emit_backend() {
+	local name=$1
+	local port=$2
+	local check_script=$3
+	local extra=$4
+	local tracked=$5
+	local fqdn_suffix="${CLUSTER_NAME}-mysql${DOMAIN:+.${DOMAIN}}"
+
+	# servers tracking another backend mirror its state instead of running their own checks.
+	# the others start down (also when leaving maint) until their first check passes
+	local options="${SERVER_OPTIONS}${INIT_STATE:+ ${INIT_STATE}}"
+	if [ -n "$tracked" ]; then
+		options="${SERVER_OPTIONS// check / }"
+	fi
+
+	# writes must go to a single server even if two pass the primary check
+	local balance=first
+	if [ "$name" = mysql-replicas ]; then
+		balance=roundrobin
+	fi
+
+	cat <<-EOF
+		backend ${name}
+		  mode tcp
+		  option srvtcpka
+		  balance ${balance}
+		  option external-check
+		  external-check command /opt/percona/${check_script}
+		  default-server ${options} resolvers kubernetes init-addr none on-marked-down shutdown-sessions ${extra}
+	EOF
+
+	# one slot per pod ordinal; slots of pods that aren't peers start disabled
+	# (MAINT) until haproxy_add_mysql_nodes.sh flips them to ready
+	local i server disabled
+	for i in $(seq 0 $((MAX_SLOTS - 1))); do
+		server="${CLUSTER_NAME}-mysql-${i}"
+		disabled=' disabled'
+		if [ -f "$path_to_slots" ] && grep -qx "$i" "$path_to_slots"; then
+			disabled=''
+		fi
+		echo "  server ${server} ${server}.${fqdn_suffix}:${port}${disabled}${tracked:+ track ${tracked}/${server}}"
+	done
+}
+
+# both come from the operator (crVersion >= 1.4.0); an older crVersion running these
+# scripts has neither and would get servers that never resolve
+if [ -z "${CLUSTER_NAME}" ] || ! [[ ${MAX_SLOTS} =~ ^[1-9][0-9]*$ ]]; then
+	log "ERROR: CLUSTER_NAME ('${CLUSTER_NAME}') and HA_MAX_SLOTS ('${HA_MAX_SLOTS}') must be set; are the operator and crVersion >= 1.4.0?"
+	exit 1
+fi
+
 echo "${CLUSTER_TYPE}" >/tmp/cluster_type
 
 if [ "$1" = 'haproxy' ]; then
-  if [ ! -f '/etc/haproxy/mysql/haproxy.cfg' ]; then
-    cp /opt/percona/haproxy.cfg /etc/haproxy/mysql
-  fi
+	if [ ! -f '/etc/haproxy/mysql/haproxy.cfg' ]; then
+		cp /opt/percona/haproxy.cfg /etc/haproxy/mysql
+	fi
 
-  custom_conf='/etc/haproxy-custom/haproxy.cfg'
-  if [ -f "$custom_conf" ]; then
-    log "haproxy -c -f $custom_conf -f /etc/haproxy/mysql/haproxy.cfg"
-    haproxy -c -f $custom_conf -f /etc/haproxy/mysql/haproxy.cfg || EC=$?
-    if [ -n "$EC" ]; then
-      log "The custom config $custom_conf is not valid and will be ignored."
-    fi
-  fi
+	INIT_STATE=''
+	if supports_init_state; then
+		INIT_STATE='init-state down'
+	fi
 
-  haproxy_opt='-W -db '
-  if [ -f "$custom_conf" -a -z "$EC" ]; then
-    haproxy_opt+="-f $custom_conf "
-  else
-    haproxy_opt+='-f /opt/percona/haproxy-global.cfg '
-  fi
+	{
+		emit_backend mysql-primary "$MYSQL_PORT" haproxy_check_primary.sh "$send_proxy"
+		emit_backend mysql-replicas "$MYSQL_PORT" haproxy_check_replicas.sh "$send_proxy"
+		emit_backend mysql-x "$MYSQLX_PORT" haproxy_check_primary.sh "$send_proxy" mysql-primary
+		emit_backend mysql-admin "$MYSQL_ADMIN_PORT" haproxy_check_primary.sh '' mysql-primary
+	} >"$path_to_haproxy_cfg/haproxy.cfg"
 
-  haproxy_opt+='-f /etc/haproxy/mysql/haproxy.cfg -p /etc/haproxy/mysql/haproxy.pid -S /etc/haproxy/mysql/haproxy-main.sock'
+	path_to_custom_global_cnf='/etc/haproxy-custom'
+	if [ -f "$path_to_custom_global_cnf/haproxy-global.cfg" ]; then
+		haproxy -c -f "$path_to_custom_global_cnf/haproxy-global.cfg" -f "$path_to_haproxy_cfg/haproxy.cfg"
+	fi
 
-  if [ -f '/etc/haproxy/config/haproxy.cfg' ]; then
-    haproxy_opt="${haproxy_opt} -f /etc/haproxy/config/haproxy.cfg"
-  fi
+	haproxy -c -f /opt/percona/haproxy-global.cfg -f "$path_to_haproxy_cfg/haproxy.cfg"
+
+	custom_conf='/etc/haproxy-custom/haproxy.cfg'
+	if [ -f "$custom_conf" ]; then
+		log "haproxy -c -f $custom_conf -f /etc/haproxy/mysql/haproxy.cfg"
+		haproxy -c -f $custom_conf -f /etc/haproxy/mysql/haproxy.cfg || EC=$?
+		if [ -n "$EC" ]; then
+			log "The custom config $custom_conf is not valid and will be ignored."
+		# haproxy_add_mysql_nodes.sh enables and disables servers through this socket
+		elif ! grep -Eq '^\s*stats socket /etc/haproxy/mysql/haproxy\.sock\s.*\blevel admin\b' "$custom_conf"; then
+			EC=1
+			log "The custom config $custom_conf has no 'stats socket /etc/haproxy/mysql/haproxy.sock ... level admin' and will be ignored."
+		fi
+	fi
+
+	haproxy_opt='-W -db '
+	if [ -f "$custom_conf" -a -z "$EC" ]; then
+		haproxy_opt+="-f $custom_conf "
+	else
+		haproxy_opt+='-f /opt/percona/haproxy-global.cfg '
+	fi
+
+	haproxy_opt+='-f /etc/haproxy/mysql/haproxy.cfg -p /etc/haproxy/mysql/haproxy.pid -S /etc/haproxy/mysql/haproxy-main.sock'
+
+	if [ -f '/etc/haproxy/config/haproxy.cfg' ]; then
+		haproxy_opt="${haproxy_opt} -f /etc/haproxy/config/haproxy.cfg"
+	fi
 fi
 
 DEFAULT_RLIMIT_NOFILE=1048576
