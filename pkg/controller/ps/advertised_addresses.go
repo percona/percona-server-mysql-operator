@@ -192,11 +192,7 @@ func (r *PerconaServerMySQLReconciler) reconcileStaleAdvertisedAddresses(ctx con
 		secondaries := slices.DeleteFunc(slices.Clone(pods), func(p corev1.Pod) bool {
 			return p.Name == pod.Name
 		})
-		target, err := selectPrimaryCandidate(secondaries)
-		if err != nil {
-			return errors.Wrap(err, "select primary candidate")
-		}
-		if err := r.switchOverAndWait(ctx, cr, pod, target); err != nil {
+		if err := r.switchOverAndWait(ctx, cr, pod, secondaries); err != nil {
 			return errors.Wrap(err, "switchover")
 		}
 	}

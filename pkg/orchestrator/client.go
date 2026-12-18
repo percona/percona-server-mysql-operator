@@ -79,6 +79,24 @@ type Instance struct {
 	ExecBinlogCoordinates BinlogCoordinates `json:"ExecBinlogCoordinates"`
 	ExecutedGtidSet       string            `json:"ExecutedGtidSet"`
 	ReplicationLagSeconds sql.NullInt64     `json:"ReplicationLagSeconds"`
+
+	// orchestrator's own spelling
+	ReplicationIOThreadRunning  bool `json:"ReplicationIOThreadRuning"`
+	ReplicationSQLThreadRunning bool `json:"ReplicationSQLThreadRuning"`
+}
+
+func (i *Instance) SwitchoverUnfitReason(maxLag time.Duration) string {
+	switch {
+	case !i.IsLastCheckValid:
+		return "orchestrator cannot reach it"
+	case !i.ReplicationIOThreadRunning || !i.ReplicationSQLThreadRunning:
+		return "replication is not running"
+	case !i.ReplicationLagSeconds.Valid:
+		return "replication lag is unknown"
+	case time.Duration(i.ReplicationLagSeconds.Int64)*time.Second > maxLag:
+		return fmt.Sprintf("replication lag %ds exceeds %s", i.ReplicationLagSeconds.Int64, maxLag)
+	}
+	return ""
 }
 
 const (
@@ -106,6 +124,7 @@ func IsPlannedTakeover(command string) bool {
 
 var (
 	ErrEmptyResponse          = errors.New("empty response")
+	ErrSwitchoverInProgress   = errors.New("an earlier switchover is unresolved")
 	ErrUnableToGetClusterName = errors.New("unable to determine cluster name")
 	ErrUnauthorized           = errors.New("unauthorized")
 	ErrBadConn                = errors.New("bad connection")
@@ -310,6 +329,11 @@ func EnsureNodeIsPrimary(ctx context.Context, cliCmd clientcmd.Client, pod *core
 	if primary.Alias == host {
 		return nil
 	}
+	// An unanswered takeover may still be promoting. Its downtime is the only
+	// sign of it, so we neither start another takeover nor touch read_only.
+	if primary.IsDowntimed && primary.DowntimeReason == DowntimeReasonSwitchover {
+		return errors.Wrapf(ErrSwitchoverInProgress, "%s is downtimed for a switchover", primary.Alias)
+	}
 
 	// Graceful takeover sets the primary read-only while the candidate catches
 	// up. With RecoverNonWriteableMaster enabled, orchestrator treats that as a
@@ -319,7 +343,14 @@ func EnsureNodeIsPrimary(ctx context.Context, cliCmd clientcmd.Client, pod *core
 		DowntimeOwner, DowntimeReasonSwitchover, SwitchoverDowntime(catchUp)); err != nil {
 		return errors.Wrapf(err, "begin downtime on %s", primary.Key.Hostname)
 	}
+	answered := false
 	defer func() {
+		// Without an answer from orchestrator we do not know whether the
+		// takeover still runs. The downtime expires on its own, and until then
+		// orchestrator does not treat the read-only primary as a failure.
+		if !answered {
+			return
+		}
 		endErr := EndDowntime(ctx, cliCmd, pod, primary.Key.Hostname, int(primary.Key.Port))
 		if endErr != nil && err == nil {
 			err = errors.Wrapf(endErr, "end downtime on %s", primary.Key.Hostname)
@@ -329,19 +360,44 @@ func EnsureNodeIsPrimary(ctx context.Context, cliCmd clientcmd.Client, pod *core
 	url := fmt.Sprintf("api/graceful-master-takeover-auto/%s/%s/%d", clusterHint, host, port)
 
 	var res, errb bytes.Buffer
-	err = exec(ctx, cliCmd, pod, url, &res, &errb)
-	if err != nil {
+	if err := exec(ctx, cliCmd, pod, url, &res, &errb); err != nil {
 		return err
 	}
-
-	body := res.Bytes()
 
 	orcResp := new(orcResponse)
-	if err := unmarshalOrcResponse(body, orcResp); err != nil {
+	if err := unmarshalOrcResponse(res.Bytes(), orcResp); err != nil {
 		return err
 	}
+	answered = true
+	takeoverErr := orcResp.Error()
+	if takeoverErr == nil {
+		return nil
+	}
 
-	return orcResp.Error()
+	return errors.Wrap(restoreWritable(ctx, cliCmd, pod, primary, host, port, takeoverErr), "graceful takeover")
+}
+
+func restoreWritable(ctx context.Context, cliCmd clientcmd.Client, pod *corev1.Pod, oldPrimary *Instance, host string, port int, takeoverErr error) error {
+	target, err := RefreshInstance(ctx, cliCmd, pod, host, port)
+	if err != nil {
+		return errors.Wrapf(takeoverErr, "refresh %s after the failed takeover: %v", host, err)
+	}
+	if target.MasterKey.Hostname != oldPrimary.Key.Hostname {
+		return takeoverErr
+	}
+
+	old, err := RefreshInstance(ctx, cliCmd, pod, oldPrimary.Key.Hostname, int(oldPrimary.Key.Port))
+	if err != nil {
+		return errors.Wrapf(takeoverErr, "refresh %s after the failed takeover: %v", oldPrimary.Key.Hostname, err)
+	}
+	if old.MasterKey.Hostname != "" || !old.ReadOnly {
+		return takeoverErr
+	}
+
+	if err := SetWriteable(ctx, cliCmd, pod, old.Key.Hostname, int(old.Key.Port)); err != nil {
+		return errors.Wrapf(takeoverErr, "set %s writable after the failed takeover: %v", old.Key.Hostname, err)
+	}
+	return takeoverErr
 }
 
 func Discover(ctx context.Context, cliCmd clientcmd.Client, pod *corev1.Pod, host string, port int) error {

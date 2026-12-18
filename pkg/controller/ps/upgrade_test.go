@@ -2,6 +2,7 @@ package ps
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -389,9 +390,7 @@ func TestSwitchOverGR(t *testing.T) {
 	primary := &corev1.Pod{
 		Name: mysql.PodName(cr, 0), Namespace: cr.Namespace,
 	}
-	target := &corev1.Pod{
-		Name: mysql.PodName(cr, 1), Namespace: cr.Namespace,
-	}
+	target := new(readyPod(mysql.PodName(cr, 1), cr.Namespace))
 
 	operatorPassword := "test-pass"
 	secret := &corev1.Secret{
@@ -451,6 +450,34 @@ var downtimeResp, _ = json.Marshal(map[string]string{"Code": "OK", "Message": "D
 // leaves the lookups to the cluster hint.
 var allInstancesScript = allInstancesScriptWith([]byte("[]"))
 
+var raftLeaderResp, _ = json.Marshal(orchestrator.RaftStateLeader)
+
+var raftLeaderScript = fakeClientScript{cmd: orcURL("api/raft-state"), stdout: raftLeaderResp}
+
+func fitReplica(alias string) *orchestrator.Instance {
+	return &orchestrator.Instance{
+		Key:                         orchestrator.InstanceKey{Hostname: alias, Port: mysql.DefaultPort},
+		Alias:                       alias,
+		IsLastCheckValid:            true,
+		ReplicationIOThreadRunning:  true,
+		ReplicationSQLThreadRunning: true,
+		ReplicationLagSeconds:       sql.NullInt64{Valid: true},
+	}
+}
+
+func fitClusterResp(aliases ...string) []byte {
+	instances := make([]*orchestrator.Instance, 0, len(aliases))
+	for _, a := range aliases {
+		instances = append(instances, fitReplica(a))
+	}
+	b, _ := json.Marshal(instances)
+	return b
+}
+
+func fitClusterScript(cr *apiv1.PerconaServerMySQL, aliases ...string) fakeClientScript {
+	return fakeClientScript{cmd: orcURL("api/cluster/" + cr.ClusterHint()), stdout: fitClusterResp(aliases...)}
+}
+
 func allInstancesScriptWith(instances []byte) fakeClientScript {
 	return fakeClientScript{cmd: orcURL("api/all-instances"), stdout: instances}
 }
@@ -460,9 +487,7 @@ func TestSwitchOverAsync(t *testing.T) {
 	cr.Spec.MySQL.ClusterType = apiv1.ClusterTypeAsync
 	s := newScheme(t)
 
-	target := &corev1.Pod{
-		Name: mysql.PodName(cr, 1), Namespace: cr.Namespace,
-	}
+	target := new(readyPod(mysql.PodName(cr, 1), cr.Namespace))
 	primary := &corev1.Pod{
 		Name: mysql.PodName(cr, 0), Namespace: cr.Namespace,
 	}
@@ -508,7 +533,9 @@ func TestSwitchOverAsync(t *testing.T) {
 		fc := &fakeClient{
 			disableCheck: false,
 			scripts: []fakeClientScript{
+				raftLeaderScript,
 				allInstancesScript,
+				fitClusterScript(cr, target.Name),
 				{
 					cmd:    orcURL(fmt.Sprintf("api/master/%s", clusterHint)),
 					stdout: clusterPrimaryResp,
@@ -538,9 +565,9 @@ func TestSwitchOverAsync(t *testing.T) {
 			Recorder: new(record.FakeRecorder),
 		}
 
-		err := r.switchOverAsync(t.Context(), cr, target)
+		_, err := r.switchOverAsync(t.Context(), cr, primary, []corev1.Pod{*target})
 		require.NoError(t, err)
-		assert.Equal(t, 5, fc.execCount)
+		assert.Equal(t, 7, fc.execCount)
 	})
 
 	t.Run("no ready orc pods", func(t *testing.T) {
@@ -554,9 +581,9 @@ func TestSwitchOverAsync(t *testing.T) {
 			Recorder: new(record.FakeRecorder),
 		}
 
-		err := r.switchOverAsync(t.Context(), cr, target)
+		_, err := r.switchOverAsync(t.Context(), cr, primary, []corev1.Pod{*target})
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "get ready orchestrator pod")
+		assert.Contains(t, err.Error(), "get orchestrator raft leader")
 	})
 
 	t.Run("target is already primary", func(t *testing.T) {
@@ -571,7 +598,9 @@ func TestSwitchOverAsync(t *testing.T) {
 		fc := &fakeClient{
 			disableCheck: false,
 			scripts: []fakeClientScript{
+				raftLeaderScript,
 				allInstancesScript,
+				fitClusterScript(cr, target.Name),
 				{
 					cmd:    []string{"sh", "-c", fmt.Sprintf(`curl -s -u "%s:$(cat %s/%s)" "localhost:3000/api/master/%s"`, apiv1.UserOrchestrator, orchestrator.CredsMountPath, apiv1.UserOrchestrator, clusterHint)},
 					stdout: alreadyPrimaryResp,
@@ -588,9 +617,9 @@ func TestSwitchOverAsync(t *testing.T) {
 			Recorder: new(record.FakeRecorder),
 		}
 
-		err := r.switchOverAsync(t.Context(), cr, target)
+		_, err := r.switchOverAsync(t.Context(), cr, primary, []corev1.Pod{*target})
 		require.NoError(t, err)
-		assert.Equal(t, 2, fc.execCount) // only ResolveCluster and ClusterPrimary were called
+		assert.Equal(t, 4, fc.execCount) // raft leader, ResolveCluster, cluster instances and ClusterPrimary
 	})
 
 	t.Run("exec fails", func(t *testing.T) {
@@ -599,6 +628,7 @@ func TestSwitchOverAsync(t *testing.T) {
 		fc := &fakeClient{
 			disableCheck: true,
 			scripts: []fakeClientScript{
+				{stdout: raftLeaderResp},
 				{err: fmt.Errorf("connection refused")},
 			},
 		}
@@ -612,9 +642,71 @@ func TestSwitchOverAsync(t *testing.T) {
 			Recorder: new(record.FakeRecorder),
 		}
 
-		err := r.switchOverAsync(t.Context(), cr, target)
+		_, err := r.switchOverAsync(t.Context(), cr, primary, []corev1.Pod{*target})
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "resolve cluster")
+	})
+
+	t.Run("only a raft follower is ready", func(t *testing.T) {
+		followerResp, _ := json.Marshal("Follower")
+		cli := fake.NewClientBuilder().WithScheme(s).WithObjects(makeOrcPod(true)).Build()
+		fc := &fakeClient{disableCheck: true, scripts: []fakeClientScript{{stdout: followerResp}}}
+		r := &PerconaServerMySQLReconciler{Client: cli, Scheme: s, ClientCmd: fc, Recorder: new(record.FakeRecorder)}
+
+		_, err := r.switchOverAsync(t.Context(), cr, primary, []corev1.Pod{*target})
+		require.ErrorContains(t, err, "no ready orchestrator pod is the raft leader")
+		assert.Equal(t, 1, fc.execCount)
+	})
+
+	t.Run("stopped replica is refused before the primary goes read-only", func(t *testing.T) {
+		stopped := fitReplica(target.Name)
+		stopped.ReplicationSQLThreadRunning = false
+		stopped.ReplicationLagSeconds = sql.NullInt64{}
+		clusterResp, _ := json.Marshal([]*orchestrator.Instance{stopped})
+
+		cli := fake.NewClientBuilder().WithScheme(s).WithObjects(makeOrcPod(true)).Build()
+		fc := &fakeClient{
+			disableCheck: true,
+			scripts: []fakeClientScript{
+				{stdout: raftLeaderResp},
+				{stdout: []byte("[]")},
+				{stdout: clusterResp},
+			},
+		}
+		recorder := record.NewFakeRecorder(1)
+		r := &PerconaServerMySQLReconciler{Client: cli, Scheme: s, ClientCmd: fc, Recorder: recorder}
+
+		_, err := r.switchOverAsync(t.Context(), cr, primary, []corev1.Pod{*target})
+		require.ErrorIs(t, err, errNoFitReplica)
+		assert.Equal(t, 3, fc.execCount)
+		require.Len(t, recorder.Events, 1)
+		assert.Contains(t, <-recorder.Events, eventSwitchoverRefused)
+	})
+
+	t.Run("failed takeover is reported", func(t *testing.T) {
+		refused, _ := json.Marshal(map[string]string{"Code": "ERROR", "Message": "Desired replica is lagging"})
+
+		cli := fake.NewClientBuilder().WithScheme(s).WithObjects(makeOrcPod(true)).Build()
+		fc := &fakeClient{
+			disableCheck: true,
+			scripts: []fakeClientScript{
+				{stdout: raftLeaderResp},
+				{stdout: []byte("[]")},
+				{stdout: fitClusterResp(target.Name)},
+				{stdout: clusterPrimaryResp},
+				{stdout: downtimeResp},
+				{stdout: refused},
+				{stdout: clusterPrimaryResp},
+				{stdout: downtimeResp},
+			},
+		}
+		recorder := record.NewFakeRecorder(1)
+		r := &PerconaServerMySQLReconciler{Client: cli, Scheme: s, ClientCmd: fc, Recorder: recorder}
+
+		_, err := r.switchOverAsync(t.Context(), cr, primary, []corev1.Pod{*target})
+		require.ErrorContains(t, err, "Desired replica is lagging")
+		require.Len(t, recorder.Events, 1)
+		assert.Contains(t, <-recorder.Events, eventSwitchoverFailed)
 	})
 }
 
@@ -650,7 +742,7 @@ func TestSwitchOverAndWait(t *testing.T) {
 		cr.Spec.MySQL.ClusterType = apiv1.ClusterTypeGR
 
 		primary := &corev1.Pod{Name: mysql.PodName(cr, 0), Namespace: cr.Namespace}
-		target := &corev1.Pod{Name: mysql.PodName(cr, 1), Namespace: cr.Namespace}
+		target := new(readyPod(mysql.PodName(cr, 1), cr.Namespace))
 
 		cli := fake.NewClientBuilder().WithScheme(s).WithObjects(makeSecret(cr)).Build()
 		fc := &fakeClient{
@@ -661,7 +753,7 @@ func TestSwitchOverAndWait(t *testing.T) {
 		}
 		r := &PerconaServerMySQLReconciler{Client: cli, Scheme: s, ClientCmd: fc}
 
-		err := r.switchOverAndWait(t.Context(), cr, primary, target)
+		err := r.switchOverAndWait(t.Context(), cr, primary, []corev1.Pod{*target})
 		require.NoError(t, err)
 		// Only the switchOverGR call should run; the wait loop and label
 		// reconcile must be skipped on the failover fallback path.
@@ -673,7 +765,7 @@ func TestSwitchOverAndWait(t *testing.T) {
 		cr.Spec.MySQL.ClusterType = apiv1.ClusterTypeAsync
 
 		primary := &corev1.Pod{Name: mysql.PodName(cr, 0), Namespace: cr.Namespace}
-		target := &corev1.Pod{Name: mysql.PodName(cr, 1), Namespace: cr.Namespace}
+		target := new(readyPod(mysql.PodName(cr, 1), cr.Namespace))
 
 		clusterHint := cr.ClusterHint()
 
@@ -693,7 +785,9 @@ func TestSwitchOverAndWait(t *testing.T) {
 		cli := fake.NewClientBuilder().WithScheme(s).WithObjects(makeReadyOrcPod(cr)).Build()
 		fc := &fakeClient{
 			scripts: []fakeClientScript{
+				raftLeaderScript,
 				allInstancesScript,
+				fitClusterScript(cr, target.Name),
 				{
 					cmd:    []string{"sh", "-c", fmt.Sprintf(`curl -s -u "%s:$(cat %s/%s)" "localhost:3000/api/master/%s"`, apiv1.UserOrchestrator, orchestrator.CredsMountPath, apiv1.UserOrchestrator, clusterHint)},
 					stdout: oldPrimaryResp,
@@ -728,10 +822,10 @@ func TestSwitchOverAndWait(t *testing.T) {
 			Recorder: new(record.FakeRecorder),
 		}
 
-		err := r.switchOverAndWait(t.Context(), cr, primary, target)
+		err := r.switchOverAndWait(t.Context(), cr, primary, []corev1.Pod{*target})
 		require.NoError(t, err)
 		// 5 calls for switchOverAsync + 2 calls for getPrimaryHost in the wait loop.
-		assert.Equal(t, 7, fc.execCount)
+		assert.Equal(t, 9, fc.execCount)
 	})
 
 	t.Run("pending switch to GR still uses the async path", func(t *testing.T) {
@@ -743,7 +837,7 @@ func TestSwitchOverAndWait(t *testing.T) {
 		cr.Status.ClusterType = apiv1.ClusterTypeAsync
 
 		primary := &corev1.Pod{Name: mysql.PodName(cr, 0), Namespace: cr.Namespace}
-		target := &corev1.Pod{Name: mysql.PodName(cr, 1), Namespace: cr.Namespace}
+		target := new(readyPod(mysql.PodName(cr, 1), cr.Namespace))
 
 		clusterHint := cr.ClusterHint()
 
@@ -763,7 +857,9 @@ func TestSwitchOverAndWait(t *testing.T) {
 		cli := fake.NewClientBuilder().WithScheme(s).WithObjects(makeReadyOrcPod(cr)).Build()
 		fc := &fakeClient{
 			scripts: []fakeClientScript{
+				raftLeaderScript,
 				allInstancesScript,
+				fitClusterScript(cr, target.Name),
 				{
 					cmd:    []string{"sh", "-c", fmt.Sprintf(`curl -s -u "%s:$(cat %s/%s)" "localhost:3000/api/master/%s"`, apiv1.UserOrchestrator, orchestrator.CredsMountPath, apiv1.UserOrchestrator, clusterHint)},
 					stdout: oldPrimaryResp,
@@ -798,10 +894,10 @@ func TestSwitchOverAndWait(t *testing.T) {
 			Recorder: new(record.FakeRecorder),
 		}
 
-		err := r.switchOverAndWait(t.Context(), cr, primary, target)
+		err := r.switchOverAndWait(t.Context(), cr, primary, []corev1.Pod{*target})
 		require.NoError(t, err)
 		// 5 calls for switchOverAsync + 2 calls for getPrimaryHost in the wait loop.
-		assert.Equal(t, 7, fc.execCount)
+		assert.Equal(t, 9, fc.execCount)
 	})
 
 	t.Run("GR assigns primary label to target", func(t *testing.T) {
@@ -850,7 +946,7 @@ func TestSwitchOverAndWait(t *testing.T) {
 		}
 		r := &PerconaServerMySQLReconciler{Client: cli, Scheme: s, ClientCmd: fc}
 
-		err := r.switchOverAndWait(t.Context(), cr, primary, target)
+		err := r.switchOverAndWait(t.Context(), cr, primary, []corev1.Pod{*target})
 		require.NoError(t, err)
 		// 1 mysqlsh switchover + 1 wait-loop primary query
 		// + 2 topology queries (replicas, primary) for label reconcile.
@@ -872,7 +968,7 @@ func TestSwitchOverAndWait(t *testing.T) {
 		cr.Spec.MySQL.ClusterType = apiv1.ClusterTypeAsync
 
 		primary := &corev1.Pod{Name: mysql.PodName(cr, 0), Namespace: cr.Namespace}
-		target := &corev1.Pod{Name: mysql.PodName(cr, 1), Namespace: cr.Namespace}
+		target := new(readyPod(mysql.PodName(cr, 1), cr.Namespace))
 
 		oldPrimaryResp, _ := json.Marshal(orchestrator.Instance{
 			Key:   orchestrator.InstanceKey{Hostname: primary.Name, Port: mysql.DefaultPort},
@@ -887,7 +983,9 @@ func TestSwitchOverAndWait(t *testing.T) {
 		fc := &fakeClient{
 			disableCheck: true,
 			scripts: []fakeClientScript{
+				{stdout: raftLeaderResp},
 				{stdout: []byte("[]")},
+				{stdout: fitClusterResp(target.Name)},
 				{stdout: oldPrimaryResp},
 				{stdout: downtimeResp},
 				{stdout: takeoverResp},
@@ -908,10 +1006,10 @@ func TestSwitchOverAndWait(t *testing.T) {
 			Recorder: new(record.FakeRecorder),
 		}
 
-		err := r.switchOverAndWait(t.Context(), cr, primary, target)
+		err := r.switchOverAndWait(t.Context(), cr, primary, []corev1.Pod{*target})
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "wait for new primary")
-		assert.Equal(t, 6, fc.execCount)
+		assert.Equal(t, 8, fc.execCount)
 	})
 }
 
@@ -1323,7 +1421,9 @@ func TestSmartUpdateMySQL(t *testing.T) {
 			scripts: []fakeClientScript{
 				allInstancesScript,
 				{stdout: primaryFromOrchestrator(0)},
+				{stdout: raftLeaderResp},
 				allInstancesScript,
+				{stdout: fitClusterResp(mysql.PodName(cr, 1), mysql.PodName(cr, 2))},
 				{stdout: primaryFromOrchestrator(0)},
 				{stdout: downtimeResp},
 				{stdout: primaryFromOrchestrator(1)},

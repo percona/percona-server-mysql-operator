@@ -1982,6 +1982,26 @@ wait_for_primary() {
 	return 1
 }
 
+graceful_takeover() {
+	local cluster=$1
+	local pod=$2
+
+	if [[ $(get_primary_from_label 2>/dev/null) == "${pod}" ]]; then
+		return 0
+	fi
+	kubectl -n "${NAMESPACE}" exec "${cluster}-orc-0" -c orchestrator -- sh -c \
+		"curl -s -u \"orchestrator:\$(cat /etc/orchestrator/orchestrator-users-secret/orchestrator)\" localhost:3000/api/graceful-master-takeover-auto/${cluster}.${NAMESPACE}/${pod}.${cluster}-mysql.${NAMESPACE}/3306" \
+		| jq -e '.Code == "OK"'
+}
+
+move_primary_to() {
+	local cluster=$1
+	local pod=$2
+
+	retry 5 10 graceful_takeover "${cluster}" "${pod}"
+	wait_for_primary "${pod}" 300
+}
+
 get_cluster_condition() {
 	local cluster=$1
 	local type=$2

@@ -1,6 +1,33 @@
 apiVersion: kuttl.dev/v1beta1
 kind: TestAssert
 timeout: 700
+commands:
+  - script: |-
+      set -o errexit
+
+      source ../../functions
+
+      cluster=$(get_cluster_name)
+
+      primary=$(get_primary_from_label)
+      if [[ ${primary} != "${cluster}-mysql-0" && ${primary} != "${cluster}-mysql-1" ]]; then
+          echo "primary is '${primary}' after the scale-down, expected a pod the scale-down keeps"
+          exit 1
+      fi
+
+      if [[ $(get_cluster_condition "${cluster}" PrimaryWritable) != "True" ]]; then
+          kubectl -n "${NAMESPACE}" get ps "${cluster}" -o jsonpath='{.status.conditions}'
+          exit 1
+      fi
+
+      for reason in FailoverWaiting FailoverBlocked FailoverForced FailoverFailed; do
+          if [[ $(count_events "${cluster}" "${reason}") -gt $(cat "${TEMP_DIR}/scale-down-${reason}-before") ]]; then
+              echo "the scale-down caused an unplanned failover: ${reason}"
+              exit 1
+          fi
+      done
+
+      stop_writable_sampler
 ---
 kind: StatefulSet
 apiVersion: apps/v1
