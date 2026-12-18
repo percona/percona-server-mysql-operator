@@ -551,40 +551,37 @@ func choosePrimary(
 	active, writable string,
 	gtids, sources map[string]string,
 ) (string, error) {
+	var primary string
+
 	switch {
 	case active != "":
-		return active, nil
+		primary = active
 	case peers.Len() == 1:
 		return sets.List(peers)[0], nil
 	case writable != "":
 		// only a primary is writable, and the replicas may not have been
 		// repointed to it yet
 		return writable, nil
+	default:
+		// After a full restart the StatefulSet recreates pods in ordinal order, so
+		// the old primary may not exist yet. A peer elected now can be missing its
+		// transactions, and Orchestrator makes a source writable as soon as a
+		// replica follows it. Stand alone instead, and leave rejoining the primary
+		// to the split topology recovery.
+		if source := missingSource(fqdn, gtids, sources); source != "" {
+			log.Printf("Source %s has not come back yet, not following any peer", source)
+			primary = fqdn
+			break
+		}
+
+		var err error
+		if primary, err = electPrimary(ctx, s, fqdn, gtids, sources); err != nil {
+			return "", err
+		}
 	}
 
-	// After a full restart the StatefulSet recreates pods in ordinal order, so
-	// the old primary may not exist yet. A peer elected now can be missing its
-	// transactions, and Orchestrator makes a source writable as soon as a
-	// replica follows it. Stand alone instead, and leave rejoining the primary
-	// to the split topology recovery.
-	if source := missingSource(fqdn, gtids, sources); source != "" {
-		log.Printf("Source %s has not come back yet, not following any peer", source)
-		return fqdn, nil
-	}
-
-	primary, err := electPrimary(ctx, s, fqdn, gtids, sources)
-	if err != nil || primary == fqdn || sources[primary] != fqdn {
-		return primary, err
-	}
-
-	// The elected peer still replicates from us, so we must hold everything
-	// it has. Missing some means our datadir was re-provisioned.
-	lost, err := s.GTIDSubtract(ctx, gtids[primary], gtids[fqdn])
-	if err != nil {
-		return "", errors.Wrapf(err, "compare GTID sets of %s and %s", primary, fqdn)
-	}
-	if lost != "" {
-		return "", errors.Wrapf(errSourceOfPrimary, "%s replicates from this pod and holds %s it lacks", primary, lost)
+	if err := checkLostSource(ctx, s, fqdn, primary, gtids, sources); err != nil {
+		return "", err
 	}
 
 	return primary, nil
@@ -606,6 +603,29 @@ func missingSource(fqdn string, gtids, sources map[string]string) string {
 	}
 
 	return ""
+}
+
+// checkLostSource refuses a primary that would leave a peer replicating from
+// us while it holds transactions we lack: we are the primary, or the primary
+// is that peer and following it closes a ring. Missing some means our datadir
+// was re-provisioned, and a replica still retrying reattaches to it without an
+// error.
+func checkLostSource(ctx context.Context, s gtidSubtractor, fqdn, primary string, gtids, sources map[string]string) error {
+	for _, peer := range sets.List(sets.KeySet(sources)) {
+		if sources[peer] != fqdn || (primary != fqdn && peer != primary) {
+			continue
+		}
+
+		lost, err := s.GTIDSubtract(ctx, gtids[peer], gtids[fqdn])
+		if err != nil {
+			return errors.Wrapf(err, "compare GTID sets of %s and %s", peer, fqdn)
+		}
+		if lost != "" {
+			return errors.Wrapf(errSourceOfPrimary, "%s replicates from this pod and holds %s it lacks", peer, lost)
+		}
+	}
+
+	return nil
 }
 
 // electPrimary picks the peer whose executed GTID set holds every other peer's.

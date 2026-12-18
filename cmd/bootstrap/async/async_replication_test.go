@@ -331,6 +331,7 @@ func TestChoosePrimaryRefusesToFollowOwnReplica(t *testing.T) {
 	}
 
 	tests := map[string]struct {
+		active  string
 		sources map[string]string
 		wantErr error
 	}{
@@ -341,13 +342,19 @@ func TestChoosePrimaryRefusesToFollowOwnReplica(t *testing.T) {
 		"the elected peer was promoted and no longer does": {
 			sources: map[string]string{host2: host0},
 		},
+		// a replica still retrying reattaches to us without an error
+		"a peer reattached to us while another holds what we lack": {
+			active:  host0,
+			sources: map[string]string{host1: host0, host2: host0},
+			wantErr: errSourceOfPrimary,
+		},
 	}
 
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
 			s := &fakeSubtractor{t: t, results: results}
 
-			got, err := choosePrimary(t.Context(), s, host0, peers, "", "", gtids, tt.sources)
+			got, err := choosePrimary(t.Context(), s, host0, peers, tt.active, "", gtids, tt.sources)
 
 			if tt.wantErr != nil {
 				require.ErrorIs(t, err, tt.wantErr)
@@ -387,10 +394,20 @@ func TestChoosePrimary(t *testing.T) {
 			},
 			want: host0,
 		},
+		"a peer actively replicating from us keeps us the primary": {
+			active: host0,
+			results: map[[2]string]string{
+				{executed, executed}: "",
+			},
+			want: host0,
+		},
 		"an actively replicating peer's source outranks a writable peer": {
 			active:   host2,
 			writable: host1,
-			want:     host2,
+			results: map[[2]string]string{
+				{executed, executed}: "",
+			},
+			want: host2,
 		},
 	}
 
