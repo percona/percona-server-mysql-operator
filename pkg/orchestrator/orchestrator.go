@@ -618,8 +618,8 @@ const (
 // which is what keeps an unsafe promotion from happening.
 //
 // checkSourceUUID has the hook pass the failed primary's server_uuid to the
-// failover worker, which only understands it from 1.4.0: mid-upgrade the hook
-// can run a worker on a mysql pod that is not updated yet.
+// failover worker. Below 1.4.0 the orchestrator pods run an orc-handler from
+// the older init image, which refuses the flag.
 func preFailoverProcesses(failover *apiv1.FailoverSpec, checkSourceUUID bool) []string {
 	hook := fmt.Sprintf(
 		"echo 'PreFailoverProcesses:' && %s failover -source {failedHost} -failure-type '{failureType}' -command '{command}' -uid {recoveryUID} -timeout %s -on-timeout %s",

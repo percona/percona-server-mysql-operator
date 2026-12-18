@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"slices"
 	"strings"
 	"testing"
@@ -12,8 +13,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	restclient "k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	apiv1 "github.com/percona/percona-server-mysql-operator/api/v1"
@@ -429,6 +432,86 @@ func TestWorkerTimeout(t *testing.T) {
 
 	_, err = workerTimeout(now.Add(-time.Second), now)
 	assert.EqualError(t, err, "the budget ran out 1s ago, before the worker started")
+}
+
+// workerExec runs the worker the way a mysql pod would, recording each command.
+// An old worker exits on a flag it does not know before it touches anything.
+type workerExec struct {
+	old   bool
+	err   error
+	calls [][]string
+}
+
+func (w *workerExec) Exec(_ context.Context, _ *corev1.Pod, _ string, command []string, _ io.Reader, _, stderr io.Writer, _ bool) error {
+	w.calls = append(w.calls, command)
+
+	if w.old && slices.Contains(command, "-source-uuid") {
+		fmt.Fprintln(stderr, "flag provided but not defined: -source-uuid")
+		fmt.Fprintln(stderr, "Usage of /opt/percona/failover:")
+		return errors.New("command terminated with exit code 2")
+	}
+
+	return w.err
+}
+
+func (w *workerExec) REST() restclient.Interface { return nil }
+func (w *workerExec) Config() *restclient.Config { return nil }
+
+func TestFetchStranded(t *testing.T) {
+	const (
+		candidate = "cluster1-mysql-2.cluster1-mysql.ps-7382"
+		uuid      = "fcc71086-fadd-11f1-98b4-a8a159366a35"
+	)
+	withUUID := []string{failoverBinary, "-source", source, "-timeout", "1m0s", "-source-uuid", uuid}
+	without := []string{failoverBinary, "-source", source, "-timeout", "1m0s"}
+
+	newCluster := func(t *testing.T, exec *workerExec) *cluster {
+		t.Helper()
+
+		scheme := runtime.NewScheme()
+		require.NoError(t, clientgoscheme.AddToScheme(scheme))
+		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "cluster1-mysql-2", Namespace: "ps-7382"}}
+
+		return &cluster{
+			cr:     &apiv1.PerconaServerMySQL{Name: "cluster1", Namespace: "ps-7382"},
+			client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(pod).Build(),
+			cliCmd: exec,
+		}
+	}
+
+	tests := map[string]struct {
+		exec  *workerExec
+		calls [][]string
+		err   string
+	}{
+		"a worker that checks the source": {
+			exec:  &workerExec{},
+			calls: [][]string{withUUID},
+		},
+		"a worker from before the check runs again without it": {
+			exec:  &workerExec{old: true},
+			calls: [][]string{withUUID, without},
+		},
+		"any other failure is not retried": {
+			exec:  &workerExec{err: errors.New("command terminated with exit code 1")},
+			calls: [][]string{withUUID},
+			err: "run [" + strings.Join(withUUID, " ") + "] in pod cluster1-mysql-2, stdout: , stderr: : " +
+				"command terminated with exit code 1",
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			err := fetchStranded(t.Context(), newCluster(t, tt.exec), source, candidate, time.Minute, uuid, true)
+
+			if tt.err != "" {
+				require.EqualError(t, err, tt.err)
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Equal(t, tt.calls, tt.exec.calls)
+		})
+	}
 }
 
 func TestWorkerArgs(t *testing.T) {
