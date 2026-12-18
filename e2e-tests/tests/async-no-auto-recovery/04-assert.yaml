@@ -1,0 +1,35 @@
+apiVersion: kuttl.dev/v1beta1
+kind: TestAssert
+timeout: 120
+commands:
+  - script: |-
+      set -o errexit
+
+      source ../../functions
+
+      cluster=$(get_cluster_name)
+
+      if [[ $(get_cluster_condition "${cluster}" PrimaryWritable) != "False" ]]; then
+          echo "PrimaryWritable is not False"
+          exit 1
+      fi
+
+      reason=$(get_cluster_condition_reason "${cluster}" PrimaryWritable)
+      if [[ ${reason} != "AutoRecoveryDisabled" ]]; then
+          echo "PrimaryWritable reason is '${reason}', expected AutoRecoveryDisabled"
+          exit 1
+      fi
+
+      if [[ -n $(get_cluster_condition "${cluster}" FailoverInProgress) ]]; then
+          echo "FailoverInProgress is set although autoRecovery is off"
+          exit 1
+      fi
+
+      # No failover started, so the hook never ran for one. FailoverWaiting is
+      # the hook's first event; the others come only once its budget is spent.
+      if kubectl -n "${NAMESPACE}" get events --field-selector "involvedObject.name=${cluster}" \
+          -o jsonpath='{range .items[*]}{.reason}{"\n"}{end}' | grep -qE '^(FailoverWaiting|FailoverBlocked|FailoverForced)$'; then
+          kubectl -n "${NAMESPACE}" get events --field-selector "involvedObject.name=${cluster}"
+          echo "a failover ran although autoRecovery is off"
+          exit 1
+      fi

@@ -347,9 +347,9 @@ func (r *PerconaServerMySQLReconciler) switchOverAsync(
 	cr *apiv1.PerconaServerMySQL,
 	target *corev1.Pod,
 ) error {
-	orcPod, err := getReadyOrcPod(ctx, r.Client, cr)
+	orcPod, err := getOrcLeaderPod(ctx, r.Client, r.ClientCmd, cr)
 	if err != nil {
-		return errors.Wrap(err, "get ready orchestrator pod")
+		return errors.Wrap(err, "get orchestrator raft leader")
 	}
 
 	cluster, err := orchestrator.ResolveCluster(ctx, r.ClientCmd, orcPod, cr.ClusterHint())

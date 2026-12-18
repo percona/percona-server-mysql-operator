@@ -49,6 +49,67 @@ func TestHasWritablePrimary(t *testing.T) {
 	}
 }
 
+// Orchestrator clears a read-only primary with replicas, whatever the recovery
+// filters say, so the operator only has to for a single pod.
+func TestPrimaryNeedsWriteable(t *testing.T) {
+	readOnly := orchestrator.Instance{Alias: "cluster1-mysql-0", IsLastCheckValid: true, ReadOnly: true}
+	downtimed := func(reason string) orchestrator.Instance {
+		i := readOnly
+		i.IsDowntimed = true
+		i.DowntimeReason = reason
+		return i
+	}
+
+	tests := map[string]struct {
+		size     int32
+		primary  orchestrator.Instance
+		expected bool
+	}{
+		"read only single pod": {
+			size:     1,
+			primary:  readOnly,
+			expected: true,
+		},
+		"read only with replicas": {
+			size: 3,
+			primary: orchestrator.Instance{
+				Alias: "cluster1-mysql-0", IsLastCheckValid: true, ReadOnly: true,
+				Replicas: []orchestrator.InstanceKey{{Hostname: "cluster1-mysql-1", Port: 3306}},
+			},
+		},
+		"writable single pod": {
+			size:    1,
+			primary: orchestrator.Instance{Alias: "cluster1-mysql-0", IsLastCheckValid: true},
+		},
+		"dead single pod remembered as read only": {
+			size:    1,
+			primary: orchestrator.Instance{Alias: "cluster1-mysql-0", ReadOnly: true},
+		},
+		"single pod downtimed for a switchover": {
+			size:    1,
+			primary: downtimed(orchestrator.DowntimeReasonSwitchover),
+		},
+		"single pod downtimed for a forced promotion": {
+			size:    1,
+			primary: downtimed(orchestrator.DowntimeReasonForcePromote),
+		},
+		"single pod downtimed for a backup": {
+			size:     1,
+			primary:  downtimed("ps-backup-backup1"),
+			expected: true,
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			cr := &apiv1.PerconaServerMySQL{}
+			cr.Spec.MySQL.Size = tt.size
+
+			assert.Equal(t, tt.expected, primaryNeedsWriteable(cr, &tt.primary))
+		})
+	}
+}
+
 func TestSetFailoverConditions(t *testing.T) {
 	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
 	writable := &orchestrator.Instance{Alias: "cluster1-mysql-0", IsLastCheckValid: true}
@@ -148,6 +209,23 @@ func TestSetFailoverConditions(t *testing.T) {
 			existing: []metav1.Condition{aborted},
 			obs:      failoverObservation{primary: writable},
 			want:     want{writable: metav1.ConditionTrue, reason: reasonPrimaryWritable},
+		},
+		"autoRecovery off": {
+			obs:  failoverObservation{primary: dead, autoRecoveryOff: true},
+			want: want{writable: metav1.ConditionFalse, reason: reasonAutoRecoveryDisabled},
+		},
+		"autoRecovery off replaces an abort": {
+			existing: []metav1.Condition{aborted},
+			obs:      failoverObservation{primary: dead, autoRecoveryOff: true},
+			want:     want{writable: metav1.ConditionFalse, reason: reasonAutoRecoveryDisabled},
+		},
+		"autoRecovery off with a writable primary": {
+			obs:  failoverObservation{primary: writable, autoRecoveryOff: true},
+			want: want{writable: metav1.ConditionTrue, reason: reasonPrimaryWritable},
+		},
+		"autoRecovery off during a switchover": {
+			obs:  failoverObservation{primary: switchover, autoRecoveryOff: true},
+			want: want{writable: metav1.ConditionFalse, reason: reasonSwitchover},
 		},
 		"readable timing replaces unknown": {
 			existing: []metav1.Condition{unknown},
