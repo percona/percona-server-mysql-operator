@@ -85,10 +85,6 @@ type Instance struct {
 	ReplicationSQLThreadRunning bool `json:"ReplicationSQLThreadRuning"`
 }
 
-// SwitchoverUnfitReason says why a graceful takeover to this replica would
-// leave the primary read-only, or returns "" when it is fit. Orchestrator's
-// own check reads Seconds_Behind_Source, which is NULL on a stopped replica and
-// passes as no lag, so we check the heartbeat lag and the threads ourselves.
 func (i *Instance) SwitchoverUnfitReason(maxLag time.Duration) string {
 	switch {
 	case !i.IsLastCheckValid:
@@ -128,6 +124,7 @@ func IsPlannedTakeover(command string) bool {
 
 var (
 	ErrEmptyResponse          = errors.New("empty response")
+	ErrSwitchoverInProgress   = errors.New("an earlier switchover is unresolved")
 	ErrUnableToGetClusterName = errors.New("unable to determine cluster name")
 	ErrUnauthorized           = errors.New("unauthorized")
 	ErrBadConn                = errors.New("bad connection")
@@ -332,6 +329,11 @@ func EnsureNodeIsPrimary(ctx context.Context, cliCmd clientcmd.Client, pod *core
 	if primary.Alias == host {
 		return nil
 	}
+	// An unanswered takeover may still be promoting. Its downtime is the only
+	// sign of it, so we neither start another takeover nor touch read_only.
+	if primary.IsDowntimed && primary.DowntimeReason == DowntimeReasonSwitchover {
+		return errors.Wrapf(ErrSwitchoverInProgress, "%s is downtimed for a switchover", primary.Alias)
+	}
 
 	// Graceful takeover sets the primary read-only while the candidate catches
 	// up. With RecoverNonWriteableMaster enabled, orchestrator treats that as a
@@ -375,10 +377,6 @@ func EnsureNodeIsPrimary(ctx context.Context, cliCmd clientcmd.Client, pod *core
 	return errors.Wrap(restoreWritable(ctx, cliCmd, pod, primary, host, port, takeoverErr), "graceful takeover")
 }
 
-// restoreWritable makes the old primary writable again only when the takeover
-// failed before promotion, the one case where orchestrator leaves it read-only.
-// Orchestrator also reports errors that happen after the target was promoted,
-// so we require the target to still replicate from the old primary.
 func restoreWritable(ctx context.Context, cliCmd clientcmd.Client, pod *corev1.Pod, oldPrimary *Instance, host string, port int, takeoverErr error) error {
 	target, err := RefreshInstance(ctx, cliCmd, pod, host, port)
 	if err != nil {

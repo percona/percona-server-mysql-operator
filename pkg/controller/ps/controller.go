@@ -1169,7 +1169,7 @@ func (r *PerconaServerMySQLReconciler) reconcileDatabase(ctx context.Context, cr
 	}
 
 	stsCR := cr
-	if cr.AppliedIsAsync() {
+	if cr.AppliedIsAsync() && cr.OrchestratorEnabled() {
 		replicas, err := r.mysqlReplicas(ctx, cr, mysql.Name(cr))
 		if err != nil {
 			return errors.Wrap(err, "mysql replicas")
@@ -1699,7 +1699,7 @@ func (r *PerconaServerMySQLReconciler) reconcileReplication(ctx context.Context,
 	}
 
 	// orchestrator doesn't attempt to recover from NonWriteableMaster if there's only 1 MySQL pod
-	if cr.MySQLSpec().Size == 1 && primary.ReadOnly {
+	if cr.MySQLSpec().Size == 1 && primary.ReadOnly && !isSwitchover(primary) {
 		if err := orchestrator.SetWriteable(ctx, r.ClientCmd, pod, primary.Key.Hostname, int(primary.Key.Port)); err != nil {
 			return errors.Wrapf(err, "set %s writeable", primary.Key.Hostname)
 		}

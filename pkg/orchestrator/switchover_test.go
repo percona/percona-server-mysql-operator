@@ -98,6 +98,7 @@ func TestEnsureNodeIsPrimary(t *testing.T) {
 		ok                  = `{"Code":"OK","Message":"ok"}`
 		refused             = `{"Code":"ERROR","Message":"Desired replica mysql-0 is lagging"}`
 		failedAfterPromoted = `{"Code":"ERROR","Message":"ChangeMasterTo failed on mysql-2"}`
+		inSwitchover        = `{"Key":{"Hostname":"mysql-2","Port":3306},"InstanceAlias":"mysql-2","ReadOnly":true,"IsDowntimed":true,"DowntimeOwner":"percona-server-mysql-operator","DowntimeReason":"graceful-switchover"}`
 	)
 
 	tests := map[string]struct {
@@ -124,6 +125,19 @@ func TestEnsureNodeIsPrimary(t *testing.T) {
 			},
 			wantErr:   ErrEmptyResponse,
 			wantCalls: []string{"master/", "begin-downtime/", "graceful-master-takeover-auto"},
+		},
+		"unresolved switchover blocks another takeover": {
+			answers: map[string][]string{
+				"master/":                       {inSwitchover},
+				"begin-downtime/":               {ok},
+				"graceful-master-takeover-auto": {refused},
+				"refresh/":                      {ok, ok},
+				"instance/":                     {targetReplicating, inSwitchover},
+				"set-writeable/":                {ok},
+				"end-downtime/":                 {ok},
+			},
+			wantErr:   ErrSwitchoverInProgress,
+			wantCalls: []string{"master/"},
 		},
 		"failed call keeps the downtime": {
 			answers: map[string][]string{

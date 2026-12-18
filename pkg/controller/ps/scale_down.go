@@ -20,9 +20,6 @@ import (
 
 const eventScaleDownWaiting = "ScaleDownWaiting"
 
-// mysqlReplicas returns the replica count to render for the MySQL StatefulSet.
-// A scale-down that removes the primary keeps the current count until the
-// primary has moved to a pod the scale-down keeps.
 func (r *PerconaServerMySQLReconciler) mysqlReplicas(ctx context.Context, cr *apiv1.PerconaServerMySQL, stsName string) (int32, error) {
 	size := cr.MySQLSpec().Size
 

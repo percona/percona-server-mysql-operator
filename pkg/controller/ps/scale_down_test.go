@@ -287,10 +287,16 @@ func TestMySQLReplicas(t *testing.T) {
 
 func TestReconcileDatabaseScaleDown(t *testing.T) {
 	tests := map[string]struct {
-		clusterType  apiv1.ClusterType
-		wantReplicas int32
-		wantEvent    bool
+		clusterType          apiv1.ClusterType
+		orchestratorDisabled bool
+		wantReplicas         int32
+		wantEvent            bool
 	}{
+		"async without orchestrator shrinks": {
+			clusterType:          apiv1.ClusterTypeAsync,
+			orchestratorDisabled: true,
+			wantReplicas:         2,
+		},
 		"async primary unknown keeps the current size": {
 			clusterType:  apiv1.ClusterTypeAsync,
 			wantReplicas: 3,
@@ -308,6 +314,10 @@ func TestReconcileDatabaseScaleDown(t *testing.T) {
 			cr.Spec.MySQL.ClusterType = tc.clusterType
 			cr.Spec.MySQL.Size = 2
 			cr.Status.MySQL.Size = 3
+			if tc.orchestratorDisabled {
+				cr.Spec.Orchestrator.Enabled = false
+				cr.Spec.Unsafe.Orchestrator = true
+			}
 			cr.Spec.InitContainer.Image = "init-image"
 			withDataVolume(cr, "2Gi")
 
