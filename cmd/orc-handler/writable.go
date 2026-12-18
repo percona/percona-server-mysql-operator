@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"fmt"
+	"maps"
+	"slices"
 
 	"github.com/pkg/errors"
 	corev1 "k8s.io/api/core/v1"
@@ -20,6 +22,22 @@ const nonWriteableMaster = "NoWriteableMasterStructureWarning"
 // empty datadir is read-only too, and replicas still retrying reattach to it
 // without an error.
 func checkWritable(ctx context.Context, source string) error {
+	g := newGate()
+
+	pending, err := g.pendingFailover(source)
+	if err != nil {
+		return err
+	}
+	if pending != "" {
+		if notifyErr := notify(ctx, g, source, corev1.EventTypeWarning, naming.EventFailoverBlocked,
+			"Refusing to make %s writable while the failover of %s is pending: it may lack the transactions stranded there.",
+			source, pending); notifyErr != nil {
+			log.Error(notifyErr, "failed to record the refused writable event", "source", source)
+		}
+
+		return errors.Errorf("refuse to make %s writable: the failover of %s is pending", source, pending)
+	}
+
 	c, orcPod, err := connectOrchestrator(ctx)
 	if err != nil {
 		return err
@@ -31,7 +49,7 @@ func checkWritable(ctx context.Context, source string) error {
 	}
 
 	if err := sourceHoldsReplicas(instances, source); err != nil {
-		if notifyErr := notify(ctx, newGate(), source, corev1.EventTypeWarning, naming.EventFailoverBlocked,
+		if notifyErr := notify(ctx, g, source, corev1.EventTypeWarning, naming.EventFailoverBlocked,
 			"Refusing to make %s writable: %s. Its data was likely lost, so it must not become the primary.",
 			source, err); notifyErr != nil {
 			log.Error(notifyErr, "failed to record the refused writable event", "source", source)
@@ -73,4 +91,23 @@ func sourceHoldsReplicas(instances []*orchestrator.Instance, source string) erro
 	}
 
 	return nil
+}
+
+// pendingFailover returns another source whose failover the hook is still
+// timing, empty if there is none. While one is pending, only the hook may
+// promote: a replica that restarted meanwhile can come up as a primary of its
+// own, holding everything the live pods hold but not what was stranded.
+func (g *gate) pendingFailover(source string) (string, error) {
+	timed, err := g.failovers()
+	if err != nil {
+		return "", err
+	}
+
+	for _, other := range slices.Sorted(maps.Keys(timed)) {
+		if other != source {
+			return other, nil
+		}
+	}
+
+	return "", nil
 }
