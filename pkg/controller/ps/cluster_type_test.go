@@ -1,7 +1,9 @@
 package ps
 
 import (
+	"fmt"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -10,6 +12,8 @@ import (
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/tools/record"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
@@ -45,6 +49,7 @@ func mysqlStsWithClusterType(cr *apiv1.PerconaServerMySQL, clusterType apiv1.Clu
 		Name:      mysql.Name(cr),
 		Namespace: cr.Namespace,
 		Spec: appsv1.StatefulSetSpec{
+			Replicas: new(cr.MySQLSpec().Size),
 			Template: corev1.PodTemplateSpec{
 				Spec: corev1.PodSpec{
 					Containers: []corev1.Container{
@@ -165,30 +170,63 @@ func TestReconcileClusterTypeChange(t *testing.T) {
 			"the MySQL StatefulSet must not be torn down while the cluster is paused")
 	})
 
-	t.Run("records the new type once the switch completes", func(t *testing.T) {
+	t.Run("waits for missing MySQL pods before fencing writes", func(t *testing.T) {
 		cr := clusterTypeCR("cluster1", "ns", apiv1.ClusterTypeGR)
 		cr.Status.ClusterType = apiv1.ClusterTypeAsync
 		cr.Status.State = apiv1.StateReady
-		cr.Spec.Orchestrator.Enabled = false
 		sts := mysqlStsWithClusterType(cr, apiv1.ClusterTypeAsync)
+		cli := fake.NewClientBuilder().WithScheme(newScheme(t)).
+			WithObjects(cr, sts, mysqlPod(cr, 0, true), mysqlPod(cr, 2, true)).WithStatusSubresource(cr).Build()
+		r := &PerconaServerMySQLReconciler{Client: cli}
+
+		require.NoError(t, r.reconcileClusterTypeChange(t.Context(), cr))
+		assert.Equal(t, apiv1.ClusterTypeAsync, cr.Status.ClusterType)
+		require.NoError(t, cli.Get(t.Context(), client.ObjectKeyFromObject(sts), &appsv1.StatefulSet{}))
+	})
+
+	t.Run("a smaller GR target cannot hide a missing async member", func(t *testing.T) {
+		cr := clusterTypeCR("cluster1", "ns", apiv1.ClusterTypeGR)
+		cr.Status.ClusterType = apiv1.ClusterTypeAsync
+		cr.Status.State = apiv1.StateReady
+		sts := mysqlStsWithClusterType(cr, apiv1.ClusterTypeAsync)
+		sts.Spec.Replicas = new(int32(4))
+		cli := fake.NewClientBuilder().WithScheme(newScheme(t)).
+			WithObjects(cr, sts, mysqlPod(cr, 0, true), mysqlPod(cr, 1, true), mysqlPod(cr, 2, true)).
+			WithStatusSubresource(cr).Build()
+		r := &PerconaServerMySQLReconciler{Client: cli}
+
+		require.NoError(t, r.reconcileClusterTypeChange(t.Context(), cr))
+		require.Equal(t, apiv1.ClusterTypeAsync, cr.Status.ClusterType)
+		require.NoError(t, cli.Get(t.Context(), client.ObjectKeyFromObject(sts), &appsv1.StatefulSet{}))
+	})
+
+	t.Run("switches two async members to three GR members without waiting for a third async pod", func(t *testing.T) {
+		cr := clusterTypeCR("cluster1", "ns", apiv1.ClusterTypeGR)
+		cr.Status.ClusterType = apiv1.ClusterTypeAsync
+		cr.Status.State = apiv1.StateReady
+		sts := mysqlStsWithClusterType(cr, apiv1.ClusterTypeAsync)
+		sts.Spec.Replicas = new(int32(2))
 		secret := &corev1.Secret{
 			Name:      cr.InternalSecretName(),
 			Namespace: cr.Namespace,
 			Data:      map[string][]byte{string(apiv1.UserOperator): []byte("pass")},
 		}
-
 		cli := fake.NewClientBuilder().WithScheme(newScheme(t)).
-			WithObjects(cr, sts, secret).WithStatusSubresource(cr).Build()
-		r := &PerconaServerMySQLReconciler{Client: cli}
+			WithObjects(cr, sts, secret, mysqlPod(cr, 0, true), mysqlPod(cr, 1, true)).WithStatusSubresource(cr).Build()
+		fc := &fakeClient{disableCheck: true, scripts: []fakeClientScript{
+			{}, {}, // Fence both async members.
+			{stdout: []byte("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa:1-10\n")}, {stdout: []byte("1\n")},
+			{stdout: []byte("1\n")}, {stdout: []byte("1\n")}, // Both remain read-only.
+			{}, // Primary has no replication channel.
+			{stdout: []byte("conn_state\tapplier_state\thost\nON\tON\tmysql-0\n")}, {}, {}, // Stop and reset the replica.
+		}}
+		r := &PerconaServerMySQLReconciler{Client: cli, ClientCmd: fc}
 
 		require.NoError(t, r.reconcileClusterTypeChange(t.Context(), cr))
-
-		stored := new(apiv1.PerconaServerMySQL)
-		require.NoError(t, cli.Get(t.Context(), client.ObjectKeyFromObject(cr), stored))
-		assert.Equal(t, apiv1.ClusterTypeGR, stored.Status.ClusterType)
-
-		err := cli.Get(t.Context(), client.ObjectKeyFromObject(sts), &appsv1.StatefulSet{})
-		assert.True(t, k8serrors.IsNotFound(err), "the MySQL StatefulSet must be recreated for the new type")
+		require.Equal(t, apiv1.ClusterTypeGR, cr.Status.ClusterType)
+		require.Equal(t, int32(3), cr.MySQLSpec().Size)
+		require.Equal(t, len(fc.scripts), fc.execCount)
+		require.True(t, k8serrors.IsNotFound(cli.Get(t.Context(), client.ObjectKeyFromObject(sts), &appsv1.StatefulSet{})))
 	})
 
 	t.Run("removes orchestrator before tearing down async replication", func(t *testing.T) {
@@ -224,27 +262,100 @@ func TestReconcileClusterTypeChange(t *testing.T) {
 			"the in-progress marker keeps Orchestrator from being recreated while waiting")
 	})
 
-	t.Run("tears down async replication once orchestrator pods are gone", func(t *testing.T) {
+	t.Run("requeues until all executed GTID sets match before resetting any replica", func(t *testing.T) {
 		cr := clusterTypeCR("cluster1", "ns", apiv1.ClusterTypeGR)
 		cr.Status.ClusterType = apiv1.ClusterTypeAsync
 		cr.Status.State = apiv1.StateReady
-		cr.Spec.Orchestrator.Enabled = false
 		sts := mysqlStsWithClusterType(cr, apiv1.ClusterTypeAsync)
 		secret := &corev1.Secret{
 			Name:      cr.InternalSecretName(),
 			Namespace: cr.Namespace,
 			Data:      map[string][]byte{string(apiv1.UserOperator): []byte("pass")},
 		}
-
+		cr.Spec.MySQL.VolumeSpec = &apiv1.VolumeSpec{EmptyDir: &corev1.EmptyDirVolumeSource{}}
+		objects := []client.Object{cr, sts, secret}
+		var hosts []string
+		var fence []fakeClientScript
+		for i := range 3 {
+			pod := mysqlPod(cr, i, true)
+			objects = append(objects, pod)
+			hosts = append(hosts, mysql.PodFQDN(cr, pod))
+			fence = append(fence, fakeClientScript{cmd: mysqlCmd("pass", hosts[i], "SET GLOBAL super_read_only=ON")})
+		}
 		cli := fake.NewClientBuilder().WithScheme(newScheme(t)).
-			WithObjects(cr, sts, secret).WithStatusSubresource(cr).Build()
+			WithObjects(objects...).WithStatusSubresource(cr).Build()
 		r := &PerconaServerMySQLReconciler{Client: cli}
 
-		require.NoError(t, r.reconcileClusterTypeChange(t.Context(), cr))
+		// mysql-1 has committed a transaction that mysql-0 hasn't applied.
+		const uuid = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+		const behind = uuid + ":1-9"
+		const caughtUp = uuid + ":1-10"
+		check := func(set string, matches ...string) *fakeClient {
+			fc := &fakeClient{}
+			fc.scripts = append(fc.scripts, fence...)
+			cmd := mysqlCmd("pass", hosts[0], "")
+			cmd = append(cmd[:len(cmd)-2], "--skip-column-names", "--raw", "-e", "SELECT @@GLOBAL.gtid_executed")
+			fc.scripts = append(fc.scripts, fakeClientScript{cmd: cmd, stdout: []byte(set + "\n")})
+			for i, match := range matches {
+				query := fmt.Sprintf("SET @ref = X'%x'; SELECT GTID_SUBSET(@ref, @@GLOBAL.gtid_executed) AND GTID_SUBSET(@@GLOBAL.gtid_executed, @ref)", set)
+				cmd := mysqlCmd("pass", hosts[i+1], "")
+				cmd = append(cmd[:len(cmd)-2], "--skip-column-names", "-e", query)
+				fc.scripts = append(fc.scripts, fakeClientScript{cmd: cmd, stdout: []byte(match + "\n")})
+			}
+			return fc
+		}
 
-		stored := new(apiv1.PerconaServerMySQL)
-		require.NoError(t, cli.Get(t.Context(), client.ObjectKeyFromObject(cr), stored))
-		assert.Equal(t, apiv1.ClusterTypeGR, stored.Status.ClusterType)
+		fc := check(behind, "0")
+		r.ClientCmd = fc
+		r.Recorder = record.NewFakeRecorder(10)
+		result, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(cr)})
+		require.NoError(t, err)
+		require.Equal(t, 5*time.Second, result.RequeueAfter)
+		require.Equal(t, len(fc.scripts), fc.execCount)
+		require.NoError(t, cli.Get(t.Context(), client.ObjectKeyFromObject(sts), &appsv1.StatefulSet{}))
+		require.NoError(t, cli.Get(t.Context(), client.ObjectKeyFromObject(cr), cr))
+		require.Equal(t, apiv1.ClusterTypeAsync, cr.Status.ClusterType)
+		require.True(t, meta.IsStatusConditionTrue(cr.Status.Conditions, apiv1.ConditionClusterTypeSwitchInProgress))
+
+		// The last replica still lags. No STOP or RESET may run even on mysql-0.
+		fc = check(caughtUp, "1", "0")
+		r.ClientCmd = fc
+		cr.Status.State = apiv1.StateInitializing
+		require.NoError(t, r.reconcileClusterTypeChange(t.Context(), cr))
+		require.Equal(t, len(fc.scripts), fc.execCount)
+		require.Equal(t, apiv1.ClusterTypeAsync, cr.Status.ClusterType)
+
+		checkReadOnly := func(values ...string) *fakeClient {
+			fc := check(caughtUp, "1", "1")
+			for i, value := range values {
+				cmd := mysqlCmd("pass", hosts[i], "")
+				cmd = append(cmd[:len(cmd)-2], "--skip-column-names", "-e", "SELECT @@GLOBAL.super_read_only")
+				fc.scripts = append(fc.scripts, fakeClientScript{cmd: cmd, stdout: []byte(value + "\n")})
+			}
+			return fc
+		}
+
+		// GTIDs match, but mysql-1 restarted and is writable again.
+		fc = checkReadOnly("1", "0")
+		r.ClientCmd = fc
+		require.NoError(t, r.reconcileClusterTypeChange(t.Context(), cr))
+		require.Equal(t, len(fc.scripts), fc.execCount)
+		require.Equal(t, apiv1.ClusterTypeAsync, cr.Status.ClusterType)
+		require.NoError(t, cli.Get(t.Context(), client.ObjectKeyFromObject(sts), &appsv1.StatefulSet{}))
+
+		fc = checkReadOnly("1", "1", "1")
+		fc.disableCheck = true
+		replica := fakeClientScript{stdout: []byte("conn_state\tapplier_state\thost\nON\tON\tmysql-1\n")}
+		// Each replica needs a status query, STOP, RESET. The primary has no channel.
+		fc.scripts = append(fc.scripts, replica, fakeClientScript{}, fakeClientScript{}, fakeClientScript{},
+			replica, fakeClientScript{}, fakeClientScript{})
+		r.ClientCmd = fc
+		require.NoError(t, r.reconcileClusterTypeChange(t.Context(), cr))
+		require.Equal(t, len(fc.scripts), fc.execCount)
+		require.NoError(t, cli.Get(t.Context(), client.ObjectKeyFromObject(cr), cr))
+		assert.Equal(t, apiv1.ClusterTypeGR, cr.Status.ClusterType)
+		err = cli.Get(t.Context(), client.ObjectKeyFromObject(sts), &appsv1.StatefulSet{})
+		assert.True(t, k8serrors.IsNotFound(err))
 	})
 
 	t.Run("keeps the switch pending when the teardown fails", func(t *testing.T) {
@@ -272,7 +383,7 @@ func TestReconcileClusterTypeChange(t *testing.T) {
 			"the switch must be marked in progress before the teardown so the retry is not gated on readiness")
 	})
 
-	t.Run("retries an in-progress switch even when the cluster is not ready", func(t *testing.T) {
+	t.Run("resumes after async teardown and StatefulSet deletion", func(t *testing.T) {
 		cr := clusterTypeCR("cluster1", "ns", apiv1.ClusterTypeGR)
 		cr.Status.ClusterType = apiv1.ClusterTypeAsync
 		cr.Status.State = apiv1.StateError
@@ -280,17 +391,10 @@ func TestReconcileClusterTypeChange(t *testing.T) {
 		meta.SetStatusCondition(&cr.Status.Conditions, metav1.Condition{
 			Type:   apiv1.ConditionClusterTypeSwitchInProgress,
 			Status: metav1.ConditionTrue,
-			Reason: "TeardownStarted",
+			Reason: asyncReplicationReset,
 		})
-		sts := mysqlStsWithClusterType(cr, apiv1.ClusterTypeAsync)
-		secret := &corev1.Secret{
-			Name:      cr.InternalSecretName(),
-			Namespace: cr.Namespace,
-			Data:      map[string][]byte{string(apiv1.UserOperator): []byte("pass")},
-		}
-
 		cli := fake.NewClientBuilder().WithScheme(newScheme(t)).
-			WithObjects(cr, sts, secret).WithStatusSubresource(cr).Build()
+			WithObjects(cr).WithStatusSubresource(cr).Build()
 		r := &PerconaServerMySQLReconciler{Client: cli}
 
 		require.NoError(t, r.reconcileClusterTypeChange(t.Context(), cr))
