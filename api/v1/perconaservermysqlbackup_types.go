@@ -43,6 +43,8 @@ type PerconaServerMySQLBackupSpec struct {
 	// SourceRole selects the role of the MySQL instance to take the backup from
 	// when sourcePod is not set. Overrides spec.backup.sourceRole and
 	// spec.backup.sourcePod in the PerconaServerMySQL resource.
+	// Incremental backups always use the instance of the previous backup in their
+	// chain, since LSNs are instance-local; sourceRole does not apply to them.
 	// +kubebuilder:validation:Enum=primary;replica
 	SourceRole       BackupSourceRole        `json:"sourceRole,omitempty"`
 	ContainerOptions *BackupContainerOptions `json:"containerOptions,omitempty"`

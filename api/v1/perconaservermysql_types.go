@@ -577,6 +577,7 @@ type BackupSpec struct {
 	// and can be overridden by spec.sourceRole in PerconaServerMySQLBackup.
 	// Defaults to primary for async clusters (replica for crVersion < 1.4.0)
 	// and to replica for group replication clusters.
+	// Incremental backups always use the instance of the previous backup in their chain.
 	// +kubebuilder:validation:Enum=primary;replica
 	SourceRole               BackupSourceRole              `json:"sourceRole,omitempty"`
 	Image                    string                        `json:"image,omitempty"`

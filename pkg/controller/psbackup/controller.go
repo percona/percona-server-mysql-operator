@@ -593,6 +593,17 @@ func (r *PerconaServerMySQLBackupReconciler) createBackupJob(
 func (r *PerconaServerMySQLBackupReconciler) getBackupSource(ctx context.Context, cr *apiv1.PerconaServerMySQLBackup, cluster *apiv1.PerconaServerMySQL) (string, error) {
 	log := logf.FromContext(ctx)
 
+	// Incremental backups must continue on the instance of their chain (LSNs are instance-local).
+	if cr.Spec.Type == apiv1.BackupTypeIncremental {
+		source, err := r.getIncrementalChainSource(ctx, cr, cluster)
+		if err != nil {
+			return "", errors.Wrap(err, "get incremental backup chain source")
+		}
+		if source != "" {
+			return source, nil
+		}
+	}
+
 	var sourcePod string
 	switch {
 	case cr.Spec.SourcePod != "":
@@ -1048,18 +1059,9 @@ func (r *PerconaServerMySQLBackupReconciler) getPreviousBackupLSN(
 	backupSource string,
 	storage *apiv1.BackupStorageSpec,
 ) (string, error) {
-	// Start by using the base as the previous backup.
-	prevBackup, err := r.getIncrementalBaseBackup(ctx, cr, storage)
+	prevBackup, err := r.getPreviousBackupInChain(ctx, cr, storage)
 	if err != nil {
-		return "", errors.Wrap(err, "get incremental base backup")
-	}
-
-	// If an incremental backup exists in the same chain, use the latest as the previous backup.
-	lastIncremental, err := k8sutil.GetLatestIncrementalBackupInChain(ctx, r.Client, prevBackup)
-	if err != nil && !errors.Is(err, k8sutil.ErrNoIncrBackupFound) {
-		return "", errors.Wrap(err, "get latest incremental backup in chain")
-	} else if err == nil {
-		prevBackup = lastIncremental
+		return "", err
 	}
 
 	req, err := xtrabackup.GetBackupConfig(ctx, r.Client, prevBackup)
@@ -1087,6 +1089,69 @@ func (r *PerconaServerMySQLBackupReconciler) getPreviousBackupLSN(
 	}
 
 	return info.ToLSN, nil
+}
+
+// getPreviousBackupInChain returns the backup an incremental backup continues from:
+// the latest succeeded incremental backup in the chain, or the chain's base (full) backup.
+func (r *PerconaServerMySQLBackupReconciler) getPreviousBackupInChain(
+	ctx context.Context,
+	cr *apiv1.PerconaServerMySQLBackup,
+	storage *apiv1.BackupStorageSpec,
+) (*apiv1.PerconaServerMySQLBackup, error) {
+	// Start by using the base as the previous backup.
+	prevBackup, err := r.getIncrementalBaseBackup(ctx, cr, storage)
+	if err != nil {
+		return nil, errors.Wrap(err, "get incremental base backup")
+	}
+
+	// If an incremental backup exists in the same chain, use the latest as the previous backup.
+	lastIncremental, err := k8sutil.GetLatestIncrementalBackupInChain(ctx, r.Client, prevBackup)
+	if err != nil && !errors.Is(err, k8sutil.ErrNoIncrBackupFound) {
+		return nil, errors.Wrap(err, "get latest incremental backup in chain")
+	} else if err == nil {
+		prevBackup = lastIncremental
+	}
+
+	return prevBackup, nil
+}
+
+// getIncrementalChainSource returns the instance an incremental backup must be taken from.
+// InnoDB LSNs are instance-local, so an incremental backup is only valid if it is taken
+// from the same instance as the previous backup in its chain. The chain's source therefore
+// takes precedence over sourceRole and the cluster-level sourcePod. An explicit sourcePod
+// in the backup that points to a different instance is rejected.
+// An empty result means the chain's source is unknown and the regular selection applies.
+func (r *PerconaServerMySQLBackupReconciler) getIncrementalChainSource(
+	ctx context.Context,
+	cr *apiv1.PerconaServerMySQLBackup,
+	cluster *apiv1.PerconaServerMySQL,
+) (string, error) {
+	storage := cluster.Spec.Backup.Storages[cr.Spec.StorageName]
+	prevBackup, err := r.getPreviousBackupInChain(ctx, cr, storage)
+	if err != nil {
+		return "", err
+	}
+
+	source := prevBackup.Status.BackupSource
+	if source == "" {
+		return "", nil
+	}
+	sourcePod := strings.Split(source, ".")[0]
+
+	if cr.Spec.SourcePod != "" && cr.Spec.SourcePod != sourcePod {
+		return "", errors.Errorf(
+			"incremental backup must be taken from %s, the source of the previous backup %s in its chain; "+
+				"take a new full backup to change the backup source", sourcePod, prevBackup.Name)
+	}
+
+	if _, err := getBackupSourcePod(ctx, r.Client, cr.Namespace, source); err != nil {
+		return "", errors.Wrapf(err, "get source pod %s of the incremental backup chain", sourcePod)
+	}
+
+	logf.FromContext(ctx).V(1).Info("Incremental backup uses the source of its chain, sourceRole is not applied",
+		"source", source, "previousBackup", prevBackup.Name)
+
+	return source, nil
 }
 
 func (r *PerconaServerMySQLBackupReconciler) getIncrementalBaseBackup(ctx context.Context, cr *apiv1.PerconaServerMySQLBackup, storage *apiv1.BackupStorageSpec) (*apiv1.PerconaServerMySQLBackup, error) {
