@@ -37,7 +37,7 @@ func runFailover(ctx context.Context, args []string) error {
 	failureType := fs.String("failure-type", "", "Analysis code orchestrator reported the problem as. The command only runs for the ones whose recovery promotes a replica")
 	command := fs.String("command", "", "Orchestrator command that started the recovery. Empty for the failures orchestrator detects on its own")
 	uid := fs.String("uid", "", "Orchestrator's identifier of the recovery running the hook")
-	checkSourceUUID := fs.Bool("check-source-uuid", false, "Have the worker refuse a source whose server_uuid is not the failed primary's. Only workers from 1.4.0 accept it")
+	checkSourceUUID := fs.Bool("check-source-uuid", false, "Have the worker refuse a source whose server_uuid is not the failed primary's. A worker older than 1.4.0 runs without the check")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -447,7 +447,7 @@ func (c *cluster) failover(ctx context.Context, g *gate, source, target, sourceU
 
 	log.Info("Applying missing binary logs", "candidate", candidate.Hostname, "source", source)
 
-	if err := runWorker(ctx, c, source, candidate.Hostname, workerArgs(timeout, sourceUUID, checkSourceUUID)...); err != nil {
+	if err := fetchStranded(ctx, c, source, candidate.Hostname, timeout, sourceUUID, checkSourceUUID); err != nil {
 		return err
 	}
 
@@ -465,8 +465,23 @@ func (c *cluster) failover(ctx context.Context, g *gate, source, target, sourceU
 	return nil
 }
 
+// fetchStranded runs the worker that recovers the stranded transactions onto
+// candidate. A mysql pod not yet updated after the crVersion bump runs a worker
+// that refuses -source-uuid while parsing its flags, before it touches
+// anything, so it runs again without the check.
+func fetchStranded(ctx context.Context, c *cluster, source, candidate string, timeout time.Duration, sourceUUID string, check bool) error {
+	err := runWorker(ctx, c, source, candidate, workerArgs(timeout, sourceUUID, check)...)
+	if err == nil || !strings.Contains(err.Error(), "flag provided but not defined: -source-uuid") {
+		return err
+	}
+
+	log.Info("The worker predates the source identity check, running it without", "candidate", candidate)
+
+	return runWorker(ctx, c, source, candidate, workerArgs(timeout, "", false)...)
+}
+
 // workerArgs are the worker's arguments for a fetch. sourceUUID is passed only
-// with check, since a worker older than 1.4.0 refuses the flag
+// with check
 func workerArgs(timeout time.Duration, sourceUUID string, check bool) []string {
 	args := []string{"-timeout", timeout.String()}
 	if check && sourceUUID != "" {
