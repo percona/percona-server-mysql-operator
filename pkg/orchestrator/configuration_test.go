@@ -435,6 +435,19 @@ func TestConfigMapDataRendersFailoverHook(t *testing.T) {
 		assert.Contains(t, hook, "-uid {recoveryUID}")
 	})
 
+	// a failover worker older than 1.4.0 rejects -source-uuid, and mid-upgrade
+	// the hook can run it on a mysql pod that is not updated yet
+	t.Run("the source identity check waits for 1.4.0", func(t *testing.T) {
+		for version, want := range map[string]bool{"1.3.0": false, "1.4.0": true} {
+			cr := &apiv1.PerconaServerMySQL{}
+			cr.Spec.CRVersion = version
+
+			hook := hookOf(t, parse(t, cr))
+
+			assert.Equal(t, want, strings.Contains(hook, " -check-source-uuid"), version)
+		}
+	})
+
 	t.Run("every post hook finishes the recovery", func(t *testing.T) {
 		cr := &apiv1.PerconaServerMySQL{}
 		cr.Spec.CRVersion = "1.3.0"

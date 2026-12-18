@@ -616,13 +616,22 @@ const (
 // preFailoverProcesses renders the hook that recovers the transactions stranded
 // on the dead primary. Orchestrator aborts the recovery when it exits non-zero,
 // which is what keeps an unsafe promotion from happening.
-func preFailoverProcesses(failover *apiv1.FailoverSpec) []string {
+//
+// checkSourceUUID has the hook pass the failed primary's server_uuid to the
+// failover worker, which only understands it from 1.4.0: mid-upgrade the hook
+// can run a worker on a mysql pod that is not updated yet.
+func preFailoverProcesses(failover *apiv1.FailoverSpec, checkSourceUUID bool) []string {
+	hook := fmt.Sprintf(
+		"echo 'PreFailoverProcesses:' && %s failover -source {failedHost} -failure-type '{failureType}' -command '{command}' -uid {recoveryUID} -timeout %s -on-timeout %s",
+		handlerBinary, failover.TimeoutDuration(), failover.OnTimeout,
+	)
+	if checkSourceUUID {
+		hook += " -check-source-uuid"
+	}
+
 	return []string{
 		"echo 'Will recover from {failureType} on {failureCluster}'",
-		fmt.Sprintf(
-			"echo 'PreFailoverProcesses:' && %s failover -source {failedHost} -failure-type '{failureType}' -command '{command}' -uid {recoveryUID} -timeout %s -on-timeout %s",
-			handlerBinary, failover.TimeoutDuration(), failover.OnTimeout,
-		),
+		hook,
 	}
 }
 
@@ -767,7 +776,7 @@ func configuration(cr *apiv1.PerconaServerMySQL) (map[string]any, error) {
 	}
 	if post130 {
 		failover := cr.FailoverSpec()
-		config["PreFailoverProcesses"] = preFailoverProcesses(failover)
+		config["PreFailoverProcesses"] = preFailoverProcesses(failover, cr.CompareVersion("1.4.0") >= 0)
 		config["PostFailoverProcesses"] = postFailoverProcesses()
 		config["PostUnsuccessfulFailoverProcesses"] = postUnsuccessfulFailoverProcesses()
 		config["RecoveryPeriodBlockSeconds"] = recoveryPeriodBlockSeconds(failover)

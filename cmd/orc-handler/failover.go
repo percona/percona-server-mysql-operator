@@ -37,6 +37,7 @@ func runFailover(ctx context.Context, args []string) error {
 	failureType := fs.String("failure-type", "", "Analysis code orchestrator reported the problem as. The command only runs for the ones whose recovery promotes a replica")
 	command := fs.String("command", "", "Orchestrator command that started the recovery. Empty for the failures orchestrator detects on its own")
 	uid := fs.String("uid", "", "Orchestrator's identifier of the recovery running the hook")
+	checkSourceUUID := fs.Bool("check-source-uuid", false, "Have the worker refuse a source whose server_uuid is not the failed primary's. Only workers from 1.4.0 accept it")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -92,7 +93,7 @@ func runFailover(ctx context.Context, args []string) error {
 			return err
 		}
 
-		return c.attempt(ctx, g, *source, *target, *timeout, policy)
+		return c.attempt(ctx, g, *source, *target, *checkSourceUUID, *timeout, policy)
 	})
 	if err != nil {
 		// Orchestrator abandons the recovery, and the block it holds on the
@@ -105,7 +106,7 @@ func runFailover(ctx context.Context, args []string) error {
 }
 
 // attempt is one run of the hook for source while it holds the claim on it
-func (c *cluster) attempt(ctx context.Context, g *gate, source, target string, timeout time.Duration, policy apiv1.FailoverPolicy) error {
+func (c *cluster) attempt(ctx context.Context, g *gate, source, target string, checkSourceUUID bool, timeout time.Duration, policy apiv1.FailoverPolicy) error {
 	if c.unprotected(ctx, g, source) {
 		return nil
 	}
@@ -124,7 +125,7 @@ func (c *cluster) attempt(ctx context.Context, g *gate, source, target string, t
 	if remaining <= 0 {
 		err = c.timedOut(ctx, g, source, target, mark.timeout, mark.policy)
 	} else {
-		err = c.failover(ctx, g, source, target, mark.sourceUUID, mark.first.Add(mark.timeout), mark.policy)
+		err = c.failover(ctx, g, source, target, mark.sourceUUID, checkSourceUUID, mark.first.Add(mark.timeout), mark.policy)
 	}
 	stopSeen()
 
@@ -404,7 +405,7 @@ func guardedFailover(ctx context.Context, g *gate, source, uid string, do func(c
 
 // failover recovers the source's stranded transactions onto the candidate by
 // deadline, the end of the failover's budget
-func (c *cluster) failover(ctx context.Context, g *gate, source, target, sourceUUID string, deadline time.Time, policy apiv1.FailoverPolicy) error {
+func (c *cluster) failover(ctx context.Context, g *gate, source, target, sourceUUID string, checkSourceUUID bool, deadline time.Time, policy apiv1.FailoverPolicy) error {
 	log := log.WithName("failover")
 
 	orcPod, candidate, others, err := c.candidateFor(ctx, source, target)
@@ -446,12 +447,7 @@ func (c *cluster) failover(ctx context.Context, g *gate, source, target, sourceU
 
 	log.Info("Applying missing binary logs", "candidate", candidate.Hostname, "source", source)
 
-	args := []string{"-timeout", timeout.String()}
-	if sourceUUID != "" {
-		args = append(args, "-source-uuid", sourceUUID)
-	}
-
-	if err := runWorker(ctx, c, source, candidate.Hostname, args...); err != nil {
+	if err := runWorker(ctx, c, source, candidate.Hostname, workerArgs(timeout, sourceUUID, checkSourceUUID)...); err != nil {
 		return err
 	}
 
@@ -467,6 +463,17 @@ func (c *cluster) failover(ctx context.Context, g *gate, source, target, sourceU
 
 	log.Info("Registered the promotion candidate", "candidate", candidate.Hostname, "banned", len(others))
 	return nil
+}
+
+// workerArgs are the worker's arguments for a fetch. sourceUUID is passed only
+// with check, since a worker older than 1.4.0 refuses the flag
+func workerArgs(timeout time.Duration, sourceUUID string, check bool) []string {
+	args := []string{"-timeout", timeout.String()}
+	if check && sourceUUID != "" {
+		args = append(args, "-source-uuid", sourceUUID)
+	}
+
+	return args
 }
 
 // workerTimeout is what is left of the budget for the worker: the steps before
