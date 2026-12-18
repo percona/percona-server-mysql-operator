@@ -7,6 +7,8 @@ commands:
 
       source ../../functions
 
-      # Gets first storage defined and run backup
+      # Gets first storage defined and run backup.
+      # run_backup uses conf/backup/backup.yaml, which sets sourceRole: primary
+      # (GR defaults to a replica); step 04 checks the backup ran on the primary.
       storage_name=$(kubectl get ps gr-demand-backup -n ${NAMESPACE} -o yaml | yq '(.spec.backup.storages // {}) | keys | .[0]')
       run_backup gr-demand-backup $storage_name
