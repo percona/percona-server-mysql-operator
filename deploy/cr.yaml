@@ -390,7 +390,7 @@ spec:
 #          requests:
 #            cpu: 50m
 #            memory: 64Mi
-#      configuration: |+
+#      configuration: |
 #        #      the actual default configuration file can be found here https://github.com/percona/percona-server-mysql-operator/blob/main/build/haproxy-global.cfg
 #
 #        global

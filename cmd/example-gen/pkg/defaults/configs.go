@@ -34,7 +34,8 @@ frontend mysql-replicas-in
 frontend stats
   bind *:8404
   mode http
-  http-request use-service prometheus-exporter if { path /metrics }`
+  http-request use-service prometheus-exporter if { path /metrics }
+`
 
 	configurationMySQL = `[mysqld]
 max_connections=250
