@@ -96,6 +96,7 @@ type failoverConfig struct {
 	sourceURL      func(host string) string
 	sourcePassword func() (string, error)
 	source         string
+	sourceUUID     string
 	stagingDir     string
 	logDir         string
 	lockPath       string
@@ -112,6 +113,7 @@ type failoverConfig struct {
 
 type flags struct {
 	source        string
+	sourceUUID    string
 	stagingDir    string
 	wait          bool
 	probe         bool
@@ -124,6 +126,7 @@ type flags struct {
 func parseFlags() flags {
 	f := flags{}
 	flag.StringVar(&f.source, "source", "", "Server to fetch the missing binary logs from.")
+	flag.StringVar(&f.sourceUUID, "source-uuid", "", "server_uuid of the server that failed. Fetching from a source that reports another one fails. Empty skips the check.")
 	flag.StringVar(&f.stagingDir, "staging-dir", sourceLogsDir, "Directory the fetched binary logs are staged in. Its contents are wiped first, so it must be empty or a directory an earlier run created.")
 	flag.BoolVar(&f.wait, "wait", true, "Wait for the applier to work through the fetched logs. With -wait=false the job returns as soon as the SQL thread is started.")
 	flag.BoolVar(&f.clear, "clear-source", false, "Only drop the replication channel a promotion left behind on this server. Nothing is fetched and -source is not read.")
@@ -143,6 +146,7 @@ func config(f flags) failoverConfig {
 		sourceURL:      sourceStreamURL,
 		sourcePassword: func() (string, error) { return utils.GetSecret(apiv1.UserOperator) },
 		source:         f.source,
+		sourceUUID:     f.sourceUUID,
 		stagingDir:     f.stagingDir,
 		logDir:         mysql.DataMountPath,
 		lockPath:       failover.LockPath,
@@ -366,7 +370,7 @@ func run(ctx context.Context, cfg failoverConfig) (err error) {
 		}
 	}
 
-	sourceLogs, err := fetchLogsFromSource(ctx, stagingDir, cfg.sourceURL(host), password, fetchFrom.File, fetchFrom.Pos, cfg.stallTimeout)
+	sourceLogs, err := fetchLogsFromSource(ctx, stagingDir, cfg.sourceURL(host), password, cfg.sourceUUID, fetchFrom.File, fetchFrom.Pos, cfg.stallTimeout)
 	if err != nil {
 		if resumed && errors.Is(err, errFetchRefused) {
 			// a wrong record would fail every retry the same way
@@ -600,6 +604,10 @@ func connectTo(ctx context.Context, host string) (*db.DB, error) {
 
 var errFetchStalled = errors.New("the source stopped sending")
 
+// errSourceReprovisioned is the source answering from a datadir other than
+// the one the failed primary wrote: the transactions stranded on it are gone
+var errSourceReprovisioned = errors.New("the source is not the server that failed")
+
 // errFetchRefused is the source saying it cannot stream from where it was asked to
 var errFetchRefused = errors.New("the source refused the requested position")
 
@@ -607,7 +615,7 @@ var errFetchRefused = errors.New("the source refused the requested position")
 // and returns their paths in the order they arrived, which is rotation order.
 // The fetch ends when the source goes silent for stall, whether it is the
 // sidecar not listening yet, the headers or the body.
-func fetchLogsFromSource(ctx context.Context, stagingDir, sourceURL, password, binlog string, position uint64, stall time.Duration) ([]string, error) {
+func fetchLogsFromSource(ctx context.Context, stagingDir, sourceURL, password, wantUUID, binlog string, position uint64, stall time.Duration) ([]string, error) {
 	body, err := json.Marshal(handler.StreamConfig{BinaryLog: binlog, Position: int64(position)})
 	if err != nil {
 		return nil, err
@@ -631,6 +639,16 @@ func fetchLogsFromSource(ctx context.Context, stagingDir, sourceURL, password, b
 		return nil, fmt.Errorf("%w: %s", errFetchRefused, resp.Status)
 	default:
 		return nil, fmt.Errorf("unexpected status: %s", resp.Status)
+	}
+
+	// a primary re-provisioned under the same name can hold a log of the same
+	// name, whose unrelated content would pass for having nothing to add
+	switch got := resp.Header.Get(handler.ServerUUIDHeader); {
+	case wantUUID == "":
+	case got == "":
+		log.Printf("WARNING: the source does not report its server_uuid, not checking it is %s", wantUUID)
+	case got != wantUUID:
+		return nil, fmt.Errorf("%w: its server_uuid is %s, want %s", errSourceReprovisioned, got, wantUUID)
 	}
 
 	if err := prepareStagingDir(stagingDir); err != nil {

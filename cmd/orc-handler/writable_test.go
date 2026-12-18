@@ -1,0 +1,71 @@
+package main
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/percona/percona-server-mysql-operator/pkg/orchestrator"
+)
+
+func TestSourceHoldsReplicas(t *testing.T) {
+	const (
+		host0 = "cluster1-mysql-0.cluster1-mysql.ps"
+		host1 = "cluster1-mysql-1.cluster1-mysql.ps"
+		host2 = "cluster1-mysql-2.cluster1-mysql.ps"
+		old   = "fcc71086-fadd-11f1-98b4-a8a159366a35"
+		fresh = "11805791-fade-11f1-bd7e-a8a159366a35"
+	)
+
+	instance := func(host, master, executed string) *orchestrator.Instance {
+		return &orchestrator.Instance{
+			Key:             orchestrator.InstanceKey{Hostname: host, Port: 3306},
+			MasterKey:       orchestrator.InstanceKey{Hostname: master, Port: 3306},
+			ExecutedGtidSet: executed,
+		}
+	}
+
+	tests := map[string]struct {
+		instances []*orchestrator.Instance
+		err       string
+	}{
+		"a restarted primary holding everything": {
+			instances: []*orchestrator.Instance{
+				instance(host0, "", old+":1-293"),
+				instance(host1, host0, old+":1-289"),
+				instance(host2, host0, old+":1-293"),
+			},
+		},
+		"a re-provisioned primary its replicas reattached to": {
+			instances: []*orchestrator.Instance{
+				instance(host0, "", fresh+":1-2"),
+				instance(host1, host0, old+":1-289,\n"+fresh+":1-2"),
+				instance(host2, host0, fresh+":1-2"),
+			},
+			err: host1 + " holds " + old + ":1-289 that " + host0 + " lacks",
+		},
+		"a source orchestrator does not know": {
+			instances: []*orchestrator.Instance{instance(host1, host0, old+":1-289")},
+			err:       "orchestrator does not know " + host0,
+		},
+		"a GTID set that does not parse": {
+			instances: []*orchestrator.Instance{
+				instance(host0, "", old+":1-293"),
+				instance(host1, host0, "garbage"),
+			},
+			err: "parse the GTID set of " + host1 + ": parse entry: malformed GTID set entry \"garbage\"",
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			err := sourceHoldsReplicas(tt.instances, host0)
+
+			if tt.err == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.EqualError(t, err, tt.err)
+		})
+	}
+}
