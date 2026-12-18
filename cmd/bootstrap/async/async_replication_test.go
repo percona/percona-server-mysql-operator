@@ -314,6 +314,54 @@ func TestElectPrimary(t *testing.T) {
 	}
 }
 
+// host0 is the primary coming back with an empty datadir while its replicas,
+// which lag behind what it had, still replicate from it.
+func TestChoosePrimaryRefusesToFollowOwnReplica(t *testing.T) {
+	ahead := donorUUID + ":1-289"
+	behind := donorUUID + ":1-140"
+	peers := sets.New(host0, host1, host2)
+	gtids := map[string]string{host0: "", host1: ahead, host2: behind}
+	results := map[[2]string]string{
+		{ahead, ""}:     ahead,
+		{behind, ""}:    behind,
+		{"", ahead}:     "",
+		{behind, ahead}: "",
+		{"", behind}:    "",
+		{ahead, behind}: donorUUID + ":141-289",
+	}
+
+	tests := map[string]struct {
+		sources map[string]string
+		wantErr error
+	}{
+		"the elected peer still replicates from us": {
+			sources: map[string]string{host1: host0, host2: host0},
+			wantErr: errSourceOfPrimary,
+		},
+		"the elected peer was promoted and no longer does": {
+			sources: map[string]string{host2: host0},
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			s := &fakeSubtractor{t: t, results: results}
+
+			got, err := choosePrimary(t.Context(), s, host0, peers, "", "", gtids, tt.sources)
+
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
+				assert.EqualError(t, err, "cluster1-mysql-1.cluster1-mysql.ps-7382 replicates from this pod and holds "+
+					donorUUID+":1-289 it lacks: "+tt.wantErr.Error())
+				return
+			}
+
+			require.NoError(t, err)
+			assert.Equal(t, host1, got)
+		})
+	}
+}
+
 func TestChoosePrimary(t *testing.T) {
 	executed := donorUUID + ":1-8411," + selfUUID + ":1-123853"
 	peers := sets.New(host0, host1, host2)

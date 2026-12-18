@@ -480,6 +480,10 @@ var (
 	errAheadOfPrimary = errors.New("local data is ahead of the primary")
 	errDivergedPeers  = errors.New("peers have diverged")
 
+	// following such a peer closes a ring, and orchestrator promotes out of a
+	// ring without the pre-failover hook getting a say on what was lost
+	errSourceOfPrimary = errors.New("this pod lost transactions its replicas received from it")
+
 	errIncompleteTopology = errors.New("cannot determine the primary from the reachable peers")
 )
 
@@ -568,7 +572,22 @@ func choosePrimary(
 		return fqdn, nil
 	}
 
-	return electPrimary(ctx, s, fqdn, gtids, sources)
+	primary, err := electPrimary(ctx, s, fqdn, gtids, sources)
+	if err != nil || primary == fqdn || sources[primary] != fqdn {
+		return primary, err
+	}
+
+	// The elected peer still replicates from us, so we must hold everything
+	// it has. Missing some means our datadir was re-provisioned.
+	lost, err := s.GTIDSubtract(ctx, gtids[primary], gtids[fqdn])
+	if err != nil {
+		return "", errors.Wrapf(err, "compare GTID sets of %s and %s", primary, fqdn)
+	}
+	if lost != "" {
+		return "", errors.Wrapf(errSourceOfPrimary, "%s replicates from this pod and holds %s it lacks", primary, lost)
+	}
+
+	return primary, nil
 }
 
 // missingSource returns a pod of this cluster that a peer is configured to
