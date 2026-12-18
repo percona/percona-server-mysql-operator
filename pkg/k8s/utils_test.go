@@ -42,7 +42,7 @@ func TestEnsureService(t *testing.T) {
 			cr: &apiv1.PerconaServerMySQL{
 				Name:      "test-cr",
 				Namespace: "default",
-				UID:       "test-uid",
+				UID:       types.UID("test-uid"),
 				Spec:      apiv1.PerconaServerMySQLSpec{},
 			},
 			svc: &corev1.Service{
@@ -71,7 +71,7 @@ func TestEnsureService(t *testing.T) {
 			cr: &apiv1.PerconaServerMySQL{
 				Name:      "test-cr",
 				Namespace: "default",
-				UID:       "test-uid",
+				UID:       types.UID("test-uid"),
 				Spec: apiv1.PerconaServerMySQLSpec{
 					IgnoreAnnotations: []string{"ignore.me"},
 				},
@@ -104,7 +104,7 @@ func TestEnsureService(t *testing.T) {
 			cr: &apiv1.PerconaServerMySQL{
 				Name:      "test-cr",
 				Namespace: "default",
-				UID:       "test-uid",
+				UID:       types.UID("test-uid"),
 				Spec:      apiv1.PerconaServerMySQLSpec{},
 			},
 			svc: &corev1.Service{
@@ -155,7 +155,7 @@ func TestEnsureService(t *testing.T) {
 			cr: &apiv1.PerconaServerMySQL{
 				Name:      "test-cr",
 				Namespace: "default",
-				UID:       "test-uid",
+				UID:       types.UID("test-uid"),
 				Spec:      apiv1.PerconaServerMySQLSpec{},
 			},
 			svc: &corev1.Service{
@@ -198,7 +198,7 @@ func TestEnsureService(t *testing.T) {
 			cr: &apiv1.PerconaServerMySQL{
 				Name:      "test-cr",
 				Namespace: "default",
-				UID:       "test-uid",
+				UID:       types.UID("test-uid"),
 				Spec: apiv1.PerconaServerMySQLSpec{
 					IgnoreAnnotations: []string{"ignore.annotation"},
 				},
@@ -245,7 +245,7 @@ func TestEnsureService(t *testing.T) {
 			cr: &apiv1.PerconaServerMySQL{
 				Name:      "test-cr",
 				Namespace: "default",
-				UID:       "test-uid",
+				UID:       types.UID("test-uid"),
 				Spec: apiv1.PerconaServerMySQLSpec{
 					IgnoreLabels: []string{"ignore.label"},
 				},
@@ -367,7 +367,6 @@ func TestEqualMetadata(t *testing.T) {
 						"test-fin-1",
 					},
 
-					SelfLink:        "selflink1",
 					UID:             "uid1",
 					ResourceVersion: "resourceVer1",
 					Generation:      1,
@@ -404,7 +403,6 @@ func TestEqualMetadata(t *testing.T) {
 						"test-fin-1",
 					},
 
-					SelfLink:        "selflink2",
 					UID:             "uid2",
 					ResourceVersion: "resourceVer2",
 					Generation:      2,
@@ -570,7 +568,7 @@ func TestEnsureObjectWithHash(t *testing.T) {
 	cr := &apiv1.PerconaServerMySQL{
 		Name:      "test-cr",
 		Namespace: "default",
-		UID:       "test-uid",
+		UID:       types.UID("test-uid"),
 		Spec: apiv1.PerconaServerMySQLSpec{
 			CRVersion: version.Version(),
 		},
@@ -625,7 +623,7 @@ func TestEnsureObjectWithHash(t *testing.T) {
 					APIVersion:         "ps.percona.com/v1",
 					Kind:               "PerconaServerMySQL",
 					Name:               "test-cr",
-					UID:                "test-uid",
+					UID:                types.UID("test-uid"),
 					Controller:         new(true),
 					BlockOwnerDeletion: new(true),
 				},
@@ -679,7 +677,7 @@ func TestEnsureObjectWithHash(t *testing.T) {
 					APIVersion:         "ps.percona.com/v1",
 					Kind:               "PerconaServerMySQL",
 					Name:               "test-cr",
-					UID:                "test-uid",
+					UID:                types.UID("test-uid"),
 					Controller:         new(true),
 					BlockOwnerDeletion: new(true),
 				},
