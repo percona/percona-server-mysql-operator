@@ -1136,7 +1136,7 @@ func (r *PerconaServerMySQLBackupReconciler) getIncrementalChainSource(
 	if source == "" {
 		return "", nil
 	}
-	sourcePod := strings.Split(source, ".")[0]
+	sourcePod, _, _ := strings.Cut(source, ".")
 
 	if cr.Spec.SourcePod != "" && cr.Spec.SourcePod != sourcePod {
 		return "", errors.Errorf(
