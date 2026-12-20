@@ -77,49 +77,55 @@ func runFailover(ctx context.Context, args []string) error {
 		if err != nil {
 			return err
 		}
-		if c.unprotected(ctx, g, *source) {
-			return nil
-		}
 
-		mark, remaining, err := budget(g, *source, *timeout, policy)
-		if err != nil {
-			return err
-		}
-
-		stopSeen := g.keepSeen(ctx, *source)
-		if remaining <= 0 {
-			err = timedOut(ctx, g, *source, *target, mark.timeout, mark.policy)
-		} else {
-			err = failover(ctx, g, *source, *target, mark.first.Add(mark.timeout), mark.policy)
-		}
-		stopSeen()
-
-		switch {
-		case isSourceRecovered(err):
-			// The source is serving again, give the next failure the full budget.
-			if clearErr := g.clearSeen(*source); clearErr != nil {
-				log.Error(clearErr, "failed to reset the failover timeout", "source", *source)
-			}
-
-			// The cluster has its primary back, so there is nothing to warn about.
-			if markErr := g.markNotified(*source, naming.EventFailoverFailed); markErr != nil {
-				log.Error(markErr, "failed to mute the failover report", "source", *source)
-			}
-
-			startReceivers(ctx, c, *source)
-		case err != nil:
-			if markErr := g.refreshSeen(*source); markErr != nil {
-				log.Error(markErr, "failed to refresh the failover timeout", "source", *source)
-			}
-		}
-
-		return err
+		return c.attempt(ctx, g, *source, *target, *timeout, policy)
 	})
 	if err != nil {
 		// Orchestrator abandons the recovery, and the block it holds on the
 		// cluster is what keeps another one from starting until this recovery
 		// is acknowledged
 		ackRecovery(ctx, *uid)
+	}
+
+	return err
+}
+
+// attempt is one run of the hook for source while it holds the claim on it
+func (c *cluster) attempt(ctx context.Context, g *gate, source, target string, timeout time.Duration, policy apiv1.FailoverPolicy) error {
+	if c.unprotected(ctx, g, source) {
+		return nil
+	}
+
+	mark, remaining, err := budget(g, source, timeout, policy)
+	if err != nil {
+		return err
+	}
+
+	stopSeen := g.keepSeen(ctx, source)
+	if remaining <= 0 {
+		err = c.timedOut(ctx, g, source, target, mark.timeout, mark.policy)
+	} else {
+		err = c.failover(ctx, g, source, target, mark.first.Add(mark.timeout), mark.policy)
+	}
+	stopSeen()
+
+	switch {
+	case isSourceRecovered(err):
+		// The source is serving again, give the next failure the full budget.
+		if clearErr := g.clearSeen(source); clearErr != nil {
+			log.Error(clearErr, "failed to reset the failover timeout", "source", source)
+		}
+
+		// The cluster has its primary back, so there is nothing to warn about.
+		if markErr := g.markNotified(source, naming.EventFailoverFailed); markErr != nil {
+			log.Error(markErr, "failed to mute the failover report", "source", source)
+		}
+
+		startReceivers(ctx, c, source)
+	case err != nil:
+		if markErr := g.refreshSeen(source); markErr != nil {
+			log.Error(markErr, "failed to refresh the failover timeout", "source", source)
+		}
 	}
 
 	return err
@@ -249,12 +255,12 @@ func budget(g *gate, source string, timeout time.Duration, policy apiv1.Failover
 }
 
 // timedOut applies the configured policy once the whole budget is spent.
-func timedOut(ctx context.Context, g *gate, source, target string, timeout time.Duration, policy apiv1.FailoverPolicy) error {
+func (c *cluster) timedOut(ctx context.Context, g *gate, source, target string, timeout time.Duration, policy apiv1.FailoverPolicy) error {
 	if policy != apiv1.FailoverPolicyForce {
 		log.Info("Timed out recovering the transactions stranded on the source, aborting the failover",
 			"source", source, "timeout", timeout, "onTimeout", policy)
 
-		if err := notify(ctx, g, source, corev1.EventTypeWarning, naming.EventFailoverBlocked,
+		if err := c.notify(ctx, g, source, corev1.EventTypeWarning, naming.EventFailoverBlocked,
 			"Could not recover the transactions stranded on %s within %s. The cluster stays without a"+
 				" writable primary. Annotate the cluster with %s to promote once.",
 			source, timeout, naming.AnnotationForcePromote); err != nil {
@@ -264,7 +270,7 @@ func timedOut(ctx context.Context, g *gate, source, target string, timeout time.
 		return errors.Errorf("could not recover the transactions stranded on %s within %s", source, timeout)
 	}
 
-	c, orcPod, candidate, others, err := candidateFor(ctx, source, target)
+	orcPod, candidate, others, err := c.candidateFor(ctx, source, target)
 	if err != nil {
 		return err
 	}
@@ -317,6 +323,18 @@ func notify(ctx context.Context, g *gate, source, eventType, reason, format stri
 	return nil
 }
 
+// notify is notify on a cluster already connected to
+func (c *cluster) notify(ctx context.Context, g *gate, source, eventType, reason, format string, args ...any) error {
+	should, err := g.notifyOnce(source, reason)
+	if err != nil || !should {
+		return err
+	}
+
+	c.event(ctx, eventType, reason, format, args...)
+
+	return nil
+}
+
 func isSourceRecovered(err error) bool {
 	return err != nil && strings.Contains(err.Error(), failoverlock.ResultSourceRecovered)
 }
@@ -350,10 +368,10 @@ func guardedFailover(ctx context.Context, g *gate, source, uid string, do func(c
 
 // failover recovers the source's stranded transactions onto the candidate by
 // deadline, the end of the failover's budget
-func failover(ctx context.Context, g *gate, source, target string, deadline time.Time, policy apiv1.FailoverPolicy) error {
+func (c *cluster) failover(ctx context.Context, g *gate, source, target string, deadline time.Time, policy apiv1.FailoverPolicy) error {
 	log := log.WithName("failover")
 
-	c, orcPod, candidate, others, err := candidateFor(ctx, source, target)
+	orcPod, candidate, others, err := c.candidateFor(ctx, source, target)
 	if err != nil {
 		return err
 	}
@@ -536,28 +554,23 @@ func execWorker(ctx context.Context, c *cluster, host string, args ...string) er
 	return nil
 }
 
-// candidateFor connects to the cluster and resolves the replica to promote,
+// candidateFor resolves the orchestrator pod to call, the replica to promote,
 // which is nil when the source has none, and the other replicas of the source
-func candidateFor(ctx context.Context, source, target string) (*cluster, *corev1.Pod, *orchestrator.InstanceKey, []orchestrator.InstanceKey, error) {
+func (c *cluster) candidateFor(ctx context.Context, source, target string) (*corev1.Pod, *orchestrator.InstanceKey, []orchestrator.InstanceKey, error) {
 	ctx, cancel := context.WithTimeout(ctx, orchestrator.CandidateTimeout)
 	defer cancel()
 
-	c, err := connect(ctx)
-	if err != nil {
-		return nil, nil, nil, nil, err
-	}
-
 	orcPod, err := orchestrator.GetReadyPod(ctx, c.client, c.cr)
 	if err != nil {
-		return nil, nil, nil, nil, errors.Wrap(err, "get ready orchestrator pod")
+		return nil, nil, nil, errors.Wrap(err, "get ready orchestrator pod")
 	}
 
 	candidate, others, err := pickCandidate(ctx, c, orcPod, source, target)
 	if err != nil {
-		return nil, nil, nil, nil, err
+		return nil, nil, nil, err
 	}
 
-	return c, orcPod, candidate, others, nil
+	return orcPod, candidate, others, nil
 }
 
 // pickCandidate returns the replica to promote, or nil when the source has

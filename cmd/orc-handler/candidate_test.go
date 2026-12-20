@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"regexp"
+	"strings"
 	"testing"
 	"time"
 
@@ -24,11 +25,21 @@ type orcAPI struct {
 	failed    map[string]bool
 	bodies    map[string]any
 	deadlines []time.Time
+
+	worker func(pod string, args []string) error
 }
 
 var endpointRe = regexp.MustCompile(`localhost:\d+/([^"]+)`)
 
-func (o *orcAPI) Exec(ctx context.Context, _ *corev1.Pod, _ string, command []string, _ io.Reader, stdout, _ io.Writer, _ bool) error {
+func (o *orcAPI) Exec(ctx context.Context, pod *corev1.Pod, _ string, command []string, _ io.Reader, stdout, _ io.Writer, _ bool) error {
+	if command[0] == failoverBinary {
+		o.calls = append(o.calls, "worker "+pod.Name+" "+strings.Join(command[1:], " "))
+		if o.worker == nil {
+			return nil
+		}
+		return o.worker(pod.Name, command[1:])
+	}
+
 	endpoint := endpointRe.FindStringSubmatch(command[len(command)-1])[1]
 	o.calls = append(o.calls, endpoint)
 	deadline, _ := ctx.Deadline()
