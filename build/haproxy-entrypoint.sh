@@ -51,7 +51,11 @@ emit_backend() {
 	# the others start down (also when leaving maint) until their first check passes
 	local options="${SERVER_OPTIONS}${INIT_STATE:+ ${INIT_STATE}}"
 	if [ -n "$tracked" ]; then
-		options="${SERVER_OPTIONS// check / }"
+		# padded, so a leading or trailing check is stripped too
+		options=" ${SERVER_OPTIONS} "
+		options="${options// check / }"
+		options="${options# }"
+		options="${options% }"
 	fi
 
 	# writes must go to a single server even if two pass the primary check
