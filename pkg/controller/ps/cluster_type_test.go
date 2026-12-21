@@ -273,12 +273,13 @@ func TestReconcileClusterTypeChange(t *testing.T) {
 		}
 		cr.Spec.MySQL.VolumeSpec = &apiv1.VolumeSpec{EmptyDir: &corev1.EmptyDirVolumeSource{}}
 		objects := []client.Object{cr, sts, secret}
-		var hosts []string
+		var hosts, names []string
 		var fence []fakeClientScript
 		for i := range 3 {
 			pod := mysqlPod(cr, i, true)
 			objects = append(objects, pod)
 			hosts = append(hosts, mysql.PodFQDN(cr, pod))
+			names = append(names, pod.Name)
 			fence = append(fence, fakeClientScript{cmd: mysqlCmd("pass", hosts[i], "SET GLOBAL super_read_only=ON")})
 		}
 		cli := fake.NewClientBuilder().WithScheme(newScheme(t)).
@@ -315,6 +316,15 @@ func TestReconcileClusterTypeChange(t *testing.T) {
 		require.NoError(t, cli.Get(t.Context(), client.ObjectKeyFromObject(cr), cr))
 		require.Equal(t, apiv1.ClusterTypeAsync, cr.Status.ClusterType)
 		require.True(t, meta.IsStatusConditionTrue(cr.Status.Conditions, apiv1.ConditionClusterTypeSwitchInProgress))
+		waitingOn := func(pod string) {
+			t.Helper()
+			stored := new(apiv1.PerconaServerMySQL)
+			require.NoError(t, cli.Get(t.Context(), client.ObjectKeyFromObject(cr), stored))
+			cond := meta.FindStatusCondition(stored.Status.Conditions, apiv1.ConditionClusterTypeSwitchInProgress)
+			require.NotNil(t, cond)
+			assert.Equal(t, fmt.Sprintf("Switching clusterType from async to group-replication: waiting for executed GTIDs on %s to match %s", pod, names[0]), cond.Message)
+		}
+		waitingOn(names[1])
 
 		// The last replica still lags. No STOP or RESET may run even on mysql-0.
 		fc = check(caughtUp, "1", "0")
@@ -323,6 +333,7 @@ func TestReconcileClusterTypeChange(t *testing.T) {
 		require.NoError(t, r.reconcileClusterTypeChange(t.Context(), cr))
 		require.Equal(t, len(fc.scripts), fc.execCount)
 		require.Equal(t, apiv1.ClusterTypeAsync, cr.Status.ClusterType)
+		waitingOn(names[2])
 
 		fc = check(caughtUp, "1", "1")
 		fc.disableCheck = true

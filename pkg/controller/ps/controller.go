@@ -1029,6 +1029,32 @@ func (r *PerconaServerMySQLReconciler) markClusterTypeSwitchInProgress(
 	return nil
 }
 
+// setClusterTypeSwitchMessage shows in status what an in-progress switch is
+// waiting on. It writes only when the message changes.
+func (r *PerconaServerMySQLReconciler) setClusterTypeSwitchMessage(
+	ctx context.Context,
+	cr *apiv1.PerconaServerMySQL,
+	message string,
+) error {
+	cond := meta.FindStatusCondition(cr.Status.Conditions, apiv1.ConditionClusterTypeSwitchInProgress)
+	if cond == nil || cond.Message == message {
+		return nil
+	}
+	updated := *cond
+	updated.Message = message
+
+	mutate := func(status *apiv1.PerconaServerMySQLStatus) error {
+		meta.SetStatusCondition(&status.Conditions, updated)
+		return nil
+	}
+	if err := writeStatus(ctx, r.Client, client.ObjectKeyFromObject(cr), mutate); err != nil {
+		return errors.Wrap(err, "write cluster type switch message")
+	}
+
+	mutate(&cr.Status) //nolint:errcheck
+	return nil
+}
+
 func (r *PerconaServerMySQLReconciler) clearClusterTypeSwitchInProgress(
 	ctx context.Context,
 	cr *apiv1.PerconaServerMySQL,
@@ -1246,6 +1272,11 @@ func (r *PerconaServerMySQLReconciler) checkAsyncReplicasSynced(
 		}
 		if !equal {
 			logf.FromContext(ctx).Info("Waiting for async replication to catch up before switching to GR", "reference", ref.Name, "pod", pod.Name)
+			msg := fmt.Sprintf("Switching clusterType from %s to %s: waiting for executed GTIDs on %s to match %s",
+				apiv1.ClusterTypeAsync, apiv1.ClusterTypeGR, pod.Name, ref.Name)
+			if err := r.setClusterTypeSwitchMessage(ctx, cr, msg); err != nil {
+				return false, errors.Wrap(err, "report replica catching up")
+			}
 			return false, nil
 		}
 	}
