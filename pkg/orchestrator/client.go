@@ -49,6 +49,12 @@ func (r *orcResponse) Error() error {
 	if strings.Contains(r.Message, "i/o timeout") {
 		return ErrTimeout
 	}
+	if strings.Contains(r.Message, "connection refused") {
+		return ErrConnectionRefused
+	}
+	if strings.Contains(r.Message, "Server shutdown in progress") {
+		return ErrServerShutdown
+	}
 	if strings.Contains(r.Message, "recovery not attempted") {
 		return ErrRecoveryNotAttempted
 	}
@@ -137,6 +143,8 @@ var (
 	ErrBadConn                = errors.New("bad connection")
 	ErrNoSuchHost             = errors.New("mysql host not found")
 	ErrTimeout                = errors.New("timeout")
+	ErrConnectionRefused      = errors.New("mysql connection refused")
+	ErrServerShutdown         = errors.New("mysql is shutting down")
 	ErrContainerNotFound      = errors.New("orchestrator container not found")
 
 	// ErrRecoveryNotAttempted is orchestrator turning a takeover away because

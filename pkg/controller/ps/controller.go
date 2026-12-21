@@ -1812,6 +1812,12 @@ func (r *PerconaServerMySQLReconciler) reconcileReplication(ctx context.Context,
 		case errors.Is(err, orchestrator.ErrTimeout):
 			log.Info("mysql is not ready, connection timeout. skip")
 			return nil
+		case errors.Is(err, orchestrator.ErrConnectionRefused):
+			log.Info("mysql is not ready, connection refused. skip")
+			return nil
+		case errors.Is(err, orchestrator.ErrServerShutdown):
+			log.Info("mysql is not ready, shutting down. skip")
+			return nil
 		case errors.Is(err, orchestrator.ErrContainerNotFound):
 			log.Info("orchestrator is not ready, container not found. skip")
 			return nil
@@ -1854,6 +1860,12 @@ func (r *PerconaServerMySQLReconciler) reconcileReplication(ctx context.Context,
 	if stillPrimary(primary, clusterInstances) {
 		if err := r.ensurePrimaryLabel(ctx, mysqlPods, primary.Alias); err != nil {
 			return errors.Wrap(err, "ensure primary label")
+		}
+	}
+
+	if cr.MySQLSpec().Size > 1 && primary.ReadOnly {
+		if err := r.reconcileReadOnlyPrimary(ctx, cr, pod, primary, clusterInstances); err != nil {
+			return errors.Wrap(err, "reconcile read-only primary")
 		}
 	}
 
