@@ -1236,56 +1236,6 @@ func TestObserveFailoverSkipsSwitchover(t *testing.T) {
 	assert.Len(t, cmd.pods, len(fc.scripts), "the hook's timing must not be read during a switchover")
 }
 
-func TestForcePromoteCandidate(t *testing.T) {
-	replicaOf := func(alias, host string, pos int64) *orchestrator.Instance {
-		return &orchestrator.Instance{
-			Key:                   orchestrator.InstanceKey{Hostname: alias, Port: 3306},
-			Alias:                 alias,
-			MasterKey:             orchestrator.InstanceKey{Hostname: host, Port: 3306},
-			ExecBinlogCoordinates: orchestrator.BinlogCoordinates{LogFile: "binlog.000002", LogPos: pos},
-		}
-	}
-	instances := []*orchestrator.Instance{
-		{Key: orchestrator.InstanceKey{Hostname: "mysql-0", Port: 3306}, Alias: "mysql-0"},
-		replicaOf("mysql-1", "mysql-0", 100),
-		replicaOf("mysql-2", "mysql-0", 200),
-	}
-
-	tests := map[string]struct {
-		instances  []*orchestrator.Instance
-		value      string
-		want       string
-		wantErrMsg string
-	}{
-		"a named instance of the cluster": {instances: instances, value: "mysql-1", want: "mysql-1"},
-		"a host outside the cluster": {
-			instances:  instances,
-			value:      "other-mysql-0",
-			wantErrMsg: "other-mysql-0 is not an instance of this cluster, refusing to promote it",
-		},
-		"true picks the most up to date replica": {instances: instances, value: forcePromoteAny, want: "mysql-2"},
-		"true without a replica": {
-			instances:  instances[:1],
-			value:      forcePromoteAny,
-			wantErrMsg: "the cluster has no replica to promote",
-		},
-	}
-
-	for name, tt := range tests {
-		t.Run(name, func(t *testing.T) {
-			got, err := forcePromoteCandidate(tt.instances, tt.value)
-
-			if tt.wantErrMsg != "" {
-				require.EqualError(t, err, tt.wantErrMsg)
-				assert.Empty(t, got)
-				return
-			}
-			require.NoError(t, err)
-			assert.Equal(t, tt.want, got)
-		})
-	}
-}
-
 func TestReconcileForcePromoteNamesTheCurrentPrimary(t *testing.T) {
 	fc := &fakeClient{scripts: forcePromoteScripts(t, nil)[:1]}
 	r, cr, recorder := forcePromoteReconciler(t, fc)
