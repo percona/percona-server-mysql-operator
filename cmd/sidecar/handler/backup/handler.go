@@ -19,11 +19,15 @@ type Handler struct {
 	newStorageFunc   storage.NewClientFunc
 	getNamespaceFunc func() (string, error)
 	deleteBackupFunc func(ctx context.Context, cfg *xb.BackupConfig, backupName string) error
+	mysqlExecFunc    mysqlExecFunc
 }
 
 func (h *Handler) init() {
 	if h.deleteBackupFunc == nil {
 		h.deleteBackupFunc = deleteBackup
+	}
+	if h.mysqlExecFunc == nil {
+		h.mysqlExecFunc = execMySQL
 	}
 	if h.newStorageFunc == nil {
 		h.newStorageFunc = storage.NewClient

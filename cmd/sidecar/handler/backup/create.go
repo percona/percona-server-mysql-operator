@@ -166,6 +166,23 @@ func (h *Handler) createBackupHandler(w http.ResponseWriter, req *http.Request) 
 	}
 	defer xbcloudErr.Close() //nolint:errcheck
 
+	// With --page-tracking xtrabackup may wait indefinitely for the checkpoint
+	// on a server that is never idle (e.g. the async primary). The flusher
+	// watches xtrabackup's stderr and forces dirty pages flushing if needed.
+	xbErrWriter := logWriter
+	restoreFlushing := func() {}
+	if usesPageTracking(&backupConf) {
+		flusher := newCheckpointFlusher(log, h.mysqlExecFunc)
+		xbErrWriter = io.MultiWriter(logWriter, flusher)
+		restoreFlushing = func() {
+			ctx, cancel := context.WithTimeout(context.Background(), flusherQueryTimeout)
+			defer cancel()
+			if err := flusher.restore(ctx); err != nil {
+				log.Error(err, "failed to restore dirty pages flushing setting")
+			}
+		}
+	}
+
 	log.Info(
 		"Backup starting",
 		"destination", backupConf.Destination,
@@ -198,7 +215,7 @@ func (h *Handler) createBackupHandler(w http.ResponseWriter, req *http.Request) 
 			return err
 		}
 
-		if _, err := io.Copy(logWriter, xbErr); err != nil {
+		if _, err := io.Copy(xbErrWriter, xbErr); err != nil {
 			log.Error(err, "failed to copy xtrabackup stderr")
 			return err
 		}
@@ -210,7 +227,10 @@ func (h *Handler) createBackupHandler(w http.ResponseWriter, req *http.Request) 
 		return nil
 	})
 
-	if err := g.Wait(); err != nil {
+	err = g.Wait()
+	// xtrabackup has exited, so the forced flushing (if any) is no longer needed.
+	restoreFlushing()
+	if err != nil {
 		log.Error(err, "backup failed")
 
 		if getClusterType() == apiv1.ClusterTypeAsync {
