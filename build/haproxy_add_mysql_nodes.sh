@@ -31,11 +31,16 @@ haproxy_socket_cmd() {
 	local cmd=$1
 	local out
 
-	out=$(echo "$cmd" | socat -t 5 stdio "$SOCK" | tr -d '\n')
-	if [ -n "$out" ]; then
-		log "'${cmd}' -> ${out}"
+	# these commands print nothing on success
+	if ! out=$(echo "$cmd" | socat -t 5 stdio "$SOCK"); then
+		log "ERROR: '${cmd}' failed on ${SOCK}"
+		return 1
 	fi
-	return 0
+	out=$(echo "$out" | tr -d '\n')
+	if [ -n "$out" ]; then
+		log "ERROR: '${cmd}' -> ${out}"
+		return 1
+	fi
 }
 
 # prints maint, ready or unknown (socket error)
@@ -103,7 +108,8 @@ main() {
 		exit 1
 	fi
 
-	local be server state
+	# try every slot, then fail so peer-list restarts and retries the whole set
+	local be server state failed=0
 	for be in $BACKENDS; do
 		for i in $(seq 0 $((MAX_SLOTS - 1))); do
 			server="${be}/${CLUSTER_NAME}-mysql-${i}"
@@ -112,13 +118,17 @@ main() {
 			if [ -n "${present[$i]}" ]; then
 				[ "$state" != ready ] || continue
 				# init-state down keeps it out of rotation until a check passes
-				haproxy_socket_cmd "set server ${server} state ready"
+				haproxy_socket_cmd "set server ${server} state ready" || failed=1
 			elif [ "$state" != maint ]; then
-				haproxy_socket_cmd "set server ${server} state maint"
-				haproxy_socket_cmd "shutdown sessions server ${server}"
+				haproxy_socket_cmd "set server ${server} state maint" || failed=1
+				haproxy_socket_cmd "shutdown sessions server ${server}" || failed=1
 			fi
 		done
 	done
+
+	if [ "$failed" -ne 0 ]; then
+		exit 1
+	fi
 }
 
 main
