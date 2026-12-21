@@ -66,6 +66,17 @@ type InstanceKey struct {
 	Port     int32  `json:"Port"`
 }
 
+// ReplicationThreadState is orchestrator's view of a replication thread
+type ReplicationThreadState int
+
+const (
+	ReplicationThreadNone    ReplicationThreadState = -1
+	ReplicationThreadStopped ReplicationThreadState = 0
+	ReplicationThreadRunning ReplicationThreadState = 1
+	// ReplicationThreadOther covers a receiver that is still connecting
+	ReplicationThreadOther ReplicationThreadState = 2
+)
+
 type BinlogCoordinates struct {
 	LogFile string `json:"LogFile"`
 	LogPos  int64  `json:"LogPos"`
@@ -109,8 +120,11 @@ type Instance struct {
 	ExecBinlogCoordinates BinlogCoordinates `json:"ExecBinlogCoordinates"`
 	ExecutedGtidSet       string            `json:"ExecutedGtidSet"`
 	// ServerUUID tells a replica's errant transactions from those it replicated
-	ServerUUID            string        `json:"ServerUUID"`
-	ReplicationLagSeconds sql.NullInt64 `json:"ReplicationLagSeconds"`
+	ServerUUID                  string                 `json:"ServerUUID"`
+	ReplicationIOThreadState    ReplicationThreadState `json:"ReplicationIOThreadState"`
+	ReplicationSQLThreadRunning bool                   `json:"ReplicationSQLThreadRuning"` // sic
+	LastIOError                 string                 `json:"LastIOError"`
+	ReplicationLagSeconds       sql.NullInt64          `json:"ReplicationLagSeconds"`
 }
 
 const (

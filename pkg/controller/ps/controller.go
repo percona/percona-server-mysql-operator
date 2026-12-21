@@ -1863,6 +1863,10 @@ func (r *PerconaServerMySQLReconciler) reconcileReplication(ctx context.Context,
 		}
 	}
 
+	if err := r.reconcileStoppedReceivers(ctx, cr, pod, primary, clusterInstances); err != nil {
+		return errors.Wrap(err, "reconcile stopped receivers")
+	}
+
 	if cr.MySQLSpec().Size > 1 && primary.ReadOnly {
 		if err := r.reconcileReadOnlyPrimary(ctx, cr, pod, primary, clusterInstances); err != nil {
 			return errors.Wrap(err, "reconcile read-only primary")
