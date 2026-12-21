@@ -165,7 +165,6 @@ func TestConfigMapDataUserConfiguration(t *testing.T) {
 			"MasterFailoverDetachReplicaMasterHost": false,
 			"DetachLostReplicasAfterMasterFailover": false,
 			"FailMasterPromotionIfSQLThreadNotUpToDate": false,
-			"ReplicationCredentialsQuery": "SELECT 'replication', 'pass'",
 			"UseSuperReadOnly": false,
 			"InstancePollSeconds": 9
 		}`
@@ -183,7 +182,6 @@ func TestConfigMapDataUserConfiguration(t *testing.T) {
 			"RaftDataDir", "SQLite3DataFile", "BackendDB",
 			"ApplyMySQLPromotionAfterMasterFailover", "MasterFailoverDetachReplicaMasterHost",
 			"DetachLostReplicasAfterMasterFailover", "FailMasterPromotionIfSQLThreadNotUpToDate",
-			"ReplicationCredentialsQuery",
 			// Re-arming orchestrator's own promotion gates would veto exactly the
 			// failovers the hook just made safe.
 			"FailMasterPromotionOnLagMinutes", "DelayMasterPromotionIfSQLThreadNotUpToDate",
@@ -206,6 +204,23 @@ func TestConfigMapDataUserConfiguration(t *testing.T) {
 		assert.EqualValues(t, "evil", cfg["MySQLHostnameResolveMethod"])
 		assert.EqualValues(t, "evil", cfg["HostnameResolveMethod"])
 		assert.EqualValues(t, false, cfg["UseSuperReadOnly"])
+	})
+
+	t.Run("replication credentials query is reserved from 1.4.0", func(t *testing.T) {
+		cr := &apiv1.PerconaServerMySQL{}
+		cr.Spec.CRVersion = "1.4.0"
+		cr.Spec.Orchestrator.Configuration = `{"ReplicationCredentialsQuery": "SELECT 'replication', 'pass'"}`
+
+		_, ok := parse(t, cr)["ReplicationCredentialsQuery"]
+		assert.False(t, ok, "reserved key ReplicationCredentialsQuery must not be in the ConfigMap")
+	})
+
+	t.Run("replication credentials query is left alone before 1.4.0", func(t *testing.T) {
+		cr := &apiv1.PerconaServerMySQL{}
+		cr.Spec.CRVersion = "1.3.0"
+		cr.Spec.Orchestrator.Configuration = `{"ReplicationCredentialsQuery": "SELECT 'replication', 'pass'"}`
+
+		assert.Equal(t, "SELECT 'replication', 'pass'", parse(t, cr)["ReplicationCredentialsQuery"])
 	})
 
 	t.Run("failover config is left alone before 1.3.0", func(t *testing.T) {
@@ -235,6 +250,16 @@ func TestBakedConfigDisablesPromotionLagVeto(t *testing.T) {
 	require.NoError(t, json.Unmarshal(data, &cfg))
 
 	assert.EqualValues(t, 0, cfg["FailMasterPromotionOnLagMinutes"])
+}
+
+func TestBakedConfigKeepsReplicationSSL(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "..", "build", "orchestrator.conf.json"))
+	require.NoError(t, err)
+
+	cfg := map[string]any{}
+	require.NoError(t, json.Unmarshal(data, &cfg))
+
+	assert.Equal(t, "SELECT User_name, User_password, @@ssl_ca FROM mysql.slave_master_info", cfg["ReplicationCredentialsQuery"])
 }
 
 func TestSwitchoverCatchUp(t *testing.T) {

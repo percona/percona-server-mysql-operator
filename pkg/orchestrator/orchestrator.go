@@ -547,10 +547,13 @@ var reservedOrchestratorConfigKeys = map[string]bool{
 	"MasterFailoverDetachReplicaMasterHost":     true,
 	"DetachLostReplicasAfterMasterFailover":     true,
 	"FailMasterPromotionIfSQLThreadNotUpToDate": true,
-	// a demoted primary gets a channel built from these credentials; without
-	// the CA column it comes up with SOURCE_SSL=0
-	"ReplicationCredentialsQuery": true,
 }
+
+// replicationSSLConfigKey is reserved from 1.4.0 on, the first init image whose
+// baked config carries it: a demoted primary gets a channel built from these
+// credentials, and without the CA column it comes up with SOURCE_SSL=0. Older
+// init images lack the default, so a user's own query must still get through.
+const replicationSSLConfigKey = "ReplicationCredentialsQuery"
 
 var failoverConfigKeys = map[string]bool{
 	"PostUnsuccessfulFailoverProcesses": true,
@@ -729,6 +732,7 @@ func configuration(cr *apiv1.PerconaServerMySQL) (map[string]any, error) {
 	}
 
 	post130 := cr.CompareVersion("1.3.0") >= 0
+	post140 := cr.CompareVersion("1.4.0") >= 0
 	if post130 {
 		failover := cr.FailoverSpec()
 		config["PreFailoverProcesses"] = preFailoverProcesses(failover)
@@ -748,7 +752,7 @@ func configuration(cr *apiv1.PerconaServerMySQL) (map[string]any, error) {
 			return nil, errors.New("spec.orchestrator.configuration: must be a JSON object")
 		}
 		for k, v := range userConfig {
-			if reservedOrchestratorConfigKeys[k] || (post130 && failoverConfigKeys[k]) {
+			if reservedOrchestratorConfigKeys[k] || (post130 && failoverConfigKeys[k]) || (post140 && k == replicationSSLConfigKey) {
 				continue
 			}
 			config[k] = v
