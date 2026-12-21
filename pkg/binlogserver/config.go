@@ -3,11 +3,13 @@ package binlogserver
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"net/url"
 	"path"
 
+	"github.com/google/uuid"
 	"github.com/pkg/errors"
 	corev1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -70,6 +72,36 @@ type Replication struct {
 	Rewrite        Rewrite         `json:"rewrite"`
 }
 
+// Instance is required by binlog server 0.5.0+.
+type Instance struct {
+	LocalSettingsPath string `json:"local_settings_path"`
+}
+
+type ReplicationSourceSSL struct {
+	Cert string `json:"cert"`
+	Key  string `json:"key"`
+}
+
+type ReplicationSourceAuthentication struct {
+	User     string `json:"user"`
+	Password string `json:"password"`
+	Plugin   string `json:"plugin"`
+}
+
+// ReplicationSource is required by binlog server 0.5.0+.
+type ReplicationSource struct {
+	Port                   int32                           `json:"port"`
+	ServerID               int32                           `json:"server_id"`
+	ServerUUID             string                          `json:"server_uuid"`
+	ReadTimeout            int32                           `json:"read_timeout"`
+	WriteTimeout           int32                           `json:"write_timeout"`
+	RequireSecureTransport bool                            `json:"require_secure_transport"`
+	SSL                    *ReplicationSourceSSL           `json:"ssl,omitempty"`
+	Authentication         ReplicationSourceAuthentication `json:"authentication"`
+}
+
+const ReplicationSourcePort = 3307
+
 type Storage struct {
 	Backend            string            `json:"backend,omitempty"`
 	URI                string            `json:"uri,omitempty"`
@@ -80,11 +112,13 @@ type Storage struct {
 }
 
 type Configuration struct {
-	Logger      Logger         `json:"logger"`
-	Connection  Connection     `json:"connection"`
-	Replication Replication    `json:"replication"`
-	Keyring     *KeyringConfig `json:"keyring,omitempty"`
-	Storage     Storage        `json:"storage"`
+	Instance          *Instance          `json:"instance,omitempty"`
+	Logger            Logger             `json:"logger"`
+	Connection        Connection         `json:"connection"`
+	Replication       Replication        `json:"replication"`
+	ReplicationSource *ReplicationSource `json:"replication_source,omitempty"`
+	Keyring           *KeyringConfig     `json:"keyring,omitempty"`
+	Storage           Storage            `json:"storage"`
 }
 
 // KeyringConfig is the top-level keyring section. It is needed both to encrypt
@@ -139,7 +173,7 @@ func GetConfiguration(ctx context.Context, cl client.Client, cr *apiv1.PerconaSe
 		return Configuration{}, errors.Wrap(err, "get keyring and encryption config")
 	}
 
-	return Configuration{
+	cfg := Configuration{
 		Logger: Logger{
 			Level: spec.LogLevel,
 			File:  "/dev/stdout",
@@ -173,7 +207,40 @@ func GetConfiguration(ctx context.Context, cl client.Client, cr *apiv1.PerconaSe
 			FsBufferDirectory:  BufferMountPath,
 			Encryption:         encryptionCfg,
 		},
-	}, nil
+	}
+
+	if cr.CompareVersion("1.4.0") >= 0 {
+		cfg.Instance = &Instance{LocalSettingsPath: BufferMountPath}
+		cfg.ReplicationSource = replicationSourceConfig(cr, spec, replPass)
+	}
+
+	return cfg, nil
+}
+
+// replicationSourceConfig configures the listener binlog server 0.5.0+ always
+// starts in pull mode on all interfaces. The operator doesn't use it, so its
+// password is derived from the replication one and known to no client.
+func replicationSourceConfig(cr *apiv1.PerconaServerMySQL, spec *apiv1.BinlogServerSpec, replPass string) *ReplicationSource {
+	rs := &ReplicationSource{
+		Port:         ReplicationSourcePort,
+		ServerID:     spec.ServerID,
+		ServerUUID:   uuid.NewSHA1(uuid.NameSpaceOID, []byte(cr.Namespace+"/"+Name(cr))).String(),
+		ReadTimeout:  spec.ReadTimeout,
+		WriteTimeout: spec.WriteTimeout,
+		Authentication: ReplicationSourceAuthentication{
+			User:     string(apiv1.UserReplication),
+			Password: fmt.Sprintf("%x", sha256.Sum256([]byte("binlog-server-source:"+replPass))),
+			Plugin:   "caching_sha2_password",
+		},
+	}
+	if !sslDisabled(spec) {
+		rs.RequireSecureTransport = true
+		rs.SSL = &ReplicationSourceSSL{
+			Cert: path.Join(TLSMountPath, "tls.crt"),
+			Key:  path.Join(TLSMountPath, "tls.key"),
+		}
+	}
+	return rs
 }
 
 func getKeyringAndEncryptionConfig(

@@ -12,7 +12,7 @@ IMAGE_HAPROXY=perconalab/percona-server-mysql-operator:main-haproxy
 IMAGE_ORCHESTRATOR=perconalab/percona-server-mysql-operator:main-orchestrator
 IMAGE_TOOLKIT=perconalab/percona-server-mysql-operator:main-toolkit
 IMAGE_LOG_COLLECTOR=perconalab/fluentbit:main-logcollector
-IMAGE_BINLOG_SERVER=perconalab/percona-binlog-server:0.4.1
+IMAGE_BINLOG_SERVER=perconalab/percona-binlog-server:latest
 IMAGE_PMM_CLIENT=perconalab/pmm-client:3-dev-latest
 IMAGE_PMM_SERVER=perconalab/pmm-server:3-dev-latest
 
