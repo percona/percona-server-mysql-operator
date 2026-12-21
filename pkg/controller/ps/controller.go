@@ -1228,8 +1228,9 @@ func (r *PerconaServerMySQLReconciler) checkAsyncReplicasSynced(
 		}
 	}
 
-	// Any member can be the reference because we require equality in both
-	// directions. Orchestrator is already gone and the primary may be nonzero.
+	// Orchestrator is gone, so we can't ask which pod is the primary, and after
+	// a failover it may not be mysql-0. Any pod works as the reference because
+	// the comparison requires equality in both directions.
 	ref := &pods[0]
 	db := database.NewReplicationManager(ref, r.ClientCmd, apiv1.UserOperator, operatorPass, mysql.PodFQDN(cr, ref))
 	executed, err := db.ExecutedGTIDSet(ctx)
@@ -1245,21 +1246,6 @@ func (r *PerconaServerMySQLReconciler) checkAsyncReplicasSynced(
 		}
 		if !equal {
 			logf.FromContext(ctx).Info("Waiting for async replication to catch up before switching to GR", "reference", ref.Name, "pod", pod.Name)
-			return false, nil
-		}
-	}
-
-	// A mysqld restart can clear SET GLOBAL. Recheck every member before
-	// stopping any replication channel, once the GTID sets match.
-	for i := range pods {
-		pod := &pods[i]
-		admin := database.NewAdminManager(pod, r.ClientCmd, apiv1.UserOperator, operatorPass, mysql.PodFQDN(cr, pod))
-		readOnly, err := admin.GetGlobalVariable(ctx, "super_read_only")
-		if err != nil {
-			return false, errors.Wrapf(err, "check super_read_only on %s", pod.Name)
-		}
-		if readOnly != "1" {
-			logf.FromContext(ctx).Info("Retrying switch to GR because super_read_only is no longer enabled", "pod", pod.Name)
 			return false, nil
 		}
 	}
