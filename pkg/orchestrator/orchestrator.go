@@ -547,6 +547,9 @@ var reservedOrchestratorConfigKeys = map[string]bool{
 	"MasterFailoverDetachReplicaMasterHost":     true,
 	"DetachLostReplicasAfterMasterFailover":     true,
 	"FailMasterPromotionIfSQLThreadNotUpToDate": true,
+	// a demoted primary gets a channel built from these credentials; without
+	// the CA column it comes up with SOURCE_SSL=0
+	"ReplicationCredentialsQuery": true,
 }
 
 var failoverConfigKeys = map[string]bool{

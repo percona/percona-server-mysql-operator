@@ -165,6 +165,7 @@ func TestConfigMapDataUserConfiguration(t *testing.T) {
 			"MasterFailoverDetachReplicaMasterHost": false,
 			"DetachLostReplicasAfterMasterFailover": false,
 			"FailMasterPromotionIfSQLThreadNotUpToDate": false,
+			"ReplicationCredentialsQuery": "SELECT 'replication', 'pass'",
 			"UseSuperReadOnly": false,
 			"InstancePollSeconds": 9
 		}`
@@ -182,6 +183,7 @@ func TestConfigMapDataUserConfiguration(t *testing.T) {
 			"RaftDataDir", "SQLite3DataFile", "BackendDB",
 			"ApplyMySQLPromotionAfterMasterFailover", "MasterFailoverDetachReplicaMasterHost",
 			"DetachLostReplicasAfterMasterFailover", "FailMasterPromotionIfSQLThreadNotUpToDate",
+			"ReplicationCredentialsQuery",
 			// Re-arming orchestrator's own promotion gates would veto exactly the
 			// failovers the hook just made safe.
 			"FailMasterPromotionOnLagMinutes", "DelayMasterPromotionIfSQLThreadNotUpToDate",

@@ -64,6 +64,7 @@
   "UnseenInstanceForgetHours": 2,
   "StatusEndpoint": "/api/status",
   "UseSuperReadOnly": true,
+  "ReplicationCredentialsQuery": "SELECT User_name, User_password, @@ssl_ca FROM mysql.slave_master_info",
   "ReplicationLagQuery": "SELECT CAST((UNIX_TIMESTAMP(NOW()) - UNIX_TIMESTAMP(ts)) AS UNSIGNED INTEGER) AS 'delay' FROM sys_operator.heartbeat ORDER BY ts DESC LIMIT 1",
   "FailMasterPromotionOnLagMinutes": 0
 }
