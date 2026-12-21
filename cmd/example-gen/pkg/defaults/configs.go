@@ -18,6 +18,9 @@ defaults
   timeout connect 100500
   timeout server 28800s
 
+resolvers kubernetes
+  parse-resolv-conf
+
 frontend mysql-primary-in
   bind *:3309 accept-proxy
   bind *:3306
@@ -30,6 +33,18 @@ frontend mysql-replicas-in
   mode tcp
   option clitcpka
   default_backend mysql-replicas
+
+frontend mysqlx-in
+  bind *:33060
+  mode tcp
+  option clitcpka
+  default_backend mysql-x
+
+frontend mysql-admin-in
+  bind *:33062
+  mode tcp
+  option clitcpka
+  default_backend mysql-admin
 
 frontend stats
   bind *:8404
