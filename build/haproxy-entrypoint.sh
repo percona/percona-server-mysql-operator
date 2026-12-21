@@ -17,8 +17,10 @@ path_to_slots="${path_to_haproxy_cfg}/slots"
 # haproxy resolvers don't use the resolv.conf search list, so servers need the full name
 DOMAIN=$(awk '/^search/ { print $2; exit }' /etc/resolv.conf)
 
+# inter is also the external check's whole budget ('timeout check' doesn't apply),
+# so keep it well above a check on a loaded primary (2s+ seen under sysbench)
 # fastinter/downinter: confirm a failure and recheck a down server quickly
-SERVER_OPTIONS=${HA_SERVER_OPTIONS:-'inter 2000 fastinter 1000 downinter 2000 rise 1 fall 2 check weight 1'}
+SERVER_OPTIONS=${HA_SERVER_OPTIONS:-'inter 5000 fastinter 1000 downinter 2000 rise 1 fall 2 check weight 1'}
 
 send_proxy=''
 if [[ ${IS_PROXY_PROTOCOL} == "yes" ]]; then
