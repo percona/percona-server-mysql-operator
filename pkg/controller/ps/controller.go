@@ -1787,8 +1787,16 @@ func (r *PerconaServerMySQLReconciler) reconcileReplication(ctx context.Context,
 		return nil
 	}
 
-	if err := orchestrator.Discover(ctx, r.ClientCmd, pod, mysql.ServiceName(cr), mysql.DefaultPort); err != nil {
+	mysqlPods, err := k8s.PodsByLabels(ctx, r.Client, mysql.MatchLabels(cr), cr.Namespace)
+	if err != nil {
+		return errors.Wrap(err, "get mysql pods")
+	}
+
+	if err := r.discoverAnyInstance(ctx, cr, pod, mysqlPods); err != nil {
 		switch {
+		case errors.Is(err, errNoBootstrappedMySQL):
+			log.Info("mysql is not ready, no bootstrapped pod. skip")
+			return nil
 		case errors.Is(err, orchestrator.ErrUnauthorized):
 			log.Info("mysql is not ready, unauthorized orchestrator discover response. skip")
 			return nil
@@ -1841,11 +1849,6 @@ func (r *PerconaServerMySQLReconciler) reconcileReplication(ctx context.Context,
 		return errors.Wrap(err, "get cluster instances")
 	}
 
-	mysqlPods, err := k8s.PodsByLabels(ctx, r.Client, mysql.MatchLabels(cr), cr.Namespace)
-	if err != nil {
-		return errors.Wrap(err, "get mysql pods")
-	}
-
 	// orchestrator's post hook labels the primary after each recovery, but a
 	// single pod has none, and a label that failed once is never retried
 	if stillPrimary(primary, clusterInstances) {
@@ -1878,6 +1881,35 @@ func (r *PerconaServerMySQLReconciler) reconcileReplication(ctx context.Context,
 	}
 
 	return nil
+}
+
+var errNoBootstrappedMySQL = errors.New("no bootstrapped mysql pod")
+
+// discoverAnyInstance makes sure orchestrator knows at least one instance.
+// pods are discovered by their own address, not the service: orchestrator
+// pins the service name to the pod that answered first and fails while it's gone
+func (r *PerconaServerMySQLReconciler) discoverAnyInstance(
+	ctx context.Context,
+	cr *apiv1.PerconaServerMySQL,
+	orcPod *corev1.Pod,
+	pods []corev1.Pod,
+) error {
+	log := logf.FromContext(ctx).WithName("discoverAnyInstance")
+
+	err := errNoBootstrappedMySQL
+	for i := range pods {
+		if !bootstrapped(pods[i]) {
+			continue
+		}
+
+		err = orchestrator.Discover(ctx, r.ClientCmd, orcPod, mysql.PodFQDN(cr, &pods[i]), mysql.DefaultPort)
+		if err == nil {
+			return nil
+		}
+		log.Info("Failed to discover instance, trying the next one", "instance", pods[i].Name, "error", err.Error())
+	}
+
+	return err
 }
 
 // discoverMissingInstances registers the pods orchestrator does not know about.
