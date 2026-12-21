@@ -581,6 +581,7 @@ pipeline {
                 sh """
                     mkdir -p $WORKSPACE/src/github.com/percona
                     ln -s $WORKSPACE $WORKSPACE/src/github.com/percona/percona-server-mysql-operator
+                    GO_IMAGE_TAG=\$(grep '^go ' $WORKSPACE/go.mod | cut -d' ' -f2)
                     sg docker -c "
                         docker run \
                             --rm \
@@ -588,7 +589,7 @@ pipeline {
                             -w /go/src/github.com/percona/percona-server-mysql-operator \
                             -e GOFLAGS='-buildvcs=false' \
                             -e GO111MODULE=on \
-                            golang:1.27 sh -c '
+                            golang:\${GO_IMAGE_TAG} sh -c '
                                 go install github.com/google/go-licenses@latest;
                                 /go/bin/go-licenses csv github.com/percona/percona-server-mysql-operator/cmd/manager \
                                     | cut -d , -f 3 \
@@ -610,6 +611,7 @@ pipeline {
                 sh '''
                     mkdir -p $WORKSPACE/src/github.com/percona
                     ln -s $WORKSPACE $WORKSPACE/src/github.com/percona/percona-server-mysql-operator
+                    GO_IMAGE_TAG=$(grep '^go ' $WORKSPACE/go.mod | cut -d' ' -f2)
                     sg docker -c "
                         docker run \
                             --rm \
@@ -617,7 +619,7 @@ pipeline {
                             -w /go/src/github.com/percona/percona-server-mysql-operator \
                             -e GOFLAGS='-buildvcs=false' \
                             -e GO111MODULE=on \
-                            golang:1.27 sh -c 'go build -v -o percona-server-mysql-operator github.com/percona/percona-server-mysql-operator/cmd/manager'
+                            golang:${GO_IMAGE_TAG} sh -c 'go build -v -o percona-server-mysql-operator github.com/percona/percona-server-mysql-operator/cmd/manager'
                     "
                 '''
 
