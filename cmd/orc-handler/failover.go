@@ -616,7 +616,11 @@ func chooseCandidate(instances []*orchestrator.Instance, source, target string, 
 			return nil, nil, errors.Wrapf(errNoStartedReplica, "%d replica(s) of %s", len(replicas), source)
 		}
 
-		candidate = orchestrator.MostUpToDate(eligible)
+		best, err := orchestrator.MostUpToDate(eligible)
+		if err != nil {
+			return nil, nil, errors.Wrapf(err, "rank replicas of %s", source)
+		}
+		candidate = best
 	default:
 		return nil, nil, nil
 	}
