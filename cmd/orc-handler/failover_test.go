@@ -780,7 +780,7 @@ func TestClusterAttempt(t *testing.T) {
 		require.NoError(t, err)
 		backdateSeen(t, g, deadSource, 2*time.Hour)
 
-		err = c.attempt(t.Context(), g, deadSource, "", time.Hour, apiv1.FailoverPolicyAbort)
+		err = c.attempt(t.Context(), g, deadSource, "", time.Hour, apiv1.FailoverPolicyForce)
 
 		require.ErrorContains(t, err, "within 1h0m0s")
 		assert.Empty(t, api.calls)
