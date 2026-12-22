@@ -180,7 +180,7 @@ func (f *checkpointFlusher) observe(line string) {
 	f.engaged = true
 
 	f.log.Info("Checkpoint doesn't advance, forcing dirty pages flush",
-		append([]any{"waitSeconds", f.waits, "setting", maxDirtyPagesPctVar + "=0", "originalValues"}, orig.logValues()...)...)
+		append([]any{"waitSeconds", f.waits, "setting", maxDirtyPagesPctVar + "=0"}, orig.logValues()...)...)
 
 	if _, err := f.exec(ctx, "SET GLOBAL "+maxDirtyPagesPctVar+"=0"); err != nil {
 		// The statement may still have been applied (e.g. the connection dropped
