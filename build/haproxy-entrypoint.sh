@@ -41,6 +41,20 @@ supports_init_state() {
 	[ "$(printf '%s\n' 3.1 "${version%%-*}" | sort -V | head -n1)" = 3.1 ]
 }
 
+# separate from 'resolvers kubernetes' in haproxy-global.cfg, which a custom config replaces.
+# servers keep their last address when dns fails or a pod is gone; health checks take them down
+emit_resolvers() {
+	cat <<-EOF
+		resolvers mysql
+		  parse-resolv-conf
+		  hold nx 1d
+		  hold other 1d
+		  hold refused 1d
+		  hold timeout 1d
+
+	EOF
+}
+
 emit_backend() {
 	local name=$1
 	local port=$2
@@ -73,7 +87,7 @@ emit_backend() {
 		  balance ${balance}
 		  option external-check
 		  external-check command /opt/percona/${check_script}
-		  default-server ${options} resolvers kubernetes init-addr none on-marked-down shutdown-sessions ${extra}
+		  default-server ${options} resolvers mysql init-addr none on-marked-down shutdown-sessions ${extra}
 	EOF
 
 	# one slot per pod ordinal; slots of pods that aren't peers start disabled
@@ -109,6 +123,7 @@ if [ "$1" = 'haproxy' ]; then
 	fi
 
 	{
+		emit_resolvers
 		emit_backend mysql-primary "$MYSQL_PORT" haproxy_check_primary.sh "$send_proxy"
 		emit_backend mysql-replicas "$MYSQL_PORT" haproxy_check_replicas.sh "$send_proxy"
 		emit_backend mysql-x "$MYSQLX_PORT" haproxy_check_primary.sh "$send_proxy" mysql-primary

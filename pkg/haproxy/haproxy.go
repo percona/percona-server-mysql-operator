@@ -418,8 +418,15 @@ func mysqlMonitContainer(cr *apiv1.PerconaServerMySQL) corev1.Container {
 	// the headless service lists every pod by name, ready or not: slots follow
 	// pods existing, and health checks decide whether they take traffic
 	peerService := mysql.ProxyServiceName(cr)
+	args := []string{
+		"/opt/percona/peer-list",
+		"-on-change=/opt/percona/haproxy_add_mysql_nodes.sh",
+		"-service=$(MYSQL_SERVICE)",
+	}
 	if cr.CompareVersion("1.4.0") >= 0 {
 		peerService = mysql.ServiceName(cr)
+		// removing a peer closes its sessions, so outlast stale answers from the dns cache (30s)
+		args = append(args, "-remove-after=30")
 	}
 
 	env := []corev1.EnvVar{
@@ -485,16 +492,12 @@ func mysqlMonitContainer(cr *apiv1.PerconaServerMySQL) corev1.Container {
 	}
 
 	return corev1.Container{
-		Name:            "mysql-monit",
-		Image:           spec.Image,
-		ImagePullPolicy: spec.ImagePullPolicy,
-		Resources:       resources,
-		Command:         []string{"/opt/percona/haproxy-entrypoint.sh"},
-		Args: []string{
-			"/opt/percona/peer-list",
-			"-on-change=/opt/percona/haproxy_add_mysql_nodes.sh",
-			"-service=$(MYSQL_SERVICE)",
-		},
+		Name:                     "mysql-monit",
+		Image:                    spec.Image,
+		ImagePullPolicy:          spec.ImagePullPolicy,
+		Resources:                resources,
+		Command:                  []string{"/opt/percona/haproxy-entrypoint.sh"},
+		Args:                     args,
 		Env:                      env,
 		EnvFrom:                  spec.EnvFrom,
 		VolumeMounts:             volumeMounts,

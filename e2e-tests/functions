@@ -2204,10 +2204,10 @@ normalize_haproxy_config() {
 	local cluster=$1
 
 	awk -v cluster="${cluster}-mysql" -v ns=".${NAMESPACE}.svc." '
-		$1 == "backend" {
-			if (has_backend) print ""
-			print "backend " $2
-			has_backend = 1
+		$1 == "backend" || $1 == "resolvers" {
+			if (has_section) print ""
+			print $1 " " $2
+			has_section = 1
 			next
 		}
 		NF {

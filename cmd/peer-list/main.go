@@ -40,11 +40,12 @@ const (
 )
 
 var (
-	onChange  = flag.String("on-change", "", "Script to run on change, must accept a new line separated list of peers via stdin.")
-	onStart   = flag.String("on-start", "", "Script to run on start, must accept a new line separated list of peers via stdin.")
-	svc       = flag.String("service", "", "Governing service responsible for the DNS records of the domain this pod is in.")
-	namespace = flag.String("ns", "", "The namespace this pod is running in. If unspecified, the POD_NAMESPACE env var is used.")
-	domain    = flag.String("domain", "", "The Cluster Domain which is used by the Cluster, if not set it tries to determine it from /etc/resolv.conf file.")
+	onChange    = flag.String("on-change", "", "Script to run on change, must accept a new line separated list of peers via stdin.")
+	onStart     = flag.String("on-start", "", "Script to run on start, must accept a new line separated list of peers via stdin.")
+	svc         = flag.String("service", "", "Governing service responsible for the DNS records of the domain this pod is in.")
+	namespace   = flag.String("ns", "", "The namespace this pod is running in. If unspecified, the POD_NAMESPACE env var is used.")
+	removeAfter = flag.Int("remove-after", 0, "Report a peer as removed only after it has been missing from this many lookups in a row.")
+	domain      = flag.String("domain", "", "The Cluster Domain which is used by the Cluster, if not set it tries to determine it from /etc/resolv.conf file.")
 )
 
 func lookup(ctx context.Context, svcName string) (sets.Set[string], error) {
@@ -59,6 +60,27 @@ func lookup(ctx context.Context, svcName string) (sets.Set[string], error) {
 		endpoints.Insert(ep)
 	}
 	return endpoints, nil
+}
+
+// keepMissing adds the known peers missing from found back to it, until they have been
+// missing from more than limit lookups in a row. missed holds the count of each peer.
+func keepMissing(known, found sets.Set[string], missed map[string]int, limit int) sets.Set[string] {
+	for peer := range missed {
+		if found.Has(peer) {
+			delete(missed, peer)
+		}
+	}
+
+	peers := found.Clone()
+	for peer := range known.Difference(found) {
+		missed[peer]++
+		if missed[peer] > limit {
+			delete(missed, peer)
+			continue
+		}
+		peers.Insert(peer)
+	}
+	return peers
 }
 
 func shellOut(ctx context.Context, sendStdin, script string) {
@@ -142,6 +164,7 @@ func main() {
 	defer ticker.Stop()
 
 	peers := sets.New[string]()
+	missed := make(map[string]int)
 
 	for script != "" {
 		select {
@@ -150,10 +173,11 @@ func main() {
 			script = ""
 		case <-ticker.C:
 			newPeers, err := lookup(ctx, *svc)
+			newPeers = keepMissing(peers, newPeers, missed, *removeAfter)
 			if err != nil {
 				log.Printf("%v", err)
 
-				if lerr, ok := err.(*net.DNSError); ok && lerr.IsNotFound {
+				if lerr, ok := err.(*net.DNSError); ok && lerr.IsNotFound && len(newPeers) == 0 {
 					// Service not resolved - no endpoints, so reset peers list
 					peers = sets.New[string]()
 					continue
