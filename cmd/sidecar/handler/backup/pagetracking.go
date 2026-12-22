@@ -31,21 +31,72 @@ const (
 
 	maxDirtyPagesPctVar = "innodb_max_dirty_pages_pct"
 
+	// maxDirtyPagesPctLwmVar is lowered by MySQL together with innodb_max_dirty_pages_pct
+	// if the latter is set below it, so its original value must be restored too.
+	maxDirtyPagesPctLwmVar = "innodb_max_dirty_pages_pct_lwm"
+
 	flusherQueryTimeout = 30 * time.Second
 
 	// flushRecoveryInterval is the delay between attempts to restore the original
-	// value left by an interrupted backup, e.g. while MySQL is not reachable yet.
+	// values left by an interrupted backup, e.g. while MySQL is not reachable yet.
 	flushRecoveryInterval = 10 * time.Second
 )
 
-// defaultFlushStateFile keeps the original innodb_max_dirty_pages_pct value while
-// flushing is forced. It is on the backup logs emptyDir volume, which is writable
+// defaultFlushStateFile keeps the original innodb_max_dirty_pages_pct and
+// innodb_max_dirty_pages_pct_lwm values while flushing is forced.
+// It is on the backup logs emptyDir volume, which is writable
 // even with a read-only root filesystem and survives sidecar container restarts.
 // The name doesn't end with .log, so it is not picked up by the log collector.
 var defaultFlushStateFile = filepath.Join(mysql.BackupLogDir, "."+maxDirtyPagesPctVar+".orig")
 
 // mysqlExecFunc runs a query on the local MySQL instance and returns its output.
 type mysqlExecFunc func(ctx context.Context, query string) (string, error)
+
+// flushSettings are the original values of the variables changed by forcing flushing.
+// Setting innodb_max_dirty_pages_pct to 0 also lowers innodb_max_dirty_pages_pct_lwm
+// to 0, so both must be restored.
+type flushSettings struct {
+	maxPct string
+	lwm    string
+}
+
+// selectFlushSettingsQuery returns both values separated by a tab (mysql -N -B output).
+const selectFlushSettingsQuery = "SELECT @@GLOBAL." + maxDirtyPagesPctVar + ", @@GLOBAL." + maxDirtyPagesPctLwmVar
+
+func (s flushSettings) validate() error {
+	if err := validatePct(s.maxPct); err != nil {
+		return errors.Wrap(err, maxDirtyPagesPctVar)
+	}
+	if err := validatePct(s.lwm); err != nil {
+		return errors.Wrap(err, maxDirtyPagesPctLwmVar)
+	}
+	return nil
+}
+
+// restoreQuery sets both variables in a single statement. MySQL applies the assignments
+// in order, and innodb_max_dirty_pages_pct goes first: innodb_max_dirty_pages_pct_lwm
+// can't be set higher than the current innodb_max_dirty_pages_pct.
+func (s flushSettings) restoreQuery() string {
+	return "SET GLOBAL " + maxDirtyPagesPctVar + "=" + s.maxPct +
+		", GLOBAL " + maxDirtyPagesPctLwmVar + "=" + s.lwm
+}
+
+func (s flushSettings) logValues() []any {
+	return []any{maxDirtyPagesPctVar, s.maxPct, maxDirtyPagesPctLwmVar, s.lwm}
+}
+
+// parseFlushSettings parses the output of selectFlushSettingsQuery.
+func parseFlushSettings(out string) (flushSettings, error) {
+	fields := strings.Fields(out)
+	if len(fields) != 2 {
+		return flushSettings{}, errors.Errorf("unexpected output %q", out)
+	}
+	s := flushSettings{maxPct: fields[0], lwm: fields[1]}
+	if err := s.validate(); err != nil {
+		return flushSettings{}, err
+	}
+	return s, nil
+}
 
 // checkpointFlusher unblocks xtrabackup --page-tracking backups that wait for
 // the checkpoint LSN to reach the page tracking start LSN.
@@ -57,10 +108,11 @@ type mysqlExecFunc func(ctx context.Context, query string) (string, error)
 // xtrabackup waits indefinitely.
 //
 // checkpointFlusher receives xtrabackup's stderr and, once the wait lasts longer
-// than the threshold, sets innodb_max_dirty_pages_pct to 0 to force flushing.
-// The original value is saved to stateFile before the change and must be
+// than the threshold, sets innodb_max_dirty_pages_pct to 0 to force flushing
+// (MySQL also lowers innodb_max_dirty_pages_pct_lwm to 0).
+// The original values are saved to stateFile before the change and must be
 // restored by calling restore() when xtrabackup exits. If the sidecar is
-// interrupted before that, recoverForcedFlushing restores it from stateFile.
+// interrupted before that, recoverForcedFlushing restores them from stateFile.
 type checkpointFlusher struct {
 	log       logr.Logger
 	exec      mysqlExecFunc
@@ -72,7 +124,7 @@ type checkpointFlusher struct {
 	waits    int
 	engaged  bool
 	failed   bool
-	origPct  string
+	orig     flushSettings
 	restored bool
 }
 
@@ -115,60 +167,62 @@ func (f *checkpointFlusher) observe(line string) {
 	ctx, cancel := context.WithTimeout(context.Background(), flusherQueryTimeout)
 	defer cancel()
 
-	orig, err := f.saveOriginalValue(ctx)
+	orig, err := f.saveOriginalValues(ctx)
 	if err != nil {
 		f.failed = true
-		f.log.Error(err, "failed to save the original value, not forcing dirty pages flush", "variable", maxDirtyPagesPctVar)
+		f.log.Error(err, "failed to save the original values, not forcing dirty pages flush")
 		return
 	}
 
-	// From here on the original value is saved, so the variable is always restored:
+	// From here on the original values are saved, so the variables are always restored:
 	// by restore() or, if the sidecar is interrupted, by recoverForcedFlushing.
-	f.origPct = orig
+	f.orig = orig
 	f.engaged = true
 
 	f.log.Info("Checkpoint doesn't advance, forcing dirty pages flush",
-		"waitSeconds", f.waits, "variable", maxDirtyPagesPctVar, "originalValue", orig)
+		append([]any{"waitSeconds", f.waits, "setting", maxDirtyPagesPctVar + "=0", "originalValues"}, orig.logValues()...)...)
 
 	if _, err := f.exec(ctx, "SET GLOBAL "+maxDirtyPagesPctVar+"=0"); err != nil {
 		// The statement may still have been applied (e.g. the connection dropped
-		// after it), so restore() still sets the original value back.
+		// after it), so restore() still sets the original values back.
 		f.failed = true
 		f.log.Error(err, "failed to force dirty pages flush", "variable", maxDirtyPagesPctVar)
 	}
 }
 
-// saveOriginalValue returns the value innodb_max_dirty_pages_pct must be restored to
-// and makes sure it is saved to the state file.
+// saveOriginalValues returns the values innodb_max_dirty_pages_pct and
+// innodb_max_dirty_pages_pct_lwm must be restored to and makes sure they are saved
+// to the state file.
 // If the state file already exists, a previous change wasn't restored yet: the
-// file contains the original value, while the current value may still be 0.
-func (f *checkpointFlusher) saveOriginalValue(ctx context.Context) (string, error) {
+// file contains the original values, while the current values may still be 0.
+func (f *checkpointFlusher) saveOriginalValues(ctx context.Context) (flushSettings, error) {
 	pending, err := readStateFile(f.stateFile)
 	if err != nil {
-		return "", errors.Wrap(err, "read state file")
+		return flushSettings{}, errors.Wrap(err, "read state file")
 	}
-	if pending != "" {
-		return pending, nil
+	if pending != nil {
+		return *pending, nil
 	}
 
-	out, err := f.exec(ctx, "SELECT @@GLOBAL."+maxDirtyPagesPctVar)
+	out, err := f.exec(ctx, selectFlushSettingsQuery)
 	if err != nil {
-		return "", errors.Wrap(err, "get current value")
+		return flushSettings{}, errors.Wrap(err, "get current values")
 	}
-	orig := strings.TrimSpace(out)
-	if err := validatePct(orig); err != nil {
-		return "", errors.Wrap(err, "get current value")
+	orig, err := parseFlushSettings(out)
+	if err != nil {
+		return flushSettings{}, errors.Wrap(err, "get current values")
 	}
 
 	if err := writeStateFile(f.stateFile, orig); err != nil {
-		return "", errors.Wrap(err, "write state file")
+		return flushSettings{}, errors.Wrap(err, "write state file")
 	}
 	return orig, nil
 }
 
-// restore sets innodb_max_dirty_pages_pct back to its original value if it was changed
-// and removes the state file. After restore is called, the flusher no longer changes
-// the variable. If restore fails, the state file is kept for recoverForcedFlushing.
+// restore sets innodb_max_dirty_pages_pct and innodb_max_dirty_pages_pct_lwm back to
+// their original values if they were changed and removes the state file. After restore
+// is called, the flusher no longer changes the variables. If restore fails, the state
+// file is kept for recoverForcedFlushing.
 func (f *checkpointFlusher) restore(ctx context.Context) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -177,22 +231,22 @@ func (f *checkpointFlusher) restore(ctx context.Context) error {
 		f.restored = true
 		return nil
 	}
-	if _, err := f.exec(ctx, "SET GLOBAL "+maxDirtyPagesPctVar+"="+f.origPct); err != nil {
-		return errors.Wrapf(err, "restore %s to %s", maxDirtyPagesPctVar, f.origPct)
+	if _, err := f.exec(ctx, f.orig.restoreQuery()); err != nil {
+		return errors.Wrap(err, "restore dirty pages flushing settings")
 	}
 	f.restored = true
-	f.log.Info("Restored dirty pages flushing setting", "variable", maxDirtyPagesPctVar, "value", f.origPct)
+	f.log.Info("Restored dirty pages flushing settings", f.orig.logValues()...)
 
 	if err := removeStateFile(f.stateFile); err != nil {
-		// The value is restored. A leftover file only makes recovery set the same value again.
+		// The values are restored. A leftover file only makes recovery set the same values again.
 		f.log.Error(err, "failed to remove state file", "file", f.stateFile)
 	}
 	return nil
 }
 
-// recoverForcedFlushing restores innodb_max_dirty_pages_pct from the state file left by
-// a backup that was interrupted while flushing was forced, and removes the file.
-// It does nothing if the file doesn't exist.
+// recoverForcedFlushing restores innodb_max_dirty_pages_pct and innodb_max_dirty_pages_pct_lwm
+// from the state file left by a backup that was interrupted while flushing was forced,
+// and removes the file. It does nothing if the file doesn't exist.
 func recoverForcedFlushing(ctx context.Context, log logr.Logger, exec mysqlExecFunc, stateFile string) error {
 	orig, err := readStateFile(stateFile)
 	if err != nil {
@@ -202,25 +256,24 @@ func recoverForcedFlushing(ctx context.Context, log logr.Logger, exec mysqlExecF
 		}
 		return errors.Wrap(err, "read state file")
 	}
-	if orig == "" {
+	if orig == nil {
 		return nil
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, flusherQueryTimeout)
 	defer cancel()
 
-	if _, err := exec(ctx, "SET GLOBAL "+maxDirtyPagesPctVar+"="+orig); err != nil {
-		return errors.Wrapf(err, "restore %s to %s", maxDirtyPagesPctVar, orig)
+	if _, err := exec(ctx, orig.restoreQuery()); err != nil {
+		return errors.Wrap(err, "restore dirty pages flushing settings")
 	}
-	log.Info("Restored dirty pages flushing setting left by an interrupted backup",
-		"variable", maxDirtyPagesPctVar, "value", orig)
+	log.Info("Restored dirty pages flushing settings left by an interrupted backup", orig.logValues()...)
 
 	return removeStateFile(stateFile)
 }
 
-// startFlushRecovery restores innodb_max_dirty_pages_pct in the background if the
-// state file left by an interrupted backup exists. It retries until the value is
-// restored or the file is removed (e.g. by a backup that restored it). Recovery runs
+// startFlushRecovery restores the dirty pages flushing settings in the background if the
+// state file left by an interrupted backup exists. It retries until the values are
+// restored or the file is removed (e.g. by a backup that restored them). Recovery runs
 // under the backup lock, so it never interferes with a running backup's flusher.
 // At most one recovery runs at a time.
 func (h *Handler) startFlushRecovery() {
@@ -247,7 +300,7 @@ func (h *Handler) startFlushRecovery() {
 				if err == nil {
 					return
 				}
-				log.Error(err, "failed to restore dirty pages flushing setting left by an interrupted backup, will retry",
+				log.Error(err, "failed to restore dirty pages flushing settings left by an interrupted backup, will retry",
 					"retryIn", flushRecoveryInterval)
 			}
 
@@ -258,32 +311,34 @@ func (h *Handler) startFlushRecovery() {
 
 var errInvalidStateFile = errors.New("invalid state file")
 
-// readStateFile returns the value saved in the state file or an empty string if it doesn't exist.
-func readStateFile(path string) (string, error) {
+// readStateFile returns the values saved in the state file or nil if it doesn't exist.
+// The file has the same format as the output of selectFlushSettingsQuery:
+// innodb_max_dirty_pages_pct and innodb_max_dirty_pages_pct_lwm separated by whitespace.
+func readStateFile(path string) (*flushSettings, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return "", nil
+			return nil, nil
 		}
-		return "", err
+		return nil, err
 	}
-	value := strings.TrimSpace(string(data))
-	// The value is used in a SET statement, so only a number is accepted.
-	if err := validatePct(value); err != nil {
-		return "", errors.Wrapf(errInvalidStateFile, "%s: %v", path, err)
+	// The values are used in a SET statement, so only numbers are accepted.
+	s, err := parseFlushSettings(string(data))
+	if err != nil {
+		return nil, errors.Wrapf(errInvalidStateFile, "%s: %v", path, err)
 	}
-	return value, nil
+	return &s, nil
 }
 
-// writeStateFile writes the value atomically, so an interrupted write never leaves a partial file.
-func writeStateFile(path, value string) error {
+// writeStateFile writes the values atomically, so an interrupted write never leaves a partial file.
+func writeStateFile(path string, s flushSettings) error {
 	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp-*")
 	if err != nil {
 		return err
 	}
 	defer os.Remove(tmp.Name()) //nolint:errcheck
 
-	if _, err := tmp.WriteString(value + "\n"); err != nil {
+	if _, err := tmp.WriteString(s.maxPct + "\t" + s.lwm + "\n"); err != nil {
 		tmp.Close() //nolint:errcheck
 		return err
 	}
