@@ -14,6 +14,7 @@ MAX_SLOTS="${HA_MAX_SLOTS:-9}"
 BACKENDS='mysql-primary mysql-replicas mysql-x mysql-admin'
 # read by haproxy-entrypoint.sh, so a restarted haproxy comes up with the same slots
 SLOTS_FILE='/etc/haproxy/mysql/slots'
+HAPROXY_CFG='/etc/haproxy/mysql/haproxy.cfg'
 
 # a fresh pod runs this before haproxy has opened its socket
 wait_for_haproxy() {
@@ -58,6 +59,23 @@ haproxy_server_admin_state() {
 	else
 		echo ready
 	fi
+}
+
+# a manual reload starts from haproxy.cfg, so it has to have the current slots too
+update_haproxy_cfg() {
+	local slots
+	slots=" $(tr '\n' ' ' <"$SLOTS_FILE")"
+
+	awk -v slots="$slots" '
+		$1 == "server" {
+			sub(/ disabled/, "")
+			ordinal = $2
+			sub(/.*-/, "", ordinal)
+			if (!index(slots, " " ordinal " ")) sub(/:[0-9]+/, "& disabled")
+		}
+		{ print }
+	' "$HAPROXY_CFG" >"${HAPROXY_CFG}.tmp"
+	mv "${HAPROXY_CFG}.tmp" "$HAPROXY_CFG"
 }
 
 main() {
@@ -107,6 +125,8 @@ main() {
 		log "ERROR: haproxy is not answering on ${SOCK}"
 		exit 1
 	fi
+
+	update_haproxy_cfg
 
 	# try every slot, then fail so peer-list restarts and retries the whole set
 	local be server state failed=0
