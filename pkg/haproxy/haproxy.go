@@ -426,7 +426,7 @@ func mysqlMonitContainer(cr *apiv1.PerconaServerMySQL) corev1.Container {
 	if cr.CompareVersion("1.4.0") >= 0 {
 		peerService = mysql.ServiceName(cr)
 		// removing a peer closes its sessions, so outlast stale answers from the dns cache (30s)
-		args = append(args, "-remove-after=30")
+		args = append(args, "-remove-after=30", "-known-peers=/etc/haproxy/mysql/peers")
 	}
 
 	env := []corev1.EnvVar{

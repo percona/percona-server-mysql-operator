@@ -241,6 +241,7 @@ func TestStatefulset(t *testing.T) {
 			service, args := peerList(cluster)
 			assert.Equal(t, "cluster-mysql-proxy", service)
 			assert.NotContains(t, args, "-remove-after=30")
+			assert.NotContains(t, args, "-known-peers=/etc/haproxy/mysql/peers")
 		})
 
 		t.Run("cr >= 1.4.0 uses the headless service", func(t *testing.T) {
@@ -249,6 +250,7 @@ func TestStatefulset(t *testing.T) {
 			service, args := peerList(cluster)
 			assert.Equal(t, "cluster-mysql", service)
 			assert.Contains(t, args, "-remove-after=30")
+			assert.Contains(t, args, "-known-peers=/etc/haproxy/mysql/peers")
 		})
 	})
 

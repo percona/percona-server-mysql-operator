@@ -76,8 +76,11 @@ emit_backend() {
 
 	# writes must go to a single server even if two pass the primary check
 	local balance=first
+	local on_marked_down=' on-marked-down shutdown-sessions'
 	if [ "$name" = mysql-replicas ]; then
 		balance=roundrobin
+		# every replica goes down when the source dies, but can still serve open reads
+		on_marked_down=''
 	fi
 
 	cat <<-EOF
@@ -87,7 +90,7 @@ emit_backend() {
 		  balance ${balance}
 		  option external-check
 		  external-check command /opt/percona/${check_script}
-		  default-server ${options} resolvers mysql init-addr none on-marked-down shutdown-sessions ${extra}
+		  default-server ${options} resolvers mysql init-addr none${on_marked_down} ${extra}
 	EOF
 
 	# one slot per pod ordinal; slots of pods that aren't peers start disabled

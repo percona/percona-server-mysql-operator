@@ -25,42 +25,35 @@ MYSQL_CMDLINE="/usr/bin/timeout $TIMEOUT /usr/bin/mysql -BnN --connect-timeout=$
 CLUSTER_TYPE=${CLUSTER_TYPE:-$(/bin/cat /tmp/cluster_type)}
 IS_CLUSTERSET_REPLICA="$(/bin/cat /etc/haproxy/internal-config/is_clusterset_replica 2>/dev/null || echo 0)"
 
-# prints the other servers that are UP in this backend; 'UP 1/2' (already failing) doesn't count
-other_up_servers() {
-	echo "show stat" \
-		| /usr/bin/timeout 1 /usr/bin/socat stdio /etc/haproxy/mysql/haproxy.sock \
-		| /usr/bin/awk -F, -v b="${HAPROXY_PROXY_NAME}" -v s="${HAPROXY_SERVER_NAME}" \
-			'$1 == b && $2 != s && $2 != "BACKEND" && $18 == "UP" { print $2 }'
-}
-
-# two servers can look like a primary, e.g. an old one cut off from orchestrator. keep the one
-# behind the primary service, or the lowest ordinal if the service can't tell
-wins_tie() {
-	local others
-	others=$(other_up_servers) || return 0
-	if [[ -z ${others} ]]; then
+# two servers can look like a primary, e.g. an old one cut off from orchestrator. this one loses
+# if the elected service points to another server, unless that one is gone or says it isn't the
+# primary: after a failover the service can be behind by a few seconds
+wins_election() {
+	local elected
+	elected=$(/usr/bin/timeout 1 /usr/bin/getent ahosts "${HAPROXY_SERVER_NAME%-mysql-*}-mysql-elected" | /usr/bin/awk '{ print $1 }' | /usr/bin/sort -u)
+	if [[ -z ${elected} ]] || /bin/grep -qxF "${MYSQL_SERVER_IP}" <<<"${elected}"; then
 		return 0
 	fi
+	elected=${elected%%$'\n'*}
 
-	local primary_service="${HAPROXY_SERVER_NAME%-mysql-*}-mysql-primary"
-	local elected='' elected_ro=''
-	read -r elected elected_ro < <(MYSQL_PWD="${MONITOR_PASSWORD}" /usr/bin/timeout 1 /usr/bin/mysql -BnN -u"${MONITOR_USER}" \
-		-h "${primary_service}" -P "${MYSQL_SERVER_PORT}" -e 'select @@hostname, @@global.read_only' 2>/dev/null) || true
-
-	log WARNING "${HAPROXY_SERVER_NAME} and ${others//$'\n'/,} both look like a primary, elected: ${elected:-unknown}"
-
-	if [[ ${elected} == "${HAPROXY_SERVER_NAME}" ]]; then
-		return 0
-	elif [[ -n ${elected} ]] && /bin/grep -qxF "${elected}" <<<"${others}"; then
-		# read-only: it was just demoted and haproxy hasn't noticed yet
-		[[ ${elected_ro} == '1' ]]
-	else
-		[[ $(printf '%s\n' "${HAPROXY_SERVER_NAME}" "${others}" | /usr/bin/sort -V | /usr/bin/head -n1) == "${HAPROXY_SERVER_NAME}" ]]
+	local query='select @@global.read_only = 0'
+	if [[ ${CLUSTER_TYPE} == "group-replication" ]]; then
+		# not read_only, the primary of a clusterset replica has it on
+		query="select count(*) from performance_schema.replication_group_members where MEMBER_ID = @@global.server_uuid and MEMBER_STATE = 'ONLINE' and MEMBER_ROLE = 'PRIMARY'"
 	fi
+
+	local out
+	out=$(MYSQL_PWD="${MONITOR_PASSWORD}" /usr/bin/timeout 2 /usr/bin/mysql -BnN --connect-timeout=1 -u"${MONITOR_USER}" \
+		-h "${elected}" -P "${MYSQL_SERVER_PORT}" -e "${query}" 2>&1) || true
+
+	log WARNING "${HAPROXY_SERVER_NAME} looks like a primary but ${elected} is elected, which answered: ${out//[$'\n\"']/ }"
+
+	# 2003: can't connect. any other error is a server that is up but slow
+	/bin/grep -qx 0 <<<"${out}" || [[ ${out} == *'ERROR 2003 '* ]]
 }
 
 exit_ok() {
-	if ! wins_tie; then
+	if ! wins_election; then
 		log WARNING "${MYSQL_SERVER_IP}:${MYSQL_SERVER_PORT} for backend ${HAPROXY_PROXY_NAME} is NOT OK: another server is the primary"
 		exit 1
 	fi
@@ -68,15 +61,24 @@ exit_ok() {
 	exit 0
 }
 
+# a slot keeps its last address, which may belong to another cluster's pod by now
+check_hostname() {
+	if [[ -n $1 ]] && [[ $1 != "${HAPROXY_SERVER_NAME}" ]]; then
+		log ERROR "${MYSQL_SERVER_IP}:${MYSQL_SERVER_PORT} for backend ${HAPROXY_PROXY_NAME} is NOT OK: it is $1, not ${HAPROXY_SERVER_NAME}"
+		exit 1
+	fi
+}
+
 check_async() {
-	local VALUES=$(MYSQL_PWD="${MONITOR_PASSWORD}" ${MYSQL_CMDLINE} -e "select concat(concat(@@global.read_only,',', @@global.super_read_only));select service_state from performance_schema.replication_connection_status where channel_name='';select service_state from performance_schema.replication_applier_status where channel_name='';")
+	local VALUES=$(MYSQL_PWD="${MONITOR_PASSWORD}" ${MYSQL_CMDLINE} -e "select @@hostname;select concat(concat(@@global.read_only,',', @@global.super_read_only));select service_state from performance_schema.replication_connection_status where channel_name='';select service_state from performance_schema.replication_applier_status where channel_name='';")
 
 	# shellcheck disable=SC2207
 	local REPLICATION_STATUS=($(echo "$VALUES" | /bin/tr "," "\n"))
-	local READ_ONLY=${REPLICATION_STATUS[0]}
-	local SUPER_RO=${REPLICATION_STATUS[1]}
-	local REP_IO_STATUS=${REPLICATION_STATUS[2]}
-	local REP_SQL_STATUS=${REPLICATION_STATUS[3]}
+	check_hostname "${REPLICATION_STATUS[0]}"
+	local READ_ONLY=${REPLICATION_STATUS[1]}
+	local SUPER_RO=${REPLICATION_STATUS[2]}
+	local REP_IO_STATUS=${REPLICATION_STATUS[3]}
+	local REP_SQL_STATUS=${REPLICATION_STATUS[4]}
 
 	log INFO "${MYSQL_SERVER_IP}:${MYSQL_SERVER_PORT} Super_Read_Only: ${SUPER_RO} Read_Only: ${READ_ONLY} Replica_IO_Running: ${REP_IO_STATUS} Replica_SQL_Running: ${REP_SQL_STATUS}"
 
@@ -89,15 +91,16 @@ check_async() {
 }
 
 check_gr() {
-	local VALUES=$(MYSQL_PWD="${MONITOR_PASSWORD}" ${MYSQL_CMDLINE} -e "select concat(@@global.read_only,',',@@global.super_read_only,',',m.MEMBER_STATE,',',m.MEMBER_ROLE,',',ifnull(s.COUNT_TRANSACTIONS_REMOTE_IN_APPLIER_QUEUE,0)) from performance_schema.replication_group_members m left join performance_schema.replication_group_member_stats s using (MEMBER_ID) where m.MEMBER_ID = @@global.server_uuid;")
+	local VALUES=$(MYSQL_PWD="${MONITOR_PASSWORD}" ${MYSQL_CMDLINE} -e "select @@hostname;select concat(@@global.read_only,',',@@global.super_read_only,',',m.MEMBER_STATE,',',m.MEMBER_ROLE,',',ifnull(s.COUNT_TRANSACTIONS_REMOTE_IN_APPLIER_QUEUE,0)) from performance_schema.replication_group_members m left join performance_schema.replication_group_member_stats s using (MEMBER_ID) where m.MEMBER_ID = @@global.server_uuid;")
 
 	# shellcheck disable=SC2207
 	local REPLICATION_STATUS=($(echo "$VALUES" | /bin/tr "," "\n"))
-	local READ_ONLY=${REPLICATION_STATUS[0]}
-	local SUPER_RO=${REPLICATION_STATUS[1]}
-	local NODE_STATUS=${REPLICATION_STATUS[2]}
-	local MEMBER_ROLE=${REPLICATION_STATUS[3]}
-	local APPLIER_QUEUE=${REPLICATION_STATUS[4]}
+	check_hostname "${REPLICATION_STATUS[0]}"
+	local READ_ONLY=${REPLICATION_STATUS[1]}
+	local SUPER_RO=${REPLICATION_STATUS[2]}
+	local NODE_STATUS=${REPLICATION_STATUS[3]}
+	local MEMBER_ROLE=${REPLICATION_STATUS[4]}
+	local APPLIER_QUEUE=${REPLICATION_STATUS[5]}
 
 	log INFO "${MYSQL_SERVER_IP}:${MYSQL_SERVER_PORT} Super_Read_Only: ${SUPER_RO} Read_Only: ${READ_ONLY} Node_Status: ${NODE_STATUS} Member_Role: ${MEMBER_ROLE} Applier_Queue: ${APPLIER_QUEUE} Is_Clusterset_Replica: ${IS_CLUSTERSET_REPLICA}"
 
