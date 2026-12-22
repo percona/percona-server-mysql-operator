@@ -2,6 +2,7 @@ package backup
 
 import (
 	"context"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -14,6 +15,7 @@ import (
 	"github.com/pkg/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 )
 
 // fakeMySQL emulates how MySQL handles innodb_max_dirty_pages_pct and
@@ -54,7 +56,7 @@ func (m *fakeMySQL) exec(_ context.Context, query string) (string, error) {
 			return "", m.setErr
 		}
 		// Assignments are applied in order, like MySQL does.
-		for _, assignment := range strings.Split(strings.TrimPrefix(query, "SET "), ", ") {
+		for assignment := range strings.SplitSeq(strings.TrimPrefix(query, "SET "), ", ") {
 			name, value, ok := strings.Cut(strings.TrimPrefix(assignment, "GLOBAL "), "=")
 			if !ok {
 				return "", errors.Errorf("unexpected query %q", query)
@@ -100,6 +102,13 @@ var (
 	origSettings   = flushSettings{maxPct: "90.000000", lwm: "10.000000"}
 	forcedSettings = flushSettings{maxPct: "0", lwm: "0"}
 )
+
+// testLogger is configured like the sidecar logger (development mode), so a log call
+// with an odd number of key/value arguments panics instead of passing silently.
+func testLogger(t *testing.T) logr.Logger {
+	t.Helper()
+	return zap.New(zap.UseDevMode(true), zap.WriteTo(io.Discard))
+}
 
 func writeLines(t *testing.T, f *checkpointFlusher, line string, n int) {
 	t.Helper()
@@ -154,7 +163,7 @@ func TestCheckpointFlusher(t *testing.T) {
 	t.Run("does nothing below threshold", func(t *testing.T) {
 		db := newFakeMySQL("90.000000", "10.000000")
 		state := stateFilePath(t)
-		f := newCheckpointFlusher(logr.Discard(), db.exec, state)
+		f := newCheckpointFlusher(testLogger(t), db.exec, state)
 
 		writeLines(t, f, otherLine, 100)
 		writeLines(t, f, waitLine, pageTrackingWaitThreshold-1)
@@ -169,7 +178,7 @@ func TestCheckpointFlusher(t *testing.T) {
 	t.Run("saves original values, forces flushing once and restores both", func(t *testing.T) {
 		db := newFakeMySQL("90.000000", "10.000000")
 		state := stateFilePath(t)
-		f := newCheckpointFlusher(logr.Discard(), db.exec, state)
+		f := newCheckpointFlusher(testLogger(t), db.exec, state)
 
 		writeLines(t, f, waitLine, pageTrackingWaitThreshold)
 		values, _ := db.get()
@@ -195,7 +204,7 @@ func TestCheckpointFlusher(t *testing.T) {
 
 	t.Run("handles lines split across writes", func(t *testing.T) {
 		db := newFakeMySQL("75.000000", "5.000000")
-		f := newCheckpointFlusher(logr.Discard(), db.exec, stateFilePath(t))
+		f := newCheckpointFlusher(testLogger(t), db.exec, stateFilePath(t))
 
 		data := strings.Repeat(otherLine+waitLine, pageTrackingWaitThreshold)
 		for i := 0; i < len(data); i += 7 {
@@ -213,7 +222,7 @@ func TestCheckpointFlusher(t *testing.T) {
 
 	t.Run("incomplete line is not counted", func(t *testing.T) {
 		db := newFakeMySQL("90.000000", "10.000000")
-		f := newCheckpointFlusher(logr.Discard(), db.exec, stateFilePath(t))
+		f := newCheckpointFlusher(testLogger(t), db.exec, stateFilePath(t))
 
 		writeLines(t, f, waitLine, pageTrackingWaitThreshold-1)
 		writeLines(t, f, strings.TrimSuffix(waitLine, "\n"), 1)
@@ -225,7 +234,7 @@ func TestCheckpointFlusher(t *testing.T) {
 		db := newFakeMySQL("90.000000", "10.000000")
 		db.getErr = errors.New("access denied")
 		state := stateFilePath(t)
-		f := newCheckpointFlusher(logr.Discard(), db.exec, state)
+		f := newCheckpointFlusher(testLogger(t), db.exec, state)
 
 		writeLines(t, f, waitLine, pageTrackingWaitThreshold+20)
 
@@ -242,7 +251,7 @@ func TestCheckpointFlusher(t *testing.T) {
 	t.Run("does not force flushing if a value is invalid", func(t *testing.T) {
 		db := newFakeMySQL("90.000000", "not-a-number")
 		state := stateFilePath(t)
-		f := newCheckpointFlusher(logr.Discard(), db.exec, state)
+		f := newCheckpointFlusher(testLogger(t), db.exec, state)
 
 		writeLines(t, f, waitLine, pageTrackingWaitThreshold)
 
@@ -254,7 +263,7 @@ func TestCheckpointFlusher(t *testing.T) {
 	t.Run("does not force flushing if the state file can't be written", func(t *testing.T) {
 		db := newFakeMySQL("90.000000", "10.000000")
 		state := filepath.Join(t.TempDir(), "missing-dir", "state")
-		f := newCheckpointFlusher(logr.Discard(), db.exec, state)
+		f := newCheckpointFlusher(testLogger(t), db.exec, state)
 
 		writeLines(t, f, waitLine, pageTrackingWaitThreshold+20)
 
@@ -270,7 +279,7 @@ func TestCheckpointFlusher(t *testing.T) {
 		db := newFakeMySQL("90.000000", "10.000000")
 		db.setErr = errors.New("connection lost")
 		state := stateFilePath(t)
-		f := newCheckpointFlusher(logr.Discard(), db.exec, state)
+		f := newCheckpointFlusher(testLogger(t), db.exec, state)
 
 		writeLines(t, f, waitLine, pageTrackingWaitThreshold+20)
 		_, queries := db.get()
@@ -287,7 +296,7 @@ func TestCheckpointFlusher(t *testing.T) {
 	t.Run("keeps state file if restoring fails", func(t *testing.T) {
 		db := newFakeMySQL("90.000000", "10.000000")
 		state := stateFilePath(t)
-		f := newCheckpointFlusher(logr.Discard(), db.exec, state)
+		f := newCheckpointFlusher(testLogger(t), db.exec, state)
 
 		writeLines(t, f, waitLine, pageTrackingWaitThreshold)
 		db.setErr = errors.New("connection refused")
@@ -301,7 +310,7 @@ func TestCheckpointFlusher(t *testing.T) {
 		db := newFakeMySQL("0.000000", "0.000000")
 		state := stateFilePath(t)
 		require.NoError(t, writeStateFile(state, origSettings))
-		f := newCheckpointFlusher(logr.Discard(), db.exec, state)
+		f := newCheckpointFlusher(testLogger(t), db.exec, state)
 
 		writeLines(t, f, waitLine, pageTrackingWaitThreshold)
 		require.NoError(t, f.restore(ctx))
@@ -314,7 +323,7 @@ func TestCheckpointFlusher(t *testing.T) {
 
 	t.Run("does not force flushing after restore", func(t *testing.T) {
 		db := newFakeMySQL("90.000000", "10.000000")
-		f := newCheckpointFlusher(logr.Discard(), db.exec, stateFilePath(t))
+		f := newCheckpointFlusher(testLogger(t), db.exec, stateFilePath(t))
 
 		require.NoError(t, f.restore(ctx))
 		writeLines(t, f, waitLine, pageTrackingWaitThreshold)
@@ -328,7 +337,7 @@ func TestRecoverForcedFlushing(t *testing.T) {
 
 	t.Run("no state file", func(t *testing.T) {
 		db := newFakeMySQL("90.000000", "10.000000")
-		require.NoError(t, recoverForcedFlushing(ctx, logr.Discard(), db.exec, stateFilePath(t)))
+		require.NoError(t, recoverForcedFlushing(ctx, testLogger(t), db.exec, stateFilePath(t)))
 		_, queries := db.get()
 		assert.Empty(t, queries)
 	})
@@ -338,7 +347,7 @@ func TestRecoverForcedFlushing(t *testing.T) {
 		state := stateFilePath(t)
 		require.NoError(t, writeStateFile(state, origSettings))
 
-		require.NoError(t, recoverForcedFlushing(ctx, logr.Discard(), db.exec, state))
+		require.NoError(t, recoverForcedFlushing(ctx, testLogger(t), db.exec, state))
 		values, queries := db.get()
 		assert.Equal(t, origSettings, values)
 		assert.Equal(t, []string{restoreQuery}, queries)
@@ -351,7 +360,7 @@ func TestRecoverForcedFlushing(t *testing.T) {
 		state := stateFilePath(t)
 		require.NoError(t, writeStateFile(state, origSettings))
 
-		assert.Error(t, recoverForcedFlushing(ctx, logr.Discard(), db.exec, state))
+		assert.Error(t, recoverForcedFlushing(ctx, testLogger(t), db.exec, state))
 		assert.Equal(t, &origSettings, readState(t, state))
 	})
 
@@ -366,7 +375,7 @@ func TestRecoverForcedFlushing(t *testing.T) {
 			state := stateFilePath(t)
 			require.NoError(t, os.WriteFile(state, []byte(content), 0o600))
 
-			require.NoError(t, recoverForcedFlushing(ctx, logr.Discard(), db.exec, state))
+			require.NoError(t, recoverForcedFlushing(ctx, testLogger(t), db.exec, state))
 			_, queries := db.get()
 			assert.Empty(t, queries)
 			assert.NoFileExists(t, state)
