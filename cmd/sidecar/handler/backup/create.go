@@ -180,7 +180,7 @@ func (h *Handler) createBackupHandler(w http.ResponseWriter, req *http.Request) 
 	xbErrWriter := logWriter
 	restoreFlushing := func() {}
 	if usesPageTracking(&backupConf) {
-		flusher := newCheckpointFlusher(log, h.mysqlExecFunc)
+		flusher := newCheckpointFlusher(log, h.mysqlExecFunc, h.flushStateFile)
 		xbErrWriter = io.MultiWriter(logWriter, flusher)
 		restoreFlushing = func() {
 			ctx, cancel := context.WithTimeout(context.Background(), flusherQueryTimeout)

@@ -234,6 +234,44 @@ func recoverForcedFlushing(ctx context.Context, log logr.Logger, exec mysqlExecF
 	return removeStateFile(stateFile)
 }
 
+// startFlushRecovery restores innodb_max_dirty_pages_pct in the background if the
+// state file left by an interrupted backup exists. It retries until the value is
+// restored or the file is removed (e.g. by a backup that restored it). Recovery runs
+// under the backup lock, so it never interferes with a running backup's flusher.
+// At most one recovery runs at a time.
+func (h *Handler) startFlushRecovery() {
+	if _, err := os.Stat(h.flushStateFile); os.IsNotExist(err) {
+		return
+	}
+	if !h.flushRecoveryRunning.CompareAndSwap(false, true) {
+		return
+	}
+
+	log := logf.Log.WithName("sidecar").WithName("pagetracking recovery")
+
+	go func() {
+		defer h.flushRecoveryRunning.Store(false)
+
+		for {
+			if _, err := os.Stat(h.flushStateFile); os.IsNotExist(err) {
+				return
+			}
+
+			if h.status.tryRunBackup() {
+				err := recoverForcedFlushing(context.Background(), log, h.mysqlExecFunc, h.flushStateFile)
+				h.status.doneBackup()
+				if err == nil {
+					return
+				}
+				log.Error(err, "failed to restore dirty pages flushing setting left by an interrupted backup, will retry",
+					"retryIn", flushRecoveryInterval)
+			}
+
+			time.Sleep(flushRecoveryInterval)
+		}
+	}()
+}
+
 var errInvalidStateFile = errors.New("invalid state file")
 
 // readStateFile returns the value saved in the state file or an empty string if it doesn't exist.
