@@ -33,6 +33,28 @@ check_hostname() {
 	fi
 }
 
+# clients of the old primary must reconnect, but only once there is a new one:
+# a primary that was just slow keeps its sessions
+close_old_primary_sessions() {
+	local sock='/etc/haproxy/mysql/haproxy.sock'
+	local cmd
+
+	# show stat: 1 proxy, 2 server, 5 current sessions, 18 status
+	echo 'show stat' | /usr/bin/socat -t 2 stdio "$sock" \
+		| /usr/bin/awk -F, -v self="${HAPROXY_SERVER_NAME}" \
+			'$1 ~ /^mysql-(primary|x|admin)$/ && $2 != self && $2 != "BACKEND" && $5 > 0 && $18 ~ /^DOWN/ { print "shutdown sessions server " $1 "/" $2 }' \
+		| while read -r cmd; do
+			log INFO "${HAPROXY_SERVER_NAME} is the primary: ${cmd}"
+			echo "$cmd" | /usr/bin/socat -t 2 stdio "$sock"
+		done
+}
+
+pass() {
+	log INFO "${MYSQL_SERVER_IP}:${MYSQL_SERVER_PORT} for backend ${HAPROXY_PROXY_NAME} is OK"
+	close_old_primary_sessions || true
+	exit 0
+}
+
 check_async() {
 	local VALUES=$(MYSQL_PWD="${MONITOR_PASSWORD}" ${MYSQL_CMDLINE} -e "select @@hostname;select concat(concat(@@global.read_only,',', @@global.super_read_only));select service_state from performance_schema.replication_connection_status where channel_name='';select service_state from performance_schema.replication_applier_status where channel_name='';")
 
@@ -47,8 +69,7 @@ check_async() {
 	log INFO "${MYSQL_SERVER_IP}:${MYSQL_SERVER_PORT} Super_Read_Only: ${SUPER_RO} Read_Only: ${READ_ONLY} Replica_IO_Running: ${REP_IO_STATUS} Replica_SQL_Running: ${REP_SQL_STATUS}"
 
 	if [[ ${SUPER_RO} == '0' ]] && [[ ${READ_ONLY} == '0' ]] && [[ ${REP_IO_STATUS} != 'ON' ]] && [[ ${REP_SQL_STATUS} != 'ON' ]]; then
-		log INFO "${MYSQL_SERVER_IP}:${MYSQL_SERVER_PORT} for backend ${HAPROXY_PROXY_NAME} is OK"
-		exit 0
+		pass
 	else
 		log INFO "${MYSQL_SERVER_IP}:${MYSQL_SERVER_PORT} for backend ${HAPROXY_PROXY_NAME} is NOT OK"
 		exit 1
@@ -70,11 +91,9 @@ check_gr() {
 	log INFO "${MYSQL_SERVER_IP}:${MYSQL_SERVER_PORT} Super_Read_Only: ${SUPER_RO} Read_Only: ${READ_ONLY} Node_Status: ${NODE_STATUS} Member_Role: ${MEMBER_ROLE} Applier_Queue: ${APPLIER_QUEUE} Is_Clusterset_Replica: ${IS_CLUSTERSET_REPLICA}"
 
 	if [[ ${IS_CLUSTERSET_REPLICA} == '1' ]] && [[ ${MEMBER_ROLE} == 'PRIMARY' ]] && [[ ${NODE_STATUS} == "ONLINE" ]] && [[ ${SUPER_RO} == '1' ]] && [[ ${READ_ONLY} == '1' ]]; then
-		log INFO "${MYSQL_SERVER_IP}:${MYSQL_SERVER_PORT} for backend ${HAPROXY_PROXY_NAME} is OK"
-		exit 0
+		pass
 	elif [[ ${MEMBER_ROLE} == 'PRIMARY' ]] && [[ ${SUPER_RO} == '0' ]] && [[ ${READ_ONLY} == '0' ]] && [[ ${NODE_STATUS} == "ONLINE" ]]; then
-		log INFO "${MYSQL_SERVER_IP}:${MYSQL_SERVER_PORT} for backend ${HAPROXY_PROXY_NAME} is OK"
-		exit 0
+		pass
 	elif [[ ${IS_CLUSTERSET_REPLICA} != '1' ]] && [[ ${MEMBER_ROLE} == 'PRIMARY' ]] && [[ ${NODE_STATUS} == "ONLINE" ]] && [[ ${READ_ONLY} == '1' ]]; then
 		log WARNING "${MYSQL_SERVER_IP}:${MYSQL_SERVER_PORT} is PRIMARY but not writable yet: ${APPLIER_QUEUE} transactions in applier queue"
 		log INFO "${MYSQL_SERVER_IP}:${MYSQL_SERVER_PORT} for backend ${HAPROXY_PROXY_NAME} is NOT OK"
