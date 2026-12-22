@@ -1721,7 +1721,7 @@ func (r *PerconaServerMySQLReconciler) reconcileReplication(ctx context.Context,
 
 	// orchestrator's post hook labels the primary after each recovery, but a
 	// single pod has none, and a label that failed once is never retried
-	if writable && !inTakeover(primary) {
+	if writable && !inTakeover(primary) && stillPrimary(primary, clusterInstances) {
 		if err := r.ensurePrimaryLabel(ctx, mysqlPods, primary.Alias); err != nil {
 			return errors.Wrap(err, "ensure primary label")
 		}
