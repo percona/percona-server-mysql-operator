@@ -131,10 +131,6 @@ func PrimaryServiceName(cr *apiv1.PerconaServerMySQL) string {
 	return Name(cr) + "-primary"
 }
 
-func InternalPrimaryServiceName(cr *apiv1.PerconaServerMySQL) string {
-	return cr.Name + "-primary-internal"
-}
-
 func ConfigMapName(cr *apiv1.PerconaServerMySQL) string {
 	return Name(cr)
 }
@@ -637,29 +633,6 @@ func PrimaryService(cr *apiv1.PerconaServerMySQL) *corev1.Service {
 			AllocateLoadBalancerNodePorts: allocateLoadBalancerNodePorts,
 			InternalTrafficPolicy:         expose.InternalTrafficPolicy,
 			ExternalTrafficPolicy:         externalTrafficPolicy,
-		},
-	}
-}
-
-// InternalPrimaryService resolves to the pod that has the primary label, ready or not.
-// haproxy_check_primary.sh uses it to pick one when two servers look like a primary.
-func InternalPrimaryService(cr *apiv1.PerconaServerMySQL) *corev1.Service {
-	selector := MatchLabels(cr)
-	selector[naming.LabelMySQLPrimary] = "true"
-
-	return &corev1.Service{
-		APIVersion:  "v1",
-		Kind:        "Service",
-		Name:        InternalPrimaryServiceName(cr),
-		Namespace:   cr.Namespace,
-		Labels:      Labels(cr),
-		Annotations: cr.GlobalAnnotations(),
-		Spec: corev1.ServiceSpec{
-			Type:                     corev1.ServiceTypeClusterIP,
-			ClusterIP:                "None",
-			Ports:                    servicePorts(cr),
-			Selector:                 selector,
-			PublishNotReadyAddresses: true,
 		},
 	}
 }

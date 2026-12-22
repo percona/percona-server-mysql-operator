@@ -864,26 +864,6 @@ func TestPrimaryServiceName(t *testing.T) {
 	assert.Equal(t, "my-cluster-mysql-primary", serviceName)
 }
 
-func TestInternalPrimaryService(t *testing.T) {
-	for _, clusterType := range []apiv1.ClusterType{apiv1.ClusterTypeAsync, apiv1.ClusterTypeGR} {
-		t.Run(string(clusterType), func(t *testing.T) {
-			cr := &apiv1.PerconaServerMySQL{
-				Name:      "my-cluster",
-				Namespace: "test-namespace",
-				Spec: apiv1.PerconaServerMySQLSpec{
-					MySQL: apiv1.MySQLSpec{ClusterType: clusterType},
-				},
-			}
-
-			svc := InternalPrimaryService(cr)
-			assert.Equal(t, "my-cluster-primary-internal", svc.Name)
-			assert.Equal(t, "None", svc.Spec.ClusterIP)
-			assert.True(t, svc.Spec.PublishNotReadyAddresses)
-			assert.Equal(t, "true", svc.Spec.Selector[naming.LabelMySQLPrimary])
-		})
-	}
-}
-
 func TestBackupVolumeMounts(t *testing.T) {
 	cr := &apiv1.PerconaServerMySQL{
 		Name:      "ps-cluster1",

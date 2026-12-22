@@ -25,42 +25,6 @@ MYSQL_CMDLINE="/usr/bin/timeout $TIMEOUT /usr/bin/mysql -BnN --connect-timeout=$
 CLUSTER_TYPE=${CLUSTER_TYPE:-$(/bin/cat /tmp/cluster_type)}
 IS_CLUSTERSET_REPLICA="$(/bin/cat /etc/haproxy/internal-config/is_clusterset_replica 2>/dev/null || echo 0)"
 
-# two servers can look like a primary, e.g. an old one cut off from orchestrator. this one loses
-# if the internal primary service points to another server, unless that one is gone or says it
-# isn't the primary: after a failover the service can be behind by a few seconds
-wins_election() {
-	local elected
-	elected=$(/usr/bin/timeout 1 /usr/bin/getent ahosts "${HAPROXY_SERVER_NAME%-mysql-*}-primary-internal" | /usr/bin/awk '{ print $1 }' | /usr/bin/sort -u)
-	if [[ -z ${elected} ]] || /bin/grep -qxF "${MYSQL_SERVER_IP}" <<<"${elected}"; then
-		return 0
-	fi
-	elected=${elected%%$'\n'*}
-
-	local query='select @@global.read_only = 0'
-	if [[ ${CLUSTER_TYPE} == "group-replication" ]]; then
-		# not read_only, the primary of a clusterset replica has it on
-		query="select count(*) from performance_schema.replication_group_members where MEMBER_ID = @@global.server_uuid and MEMBER_STATE = 'ONLINE' and MEMBER_ROLE = 'PRIMARY'"
-	fi
-
-	local out
-	out=$(MYSQL_PWD="${MONITOR_PASSWORD}" /usr/bin/timeout 2 /usr/bin/mysql -BnN --connect-timeout=1 -u"${MONITOR_USER}" \
-		-h "${elected}" -P "${MYSQL_SERVER_PORT}" -e "${query}" 2>&1) || true
-
-	log WARNING "${HAPROXY_SERVER_NAME} looks like a primary but ${elected} is elected, which answered: ${out//[$'\n\"']/ }"
-
-	# 2003: can't connect. any other error is a server that is up but slow
-	/bin/grep -qx 0 <<<"${out}" || [[ ${out} == *'ERROR 2003 '* ]]
-}
-
-exit_ok() {
-	if ! wins_election; then
-		log WARNING "${MYSQL_SERVER_IP}:${MYSQL_SERVER_PORT} for backend ${HAPROXY_PROXY_NAME} is NOT OK: another server is the primary"
-		exit 1
-	fi
-	log INFO "${MYSQL_SERVER_IP}:${MYSQL_SERVER_PORT} for backend ${HAPROXY_PROXY_NAME} is OK"
-	exit 0
-}
-
 # a slot keeps its last address, which may belong to another cluster's pod by now
 check_hostname() {
 	if [[ -n $1 ]] && [[ $1 != "${HAPROXY_SERVER_NAME}" ]]; then
@@ -83,7 +47,8 @@ check_async() {
 	log INFO "${MYSQL_SERVER_IP}:${MYSQL_SERVER_PORT} Super_Read_Only: ${SUPER_RO} Read_Only: ${READ_ONLY} Replica_IO_Running: ${REP_IO_STATUS} Replica_SQL_Running: ${REP_SQL_STATUS}"
 
 	if [[ ${SUPER_RO} == '0' ]] && [[ ${READ_ONLY} == '0' ]] && [[ ${REP_IO_STATUS} != 'ON' ]] && [[ ${REP_SQL_STATUS} != 'ON' ]]; then
-		exit_ok
+		log INFO "${MYSQL_SERVER_IP}:${MYSQL_SERVER_PORT} for backend ${HAPROXY_PROXY_NAME} is OK"
+		exit 0
 	else
 		log INFO "${MYSQL_SERVER_IP}:${MYSQL_SERVER_PORT} for backend ${HAPROXY_PROXY_NAME} is NOT OK"
 		exit 1
@@ -105,9 +70,11 @@ check_gr() {
 	log INFO "${MYSQL_SERVER_IP}:${MYSQL_SERVER_PORT} Super_Read_Only: ${SUPER_RO} Read_Only: ${READ_ONLY} Node_Status: ${NODE_STATUS} Member_Role: ${MEMBER_ROLE} Applier_Queue: ${APPLIER_QUEUE} Is_Clusterset_Replica: ${IS_CLUSTERSET_REPLICA}"
 
 	if [[ ${IS_CLUSTERSET_REPLICA} == '1' ]] && [[ ${MEMBER_ROLE} == 'PRIMARY' ]] && [[ ${NODE_STATUS} == "ONLINE" ]] && [[ ${SUPER_RO} == '1' ]] && [[ ${READ_ONLY} == '1' ]]; then
-		exit_ok
+		log INFO "${MYSQL_SERVER_IP}:${MYSQL_SERVER_PORT} for backend ${HAPROXY_PROXY_NAME} is OK"
+		exit 0
 	elif [[ ${MEMBER_ROLE} == 'PRIMARY' ]] && [[ ${SUPER_RO} == '0' ]] && [[ ${READ_ONLY} == '0' ]] && [[ ${NODE_STATUS} == "ONLINE" ]]; then
-		exit_ok
+		log INFO "${MYSQL_SERVER_IP}:${MYSQL_SERVER_PORT} for backend ${HAPROXY_PROXY_NAME} is OK"
+		exit 0
 	elif [[ ${IS_CLUSTERSET_REPLICA} != '1' ]] && [[ ${MEMBER_ROLE} == 'PRIMARY' ]] && [[ ${NODE_STATUS} == "ONLINE" ]] && [[ ${READ_ONLY} == '1' ]]; then
 		log WARNING "${MYSQL_SERVER_IP}:${MYSQL_SERVER_PORT} is PRIMARY but not writable yet: ${APPLIER_QUEUE} transactions in applier queue"
 		log INFO "${MYSQL_SERVER_IP}:${MYSQL_SERVER_PORT} for backend ${HAPROXY_PROXY_NAME} is NOT OK"
