@@ -470,6 +470,10 @@ func (c *cluster) failover(ctx context.Context, g *gate, source, target, sourceU
 // that refuses -source-uuid while parsing its flags, before it touches
 // anything, so it runs again without the check.
 func fetchStranded(ctx context.Context, c *cluster, source, candidate string, timeout time.Duration, sourceUUID string, check bool) error {
+	if check && sourceUUID == "" {
+		log.Info("The server_uuid of the failed primary is unknown, fetching without the source identity check", "source", source)
+	}
+
 	err := runWorker(ctx, c, source, candidate, workerArgs(timeout, sourceUUID, check)...)
 	if err == nil || !strings.Contains(err.Error(), "flag provided but not defined: -source-uuid") {
 		return err

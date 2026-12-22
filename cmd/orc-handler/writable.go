@@ -48,7 +48,12 @@ func checkWritable(ctx context.Context, source string) error {
 		return errors.Wrap(err, "get cluster instances")
 	}
 
-	if err := sourceHoldsReplicas(instances, source); err != nil {
+	err = sourceHoldsReplicas(instances, source)
+	if errors.Is(err, errUnreadGTIDSet) {
+		// says nothing about the data, the next recovery reads it again
+		return errors.Wrapf(err, "refuse to make %s writable", source)
+	}
+	if err != nil {
 		if notifyErr := notify(ctx, g, source, corev1.EventTypeWarning, naming.EventFailoverBlocked,
 			"Refusing to make %s writable: %s. Its data was likely lost, so it must not become the primary.",
 			source, err); notifyErr != nil {
@@ -61,6 +66,21 @@ func checkWritable(ctx context.Context, source string) error {
 	return nil
 }
 
+var errUnreadGTIDSet = errors.New("orchestrator could not read the GTID set")
+
+// readGTIDSet returns the instance's executed GTID set. Orchestrator stores an
+// instance whose GTID query failed with an empty set, which only the equally
+// empty server_uuid tells from a server without transactions.
+func readGTIDSet(instance *orchestrator.Instance) (gtid.Set, error) {
+	if instance.ServerUUID == "" {
+		return nil, fmt.Errorf("%w of %s", errUnreadGTIDSet, instance.Key.Hostname)
+	}
+
+	set, err := gtid.Parse(instance.ExecutedGtidSet)
+
+	return set, errors.Wrapf(err, "parse the GTID set of %s", instance.Key.Hostname)
+}
+
 func sourceHoldsReplicas(instances []*orchestrator.Instance, source string) error {
 	var sourceSet gtid.Set
 
@@ -69,9 +89,9 @@ func sourceHoldsReplicas(instances []*orchestrator.Instance, source string) erro
 			continue
 		}
 
-		set, err := gtid.Parse(instance.ExecutedGtidSet)
+		set, err := readGTIDSet(instance)
 		if err != nil {
-			return errors.Wrapf(err, "parse the GTID set of %s", source)
+			return err
 		}
 		sourceSet = set
 	}
@@ -80,9 +100,9 @@ func sourceHoldsReplicas(instances []*orchestrator.Instance, source string) erro
 	}
 
 	for _, replica := range orchestrator.ReplicasOf(instances, source) {
-		set, err := gtid.Parse(replica.ExecutedGtidSet)
+		set, err := readGTIDSet(replica)
 		if err != nil {
-			return errors.Wrapf(err, "parse the GTID set of %s", replica.Key.Hostname)
+			return err
 		}
 
 		if missing := set.Subtract(sourceSet); !missing.IsEmpty() {
