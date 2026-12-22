@@ -1795,6 +1795,9 @@ func (r *PerconaServerMySQLReconciler) reconcileReplication(ctx context.Context,
 	if err := r.discoverAnyInstance(ctx, cr, pod, mysqlPods); err != nil {
 		switch {
 		case errors.Is(err, errNoBootstrappedMySQL):
+			if r.readOnlyPrimaryReachable(ctx, cr, pod) {
+				break
+			}
 			log.Info("mysql is not ready, no bootstrapped pod. skip")
 			return nil
 		case errors.Is(err, orchestrator.ErrUnauthorized):
@@ -1821,8 +1824,9 @@ func (r *PerconaServerMySQLReconciler) reconcileReplication(ctx context.Context,
 		case errors.Is(err, orchestrator.ErrContainerNotFound):
 			log.Info("orchestrator is not ready, container not found. skip")
 			return nil
+		default:
+			return errors.Wrap(err, "failed to discover cluster")
 		}
-		return errors.Wrap(err, "failed to discover cluster")
 	}
 
 	cluster, err := orchestrator.ResolveCluster(ctx, r.ClientCmd, pod, cr.ClusterHint())
@@ -1845,8 +1849,8 @@ func (r *PerconaServerMySQLReconciler) reconcileReplication(ctx context.Context,
 
 	if primaryNeedsWriteable(cr, primary) {
 		log.Info("Making primary writable", "primary", primary.Key.Hostname)
-		if err := orchestrator.SetWriteable(ctx, r.ClientCmd, pod, primary.Key.Hostname, int(primary.Key.Port)); err != nil {
-			return errors.Wrapf(err, "set %s writeable", primary.Key.Hostname)
+		if err := r.makePrimaryWriteable(ctx, pod, primary, mysqlPods); err != nil {
+			return err
 		}
 	}
 
@@ -1868,7 +1872,7 @@ func (r *PerconaServerMySQLReconciler) reconcileReplication(ctx context.Context,
 	}
 
 	if cr.MySQLSpec().Size > 1 && primary.ReadOnly {
-		if err := r.reconcileReadOnlyPrimary(ctx, cr, pod, primary, clusterInstances); err != nil {
+		if err := r.reconcileReadOnlyPrimary(ctx, cr, pod, primary, clusterInstances, mysqlPods); err != nil {
 			return errors.Wrap(err, "reconcile read-only primary")
 		}
 	}

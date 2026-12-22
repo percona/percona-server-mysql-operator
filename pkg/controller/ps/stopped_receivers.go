@@ -27,9 +27,10 @@ func lostSource(lastIOError string) bool {
 // stopped it mid-retry and then aborted. orchestrator makes a read-only
 // primary writable only once a replica replicates, so they have to be started
 // again. a replica holding transactions the primary lacks is left alone: its
-// source was replaced, not restarted
+// source was replaced, not restarted. so is every replica of a primary that has
+// a source itself: starting one could close a replication ring
 func stoppedReceivers(primary *orchestrator.Instance, instances []*orchestrator.Instance) []*orchestrator.Instance {
-	if !primary.IsLastCheckValid {
+	if !primary.IsLastCheckValid || primary.MasterKey.Hostname != "" {
 		return nil
 	}
 
@@ -88,7 +89,8 @@ func (r *PerconaServerMySQLReconciler) reconcileStoppedReceivers(
 		log.Info("Restarting replication: the receiver stopped while the primary was gone",
 			"replica", replica.Alias, "primary", primary.Alias, "lastIOError", replica.LastIOError)
 		if err := orchestrator.StartReplication(ctx, r.ClientCmd, orcPod, replica.Key.Hostname, replica.Key.Port); err != nil {
-			return errors.Wrapf(err, "start replication on %s", replica.Alias)
+			// orchestrator reports a receiver still connecting after a second as an error
+			log.Info("Replication is not running yet", "replica", replica.Alias, "error", err.Error())
 		}
 	}
 

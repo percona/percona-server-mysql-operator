@@ -93,6 +93,7 @@ func (r *PerconaServerMySQLReconciler) reconcileReadOnlyPrimary(
 	orcPod *corev1.Pod,
 	primary *orchestrator.Instance,
 	instances []*orchestrator.Instance,
+	mysqlPods []corev1.Pod,
 ) error {
 	log := logf.FromContext(ctx).WithName("readOnlyPrimary")
 
@@ -107,9 +108,54 @@ func (r *PerconaServerMySQLReconciler) reconcileReadOnlyPrimary(
 	}
 
 	log.Info("Making primary writable: every replica is down and none has transactions it lacks", "primary", primary.Alias)
+	return r.makePrimaryWriteable(ctx, orcPod, primary, mysqlPods)
+}
+
+// makePrimaryWriteable also labels the primary's pod: orchestrator's hooks do it
+// only after its own recoveries, and ensurePrimaryLabel in reconcileReplication
+// skips a primary that was read-only when it was read
+func (r *PerconaServerMySQLReconciler) makePrimaryWriteable(
+	ctx context.Context,
+	orcPod *corev1.Pod,
+	primary *orchestrator.Instance,
+	mysqlPods []corev1.Pod,
+) error {
+	if err := r.ensurePrimaryLabel(ctx, mysqlPods, primary.Alias); err != nil {
+		return errors.Wrapf(err, "label %s as primary", primary.Alias)
+	}
+
 	if err := orchestrator.SetWriteable(ctx, r.ClientCmd, orcPod, primary.Key.Hostname, int(primary.Key.Port)); err != nil {
 		return errors.Wrapf(err, "set %s writeable", primary.Alias)
 	}
 
 	return nil
+}
+
+// readOnlyPrimaryReachable tells whether orchestrator reaches a read-only
+// primary although no pod has bootstrapped. the primary's bootstrap waits for
+// its unreachable peers until some peer, itself included, is writable
+func (r *PerconaServerMySQLReconciler) readOnlyPrimaryReachable(
+	ctx context.Context,
+	cr *apiv1.PerconaServerMySQL,
+	orcPod *corev1.Pod,
+) bool {
+	if cr.MySQLSpec().Size == 1 {
+		return false
+	}
+
+	log := logf.FromContext(ctx).WithName("readOnlyPrimaryReachable")
+
+	cluster, err := orchestrator.ResolveCluster(ctx, r.ClientCmd, orcPod, cr.ClusterHint())
+	if err != nil {
+		log.V(1).Info("Failed to resolve cluster", "error", err.Error())
+		return false
+	}
+
+	primary, err := orchestrator.ClusterPrimary(ctx, r.ClientCmd, orcPod, cluster)
+	if err != nil {
+		log.V(1).Info("Failed to get cluster primary", "error", err.Error())
+		return false
+	}
+
+	return primary.Alias != "" && primary.IsLastCheckValid && primary.ReadOnly
 }
