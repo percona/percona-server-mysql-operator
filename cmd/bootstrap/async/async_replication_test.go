@@ -354,7 +354,7 @@ func TestChoosePrimaryRefusesToFollowOwnReplica(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			s := &fakeSubtractor{t: t, results: results}
 
-			got, err := choosePrimary(t.Context(), s, host0, peers, tt.active, "", gtids, tt.sources)
+			got, err := choosePrimary(t.Context(), s, host0, peers, tt.active, "", gtids, tt.sources, nil)
 
 			if tt.wantErr != nil {
 				require.ErrorIs(t, err, tt.wantErr)
@@ -365,6 +365,66 @@ func TestChoosePrimaryRefusesToFollowOwnReplica(t *testing.T) {
 
 			require.NoError(t, err)
 			assert.Equal(t, host1, got)
+		})
+	}
+}
+
+func TestCheckLostSource(t *testing.T) {
+	const (
+		primarySet = donorUUID + ":1-100"
+		errant     = selfUUID + ":1"
+	)
+	sources := map[string]string{host1: host0}
+	uuids := map[string]string{host0: donorUUID, host1: selfUUID}
+
+	tests := map[string]struct {
+		primary string
+		local   string
+		peer    string
+		lost    string
+		wantErr string
+	}{
+		"a replica's own errant transaction is not lost data": {
+			primary: host0,
+			local:   primarySet,
+			peer:    primarySet + "," + errant,
+			lost:    errant,
+		},
+		"transactions of another server are": {
+			primary: host0,
+			local:   donorUUID + ":1-2",
+			peer:    primarySet + "," + errant,
+			lost:    donorUUID + ":3-100," + errant,
+			wantErr: donorUUID + ":3-100",
+		},
+		"an empty datadir lost a former primary's transactions": {
+			primary: host0,
+			peer:    errant,
+			lost:    errant,
+			wantErr: errant,
+		},
+		"following a peer that replicates from us closes a ring": {
+			primary: host1,
+			local:   primarySet,
+			peer:    primarySet + "," + errant,
+			lost:    errant,
+			wantErr: errant,
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			s := &fakeSubtractor{t: t, results: map[[2]string]string{{tt.peer, tt.local}: tt.lost}}
+			gtids := map[string]string{host0: tt.local, host1: tt.peer}
+
+			err := checkLostSource(t.Context(), s, host0, tt.primary, gtids, sources, uuids)
+
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorIs(t, err, errSourceOfPrimary)
+			assert.EqualError(t, err, host1+" replicates from this pod and holds "+tt.wantErr+" it lacks: "+errSourceOfPrimary.Error())
 		})
 	}
 }
@@ -415,7 +475,7 @@ func TestChoosePrimary(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			s := &fakeSubtractor{t: t, results: tt.results}
 
-			got, err := choosePrimary(t.Context(), s, host0, peers, tt.active, tt.writable, gtids, sources)
+			got, err := choosePrimary(t.Context(), s, host0, peers, tt.active, tt.writable, gtids, sources, nil)
 
 			require.NoError(t, err)
 			assert.Equal(t, tt.want, got)
@@ -500,6 +560,7 @@ type fakePeer struct {
 	source    string
 	host      string
 	gtid      string
+	uuid      string
 	writable  bool
 	closed    bool
 }
@@ -511,6 +572,8 @@ func (p *fakePeer) ReplicationStatus(context.Context) (mysqldb.ReplicationStatus
 func (p *fakePeer) ReportHost(context.Context) (string, error) { return p.host, nil }
 
 func (p *fakePeer) GetGTIDExecuted(context.Context) (string, error) { return p.gtid, nil }
+
+func (p *fakePeer) ServerUUID(context.Context) (string, error) { return p.uuid, nil }
 
 func (p *fakePeer) IsWritable(context.Context) (bool, error) { return p.writable, nil }
 
@@ -551,6 +614,24 @@ func TestReadTopology(t *testing.T) {
 			fqdn:        host1,
 			wantPrimary: host0,
 			wantDonors:  []string{host1, host2},
+		},
+		"a replica's errant transaction does not stop the restarted primary": {
+			setup: func(t *testing.T) map[string]*fakePeer {
+				errant := selfUUID + ":1"
+				ahead := executed + "," + errant
+				s := &fakeSubtractor{t: t, results: map[[2]string]string{
+					{executed, executed}: "",
+					{ahead, executed}:    errant,
+					{executed, ahead}:    "",
+				}}
+				return map[string]*fakePeer{
+					host0: {fakeSubtractor: s, status: mysqldb.ReplicationStatusNotInitiated, host: host0, gtid: executed, uuid: donorUUID},
+					host1: {fakeSubtractor: s, status: mysqldb.ReplicationStatusActive, source: host0, host: host1, gtid: ahead, uuid: selfUUID},
+				}
+			},
+			fqdn:        host0,
+			wantPrimary: host0,
+			wantDonors:  []string{host1},
 		},
 		"a replica is unreachable and the primary is writable": {
 			setup: func(t *testing.T) map[string]*fakePeer {

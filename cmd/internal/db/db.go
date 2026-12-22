@@ -306,6 +306,12 @@ func (d *DB) ReportHost(ctx context.Context) (string, error) {
 	return reportHost, errors.Wrap(err, "select report_host param")
 }
 
+func (d *DB) ServerUUID(ctx context.Context) (string, error) {
+	var uuid string
+	err := d.db.QueryRowContext(ctx, "SELECT @@server_uuid").Scan(&uuid)
+	return uuid, errors.Wrap(err, "select server_uuid")
+}
+
 // RelayLogPaths returns the full path prefix shared by relay log files and the
 // path of the relay log index file.
 func (d *DB) RelayLogPaths(ctx context.Context) (string, string, error) {

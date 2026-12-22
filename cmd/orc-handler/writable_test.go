@@ -54,6 +54,27 @@ func TestSourceHoldsReplicas(t *testing.T) {
 			},
 			err: host1 + " holds " + old + ":1-289 that " + host0 + " lacks",
 		},
+		"a replica with an errant transaction of its own": {
+			instances: []*orchestrator.Instance{
+				instance(host0, "", old+":1-293"),
+				instance(host1, host0, old+":1-293,\n"+uuid1+":1"),
+			},
+		},
+		"a former primary's transactions its peer replicated": {
+			instances: []*orchestrator.Instance{
+				instance(host0, "", old+":1-2"),
+				instance(host1, host0, old+":1-2,\n"+uuid1+":1-100"),
+				instance(host2, host0, old+":1-2,\n"+uuid1+":1-100"),
+			},
+			err: host2 + " holds " + uuid1 + ":1-100 that " + host0 + " lacks",
+		},
+		"an empty primary behind a former primary": {
+			instances: []*orchestrator.Instance{
+				instance(host0, "", ""),
+				instance(host1, host0, uuid1+":1-100"),
+			},
+			err: host1 + " holds " + uuid1 + ":1-100 that " + host0 + " lacks",
+		},
 		"a fresh cluster": {
 			instances: []*orchestrator.Instance{
 				instance(host0, "", ""),

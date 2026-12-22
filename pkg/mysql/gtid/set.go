@@ -60,6 +60,17 @@ func (s Set) Subtract(other Set) Set {
 	return result
 }
 
+// WithoutUUID returns the transactions in s that uuid did not originate.
+func (s Set) WithoutUUID(uuid string) Set {
+	result := make(Set)
+	for source, intervals := range s {
+		if source.uuid != uuid {
+			result[source] = slices.Clone(intervals)
+		}
+	}
+	return result
+}
+
 // Intersect returns the transactions present in both sets.
 func (s Set) Intersect(other Set) Set {
 	result := make(Set)

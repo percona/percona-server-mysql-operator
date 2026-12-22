@@ -17,6 +17,7 @@ import (
 	database "github.com/percona/percona-server-mysql-operator/cmd/internal/db"
 	mysqldb "github.com/percona/percona-server-mysql-operator/pkg/db"
 	"github.com/percona/percona-server-mysql-operator/pkg/mysql"
+	"github.com/percona/percona-server-mysql-operator/pkg/mysql/gtid"
 )
 
 func Bootstrap(ctx context.Context) error {
@@ -345,6 +346,7 @@ type topologyPeer interface {
 	gtidSubtractor
 	ReplicationStatus(ctx context.Context) (mysqldb.ReplicationStatus, string, error)
 	ReportHost(ctx context.Context) (string, error)
+	ServerUUID(ctx context.Context) (string, error)
 	GetGTIDExecuted(ctx context.Context) (string, error)
 	IsWritable(ctx context.Context) (bool, error)
 	Close() error
@@ -359,6 +361,7 @@ func readTopology(
 	replicas := sets.New[string]()     // report_host of each reachable peer that has one set
 	gtids := make(map[string]string)   // report_host -> GTID_EXECUTED
 	sources := make(map[string]string) // report_host -> configured replication source host
+	uuids := make(map[string]string)   // report_host -> server_uuid
 	primary := ""
 	writable := ""
 
@@ -397,12 +400,17 @@ func readTopology(
 		}
 		replicas.Insert(replicaHost)
 
-		gtid, err := db.GetGTIDExecuted(ctx)
+		uuids[replicaHost], err = db.ServerUUID(ctx)
+		if err != nil {
+			return "", nil, errors.Wrapf(err, "get server_uuid from %s", peer)
+		}
+
+		executed, err := db.GetGTIDExecuted(ctx)
 		if err != nil {
 			return "", nil, errors.Wrapf(err, "get GTID_EXECUTED from %s", peer)
 		}
-		gtids[replicaHost] = gtid
-		log.Printf("Peer %s GTIDExecuted=%s", replicaHost, gtid)
+		gtids[replicaHost] = executed
+		log.Printf("Peer %s GTIDExecuted=%s", replicaHost, executed)
 
 		if source != "" {
 			sources[replicaHost] = source
@@ -426,7 +434,7 @@ func readTopology(
 		return "", nil, errors.Wrapf(errIncompleteTopology, "no reachable peer names the primary and %v are unreachable", unreachable)
 	}
 
-	primary, err := choosePrimary(ctx, subtractor, fqdn, peers, primary, writable, gtids, sources)
+	primary, err := choosePrimary(ctx, subtractor, fqdn, peers, primary, writable, gtids, sources, uuids)
 	if err != nil {
 		return "", nil, err
 	}
@@ -549,7 +557,7 @@ func choosePrimary(
 	fqdn string,
 	peers sets.Set[string],
 	active, writable string,
-	gtids, sources map[string]string,
+	gtids, sources, uuids map[string]string,
 ) (string, error) {
 	var primary string
 
@@ -580,7 +588,7 @@ func choosePrimary(
 		}
 	}
 
-	if err := checkLostSource(ctx, s, fqdn, primary, gtids, sources); err != nil {
+	if err := checkLostSource(ctx, s, fqdn, primary, gtids, sources, uuids); err != nil {
 		return "", err
 	}
 
@@ -609,8 +617,9 @@ func missingSource(fqdn string, gtids, sources map[string]string) string {
 // us while it holds transactions we lack: we are the primary, or the primary
 // is that peer and following it closes a ring. Missing some means our datadir
 // was re-provisioned, and a replica still retrying reattaches to it without an
-// error.
-func checkLostSource(ctx context.Context, s gtidSubtractor, fqdn, primary string, gtids, sources map[string]string) error {
+// error. A replica's own errant transactions are not lost data, unless our
+// datadir is empty: it may have written them as a former primary.
+func checkLostSource(ctx context.Context, s gtidSubtractor, fqdn, primary string, gtids, sources, uuids map[string]string) error {
 	for _, peer := range sets.List(sets.KeySet(sources)) {
 		if sources[peer] != fqdn || (primary != fqdn && peer != primary) {
 			continue
@@ -619,6 +628,13 @@ func checkLostSource(ctx context.Context, s gtidSubtractor, fqdn, primary string
 		lost, err := s.GTIDSubtract(ctx, gtids[peer], gtids[fqdn])
 		if err != nil {
 			return errors.Wrapf(err, "compare GTID sets of %s and %s", peer, fqdn)
+		}
+		if primary == fqdn && gtids[fqdn] != "" {
+			set, err := gtid.Parse(lost)
+			if err != nil {
+				return errors.Wrapf(err, "parse the GTID set %s lacks", fqdn)
+			}
+			lost = set.WithoutUUID(uuids[peer]).String()
 		}
 		if lost != "" {
 			return errors.Wrapf(errSourceOfPrimary, "%s replicates from this pod and holds %s it lacks", peer, lost)
