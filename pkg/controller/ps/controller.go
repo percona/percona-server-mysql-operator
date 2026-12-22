@@ -1170,7 +1170,7 @@ func (r *PerconaServerMySQLReconciler) reconcileDatabase(ctx context.Context, cr
 
 	stsCR := cr
 	if cr.AppliedIsAsync() && cr.OrchestratorEnabled() {
-		replicas, err := r.mysqlReplicas(ctx, cr, mysql.Name(cr))
+		replicas, err := r.safeMySQLReplicas(ctx, cr, mysql.Name(cr))
 		if err != nil {
 			return errors.Wrap(err, "mysql replicas")
 		}

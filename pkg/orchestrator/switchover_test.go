@@ -88,17 +88,11 @@ func TestInstanceDecodesReplicationThreads(t *testing.T) {
 
 func TestEnsureNodeIsPrimary(t *testing.T) {
 	const (
-		oldPrimary          = `{"Key":{"Hostname":"mysql-2","Port":3306},"InstanceAlias":"mysql-2"}`
-		oldPrimaryStranded  = `{"Key":{"Hostname":"mysql-2","Port":3306},"InstanceAlias":"mysql-2","ReadOnly":true}`
-		oldPrimaryWritable  = `{"Key":{"Hostname":"mysql-2","Port":3306},"InstanceAlias":"mysql-2","ReadOnly":false}`
-		oldPrimaryDemoted   = `{"Key":{"Hostname":"mysql-2","Port":3306},"InstanceAlias":"mysql-2","ReadOnly":true,"MasterKey":{"Hostname":"mysql-0","Port":3306}}`
-		targetReplicating   = `{"Key":{"Hostname":"mysql-0","Port":3306},"InstanceAlias":"mysql-0","MasterKey":{"Hostname":"mysql-2","Port":3306}}`
-		targetPromoted      = `{"Key":{"Hostname":"mysql-0","Port":3306},"InstanceAlias":"mysql-0"}`
-		newPrimary          = `{"Key":{"Hostname":"mysql-0","Port":3306},"InstanceAlias":"mysql-0"}`
-		ok                  = `{"Code":"OK","Message":"ok"}`
-		refused             = `{"Code":"ERROR","Message":"Desired replica mysql-0 is lagging"}`
-		failedAfterPromoted = `{"Code":"ERROR","Message":"ChangeMasterTo failed on mysql-2"}`
-		inSwitchover        = `{"Key":{"Hostname":"mysql-2","Port":3306},"InstanceAlias":"mysql-2","ReadOnly":true,"IsDowntimed":true,"DowntimeOwner":"percona-server-mysql-operator","DowntimeReason":"graceful-switchover"}`
+		oldPrimary   = `{"Key":{"Hostname":"mysql-2","Port":3306},"InstanceAlias":"mysql-2"}`
+		newPrimary   = `{"Key":{"Hostname":"mysql-0","Port":3306},"InstanceAlias":"mysql-0"}`
+		ok           = `{"Code":"OK","Message":"ok"}`
+		refused      = `{"Code":"ERROR","Message":"Desired replica mysql-0 is lagging"}`
+		inSwitchover = `{"Key":{"Hostname":"mysql-2","Port":3306},"InstanceAlias":"mysql-2","ReadOnly":true,"IsDowntimed":true,"DowntimeOwner":"percona-server-mysql-operator","DowntimeReason":"graceful-switchover"}`
 	)
 
 	tests := map[string]struct {
@@ -131,10 +125,6 @@ func TestEnsureNodeIsPrimary(t *testing.T) {
 				"master/":                       {inSwitchover},
 				"begin-downtime/":               {ok},
 				"graceful-master-takeover-auto": {refused},
-				"refresh/":                      {ok, ok},
-				"instance/":                     {targetReplicating, inSwitchover},
-				"set-writeable/":                {ok},
-				"end-downtime/":                 {ok},
 			},
 			wantErr:   ErrSwitchoverInProgress,
 			wantCalls: []string{"master/"},
@@ -149,67 +139,25 @@ func TestEnsureNodeIsPrimary(t *testing.T) {
 			wantErrIn: "curl timed out",
 			wantCalls: []string{"master/", "begin-downtime/", "graceful-master-takeover-auto"},
 		},
-		"takeover failed before promotion makes the old primary writable": {
+		"failed takeover ends the downtime": {
 			answers: map[string][]string{
 				"master/":                       {oldPrimary},
 				"begin-downtime/":               {ok},
 				"graceful-master-takeover-auto": {refused},
-				"refresh/":                      {ok, ok},
-				"instance/":                     {targetReplicating, oldPrimaryStranded},
-				"set-writeable/":                {ok},
 				"end-downtime/":                 {ok},
+			},
+			wantErrIn: "graceful takeover: Desired replica mysql-0 is lagging",
+			wantCalls: []string{"master/", "begin-downtime/", "graceful-master-takeover-auto", "end-downtime/"},
+		},
+		"failed end of downtime after a failed takeover keeps the takeover error": {
+			answers: map[string][]string{
+				"master/":                       {oldPrimary},
+				"begin-downtime/":               {ok},
+				"graceful-master-takeover-auto": {refused},
+				"end-downtime/":                 {execFails},
 			},
 			wantErrIn: "Desired replica mysql-0 is lagging",
-			wantCalls: []string{"master/", "begin-downtime/", "graceful-master-takeover-auto", "refresh/", "instance/", "refresh/", "instance/", "set-writeable/", "end-downtime/"},
-		},
-		"takeover failed after promotion leaves the old primary read-only": {
-			answers: map[string][]string{
-				"master/":                       {oldPrimary},
-				"begin-downtime/":               {ok},
-				"graceful-master-takeover-auto": {failedAfterPromoted},
-				"refresh/":                      {ok},
-				"instance/":                     {targetPromoted},
-				"set-writeable/":                {ok},
-				"end-downtime/":                 {ok},
-			},
-			wantErrIn: "ChangeMasterTo failed on mysql-2",
-			wantCalls: []string{"master/", "begin-downtime/", "graceful-master-takeover-auto", "refresh/", "instance/", "end-downtime/"},
-		},
-		"old primary already replicating is left alone": {
-			answers: map[string][]string{
-				"master/":                       {oldPrimary},
-				"begin-downtime/":               {ok},
-				"graceful-master-takeover-auto": {refused},
-				"refresh/":                      {ok, ok},
-				"instance/":                     {targetReplicating, oldPrimaryDemoted},
-				"set-writeable/":                {ok},
-				"end-downtime/":                 {ok},
-			},
-			wantErrIn: "Desired replica mysql-0 is lagging",
-			wantCalls: []string{"master/", "begin-downtime/", "graceful-master-takeover-auto", "refresh/", "instance/", "refresh/", "instance/", "end-downtime/"},
-		},
-		"writable old primary is left alone": {
-			answers: map[string][]string{
-				"master/":                       {oldPrimary},
-				"begin-downtime/":               {ok},
-				"graceful-master-takeover-auto": {refused},
-				"refresh/":                      {ok, ok},
-				"instance/":                     {targetReplicating, oldPrimaryWritable},
-				"end-downtime/":                 {ok},
-			},
-			wantErrIn: "Desired replica mysql-0 is lagging",
-			wantCalls: []string{"master/", "begin-downtime/", "graceful-master-takeover-auto", "refresh/", "instance/", "refresh/", "instance/", "end-downtime/"},
-		},
-		"unreadable target leaves the old primary alone": {
-			answers: map[string][]string{
-				"master/":                       {oldPrimary},
-				"begin-downtime/":               {ok},
-				"graceful-master-takeover-auto": {refused},
-				"refresh/":                      {execFails},
-				"end-downtime/":                 {ok},
-			},
-			wantErrIn: "refresh mysql-0 after the failed takeover",
-			wantCalls: []string{"master/", "begin-downtime/", "graceful-master-takeover-auto", "refresh/", "end-downtime/"},
+			wantCalls: []string{"master/", "begin-downtime/", "graceful-master-takeover-auto", "end-downtime/"},
 		},
 	}
 

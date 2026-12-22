@@ -369,35 +369,8 @@ func EnsureNodeIsPrimary(ctx context.Context, cliCmd clientcmd.Client, pod *core
 		return err
 	}
 	answered = true
-	takeoverErr := orcResp.Error()
-	if takeoverErr == nil {
-		return nil
-	}
 
-	return errors.Wrap(restoreWritable(ctx, cliCmd, pod, primary, host, port, takeoverErr), "graceful takeover")
-}
-
-func restoreWritable(ctx context.Context, cliCmd clientcmd.Client, pod *corev1.Pod, oldPrimary *Instance, host string, port int, takeoverErr error) error {
-	target, err := RefreshInstance(ctx, cliCmd, pod, host, port)
-	if err != nil {
-		return errors.Wrapf(takeoverErr, "refresh %s after the failed takeover: %v", host, err)
-	}
-	if target.MasterKey.Hostname != oldPrimary.Key.Hostname {
-		return takeoverErr
-	}
-
-	old, err := RefreshInstance(ctx, cliCmd, pod, oldPrimary.Key.Hostname, int(oldPrimary.Key.Port))
-	if err != nil {
-		return errors.Wrapf(takeoverErr, "refresh %s after the failed takeover: %v", oldPrimary.Key.Hostname, err)
-	}
-	if old.MasterKey.Hostname != "" || !old.ReadOnly {
-		return takeoverErr
-	}
-
-	if err := SetWriteable(ctx, cliCmd, pod, old.Key.Hostname, int(old.Key.Port)); err != nil {
-		return errors.Wrapf(takeoverErr, "set %s writable after the failed takeover: %v", old.Key.Hostname, err)
-	}
-	return takeoverErr
+	return errors.Wrap(orcResp.Error(), "graceful takeover")
 }
 
 func Discover(ctx context.Context, cliCmd clientcmd.Client, pod *corev1.Pod, host string, port int) error {

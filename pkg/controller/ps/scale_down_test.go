@@ -119,7 +119,7 @@ func TestAsyncSwitchoverTarget(t *testing.T) {
 	}
 }
 
-func TestMySQLReplicas(t *testing.T) {
+func TestSafeMySQLReplicas(t *testing.T) {
 	s := newScheme(t)
 
 	newCR := func() *apiv1.PerconaServerMySQL {
@@ -266,7 +266,7 @@ func TestMySQLReplicas(t *testing.T) {
 				Recorder:      recorder,
 			}
 
-			replicas, err := r.mysqlReplicas(t.Context(), cr, mysql.Name(cr))
+			replicas, err := r.safeMySQLReplicas(t.Context(), cr, mysql.Name(cr))
 			require.NoError(t, err)
 			assert.Equal(t, tc.wantReplicas, replicas)
 			assert.Equal(t, tc.wantExecs, fc.execCount)

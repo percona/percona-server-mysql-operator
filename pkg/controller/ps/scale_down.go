@@ -20,7 +20,10 @@ import (
 
 const eventScaleDownWaiting = "ScaleDownWaiting"
 
-func (r *PerconaServerMySQLReconciler) mysqlReplicas(ctx context.Context, cr *apiv1.PerconaServerMySQL, stsName string) (int32, error) {
+// safeMySQLReplicas returns the replica count to render for the MySQL
+// StatefulSet. A scale-down that would remove the primary's pod keeps the
+// current count until the primary has moved to a pod the scale-down keeps.
+func (r *PerconaServerMySQLReconciler) safeMySQLReplicas(ctx context.Context, cr *apiv1.PerconaServerMySQL, stsName string) (int32, error) {
 	size := cr.MySQLSpec().Size
 
 	sts := new(appsv1.StatefulSet)
