@@ -123,23 +123,31 @@ func TestStillPrimary(t *testing.T) {
 	}{
 		"unchanged": {
 			primary:   primary,
-			instances: []*orchestrator.Instance{{Key: key("mysql-1"), MasterKey: key("mysql-0")}, {Key: key("mysql-0")}},
+			instances: []*orchestrator.Instance{{Key: key("mysql-1"), MasterKey: key("mysql-0")}, {Key: key("mysql-0"), IsLastCheckValid: true}},
 			want:      true,
 		},
 		"replicates from outside the cluster": {
 			primary:   &orchestrator.Instance{Key: key("mysql-0"), MasterKey: key("external")},
-			instances: []*orchestrator.Instance{{Key: key("mysql-0"), MasterKey: key("external")}},
+			instances: []*orchestrator.Instance{{Key: key("mysql-0"), MasterKey: key("external"), IsLastCheckValid: true}},
 			want:      true,
 		},
 		"demoted to a replica": {
 			primary:   primary,
-			instances: []*orchestrator.Instance{{Key: key("mysql-0"), MasterKey: key("mysql-1")}, {Key: key("mysql-1")}},
+			instances: []*orchestrator.Instance{{Key: key("mysql-0"), MasterKey: key("mysql-1"), IsLastCheckValid: true}, {Key: key("mysql-1")}},
 		},
 		"takeover started": {
 			primary: primary,
 			instances: []*orchestrator.Instance{
-				{Key: key("mysql-0"), IsDowntimed: true, DowntimeReason: orchestrator.DowntimeReasonSwitchover},
+				{Key: key("mysql-0"), IsLastCheckValid: true, IsDowntimed: true, DowntimeReason: orchestrator.DowntimeReasonSwitchover},
 			},
+		},
+		"went read-only": {
+			primary:   primary,
+			instances: []*orchestrator.Instance{{Key: key("mysql-0"), IsLastCheckValid: true, ReadOnly: true}},
+		},
+		"died": {
+			primary:   primary,
+			instances: []*orchestrator.Instance{{Key: key("mysql-0")}},
 		},
 		"not in the cluster anymore": {
 			primary:   primary,

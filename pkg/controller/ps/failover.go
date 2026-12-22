@@ -151,12 +151,13 @@ func inTakeover(primary *orchestrator.Instance) bool {
 }
 
 // stillPrimary reports whether instances, read after primary, still have it as
-// the primary. A takeover that ran in between gives it a new source, or leaves
-// it out because the cluster was renamed.
+// the writable primary. A takeover that ran in between gives it a new source, or
+// leaves it out because the cluster was renamed. A failover can leave the dead
+// primary in place, but not writable.
 func stillPrimary(primary *orchestrator.Instance, instances []*orchestrator.Instance) bool {
 	for _, instance := range instances {
 		if instance.Key == primary.Key {
-			return instance.MasterKey == primary.MasterKey && !inTakeover(instance)
+			return instance.MasterKey == primary.MasterKey && hasWritablePrimary(instance) && !inTakeover(instance)
 		}
 	}
 	return false

@@ -1829,13 +1829,11 @@ func (r *PerconaServerMySQLReconciler) reconcileReplication(ctx context.Context,
 		return nil
 	}
 
-	writable := hasWritablePrimary(primary)
 	if primaryNeedsWriteable(cr, primary) {
 		log.Info("Making primary writable", "primary", primary.Key.Hostname)
 		if err := orchestrator.SetWriteable(ctx, r.ClientCmd, pod, primary.Key.Hostname, int(primary.Key.Port)); err != nil {
 			return errors.Wrapf(err, "set %s writeable", primary.Key.Hostname)
 		}
-		writable = true
 	}
 
 	clusterInstances, err := orchestrator.Cluster(ctx, r.ClientCmd, pod, cluster)
@@ -1850,7 +1848,7 @@ func (r *PerconaServerMySQLReconciler) reconcileReplication(ctx context.Context,
 
 	// orchestrator's post hook labels the primary after each recovery, but a
 	// single pod has none, and a label that failed once is never retried
-	if writable && !inTakeover(primary) && stillPrimary(primary, clusterInstances) {
+	if stillPrimary(primary, clusterInstances) {
 		if err := r.ensurePrimaryLabel(ctx, mysqlPods, primary.Alias); err != nil {
 			return errors.Wrap(err, "ensure primary label")
 		}
