@@ -20,6 +20,20 @@ type Handler struct {
 	getNamespaceFunc func() (string, error)
 	deleteBackupFunc func(ctx context.Context, cfg *xb.BackupConfig, backupName string) error
 	mysqlExecFunc    mysqlExecFunc
+	flushStateFile   string
+
+	// flushRecoveryRunning is set while a background recovery of forced flushing is running.
+	flushRecoveryRunning atomic.Bool
+}
+
+// NewHandler returns a backup handler. If a previous sidecar was interrupted while
+// flushing was forced for a --page-tracking backup, it restores the original
+// innodb_max_dirty_pages_pct value in the background.
+func NewHandler() *Handler {
+	h := new(Handler)
+	h.init()
+	h.startFlushRecovery()
+	return h
 }
 
 func (h *Handler) init() {
@@ -28,6 +42,9 @@ func (h *Handler) init() {
 	}
 	if h.mysqlExecFunc == nil {
 		h.mysqlExecFunc = execMySQL
+	}
+	if h.flushStateFile == "" {
+		h.flushStateFile = defaultFlushStateFile
 	}
 	if h.newStorageFunc == nil {
 		h.newStorageFunc = storage.NewClient

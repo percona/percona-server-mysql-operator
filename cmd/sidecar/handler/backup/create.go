@@ -54,6 +54,14 @@ func (h *Handler) createBackupHandler(w http.ResponseWriter, req *http.Request) 
 		return
 	}
 
+	// Restore the setting left by a previously interrupted --page-tracking backup.
+	// On failure the backup still runs: the flusher reads the original value from the
+	// state file, and the background recovery keeps retrying after the backup.
+	if err := recoverForcedFlushing(req.Context(), log, h.mysqlExecFunc, h.flushStateFile); err != nil {
+		log.Error(err, "failed to restore dirty pages flushing setting left by an interrupted backup")
+		defer h.startFlushRecovery()
+	}
+
 	data, err := io.ReadAll(req.Body)
 	if err != nil {
 		log.Error(err, "failed to read request data")
