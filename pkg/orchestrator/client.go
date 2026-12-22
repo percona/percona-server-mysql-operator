@@ -16,6 +16,7 @@ import (
 
 	"github.com/pkg/errors"
 	corev1 "k8s.io/api/core/v1"
+	utilexec "k8s.io/client-go/util/exec"
 
 	apiv1 "github.com/percona/percona-server-mysql-operator/api/v1"
 	"github.com/percona/percona-server-mysql-operator/pkg/clientcmd"
@@ -140,6 +141,19 @@ func exec(ctx context.Context, cliCmd clientcmd.Client, pod *corev1.Pod, endpoin
 	}
 
 	return nil
+}
+
+// curlConnectFailed is curl's exit code when it could not connect
+const curlConnectFailed = 7
+
+// notSent reports whether an exec error means that the request never reached
+// orchestrator. Any other error, e.g. a dropped stream, leaves that unknown.
+func notSent(err error) bool {
+	if errors.Is(err, ErrContainerNotFound) || strings.Contains(err.Error(), "unable to upgrade connection") {
+		return true
+	}
+	var exitErr utilexec.ExitError
+	return errors.As(err, &exitErr) && exitErr.ExitStatus() == curlConnectFailed
 }
 
 const RaftStateLeader = "Leader"
@@ -328,9 +342,9 @@ func EnsureNodeIsPrimary(ctx context.Context, cliCmd clientcmd.Client, pod *core
 	// when a raft follower's proxy to the leader timed out. Ending the
 	// downtime then would let the frozen primary be made writable mid-takeover,
 	// so leave it to expire on its own.
-	answered := false
+	mayBeRunning := true
 	defer func() {
-		if !answered {
+		if mayBeRunning {
 			return
 		}
 		endErr := EndDowntime(ctx, cliCmd, pod, primary.Key.Hostname, int(primary.Key.Port))
@@ -344,6 +358,7 @@ func EnsureNodeIsPrimary(ctx context.Context, cliCmd clientcmd.Client, pod *core
 	var res, errb bytes.Buffer
 	err = exec(ctx, cliCmd, pod, url, &res, &errb)
 	if err != nil {
+		mayBeRunning = !notSent(err)
 		return err
 	}
 
@@ -353,7 +368,7 @@ func EnsureNodeIsPrimary(ctx context.Context, cliCmd clientcmd.Client, pod *core
 	if err := unmarshalOrcResponse(body, orcResp); err != nil {
 		return err
 	}
-	answered = true
+	mayBeRunning = false
 
 	return orcResp.Error()
 }

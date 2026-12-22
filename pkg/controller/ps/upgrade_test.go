@@ -7,6 +7,7 @@ import (
 	"maps"
 	"testing"
 
+	"github.com/pkg/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
@@ -17,6 +18,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/tools/record"
+	utilexec "k8s.io/client-go/util/exec"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
@@ -688,6 +690,46 @@ func TestSwitchOverAsync(t *testing.T) {
 		require.ErrorIs(t, err, orchestrator.ErrEmptyResponse)
 		assert.Equal(t, len(fc.scripts), fc.execCount)
 	})
+
+	execErrors := map[string]struct {
+		err          error
+		endsDowntime bool
+	}{
+		"container not found ends the downtime": {
+			err:          errors.New("unable to upgrade connection: container not found (\"orchestrator\")"),
+			endsDowntime: true,
+		},
+		"failed exec request ends the downtime": {
+			err:          errors.New("unable to upgrade connection: pod does not exist"),
+			endsDowntime: true,
+		},
+		"refused connection ends the downtime": {
+			err:          utilexec.CodeExitError{Err: errors.New("command terminated with exit code 7"), Code: 7},
+			endsDowntime: true,
+		},
+		"reset connection keeps the downtime": {
+			err: utilexec.CodeExitError{Err: errors.New("command terminated with exit code 56"), Code: 56},
+		},
+		"dropped stream keeps the downtime": {
+			err: errors.New("websocket: close 1006 (abnormal closure): unexpected EOF"),
+		},
+		"deadline keeps the downtime": {err: context.DeadlineExceeded},
+	}
+	for name, tt := range execErrors {
+		t.Run(name, func(t *testing.T) {
+			cli := fake.NewClientBuilder().WithScheme(s).WithObjects(makeOrcPod(true)).Build()
+			scripts := append([]fakeClientScript{raftLeaderScript}, takeoverScripts(nil)...)
+			scripts[len(scripts)-1].err = tt.err
+			if tt.endsDowntime {
+				scripts = append(scripts, endDowntime)
+			}
+			fc := &fakeClient{scripts: scripts}
+
+			err := newReconciler(cli, fc).switchOverAsync(t.Context(), cr, target)
+			require.ErrorContains(t, err, "ensure node is primary")
+			assert.Equal(t, len(scripts), fc.execCount)
+		})
+	}
 
 	t.Run("refused takeover ends the downtime", func(t *testing.T) {
 		refused, _ := json.Marshal(map[string]string{"Code": "ERROR", "Message": "replica is lagging"})
