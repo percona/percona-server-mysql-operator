@@ -300,3 +300,23 @@ func (m *ReplicationDBManager) ResetGroupReplicationPersistedVars(ctx context.Co
 
 	return nil
 }
+
+// GTIDState returns the executed GTIDs of a server, the hosts of all its
+// replication channels, including stopped or named ones, comma-separated
+// (empty for a server without channels), and whether it accepts writes.
+func (m *ReplicationDBManager) GTIDState(ctx context.Context) (executed, sources string, writable bool, err error) {
+	const query = `SELECT @@hostname, @@global.gtid_executed,
+		IFNULL((SELECT GROUP_CONCAT(HOST ORDER BY HOST) FROM replication_connection_configuration), ''),
+		NOT (@@global.read_only AND @@global.super_read_only)`
+
+	// --raw preserves the newlines between GTID sources.
+	var out, stderr bytes.Buffer
+	if err := m.db.execWithArgs(ctx, query, &out, &stderr, "--skip-column-names", "--raw"); err != nil {
+		return "", "", false, err
+	}
+	cols := strings.Split(strings.TrimSpace(out.String()), "\t")
+	if len(cols) != 4 || cols[0] != m.db.pod.Name {
+		return "", "", false, errors.Errorf("unexpected GTID response for %s", m.db.pod.Name)
+	}
+	return strings.TrimSpace(cols[1]), strings.TrimSpace(cols[2]), cols[3] == "1", nil
+}
