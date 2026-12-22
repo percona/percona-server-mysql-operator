@@ -98,9 +98,19 @@ emit_backend() {
 		  default-server ${options} resolvers mysql init-addr none ${extra}
 	EOF
 
+	local i server disabled
+	# with init-state down, a tracking server stays up after a (re)start until the server it
+	# tracks changes state, so pick the primary explicitly
+	if [ -n "$tracked" ]; then
+		echo "  tcp-request content reject if { nbsrv(${tracked}) eq 0 }"
+		for i in $(seq 0 $((MAX_SLOTS - 1))); do
+			server="${CLUSTER_NAME}-mysql-${i}"
+			echo "  use-server ${server} if { srv_is_up(${tracked}/${server}) }"
+		done
+	fi
+
 	# one slot per pod ordinal; slots of pods that aren't peers start disabled
 	# (MAINT) until haproxy_add_mysql_nodes.sh flips them to ready
-	local i server disabled
 	for i in $(seq 0 $((MAX_SLOTS - 1))); do
 		server="${CLUSTER_NAME}-mysql-${i}"
 		disabled=' disabled'
