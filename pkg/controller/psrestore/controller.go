@@ -267,7 +267,7 @@ func (r *PerconaServerMySQLRestoreReconciler) Reconcile(ctx context.Context, req
 			}
 		}
 
-		if cond := meta.FindStatusCondition(cluster.Status.Conditions, apiv1.ConditionBootstrapFailed); cond != nil && cond.Status == metav1.ConditionTrue {
+		if cond := meta.FindStatusCondition(cluster.Status.Conditions, apiv1.ConditionBootstrapFailed); bootstrapFailedAfter(cond, job.Status.CompletionTime) {
 			status.State = apiv1.RestoreFailed
 			status.StateDesc = fmt.Sprintf("cluster failed to bootstrap after restore: %s", cond.Message)
 			log.Info("Cluster failed to bootstrap after restore", "restore", cr.Name, "cluster", cluster.Name, "reason", cond.Reason)
@@ -909,4 +909,11 @@ func clusterReadyAfterRestore(cluster *apiv1.PerconaServerMySQL) bool {
 		return meta.IsStatusConditionTrue(cluster.Status.Conditions, apiv1.ConditionInnoDBClusterBootstrapped)
 	}
 	return true
+}
+
+func bootstrapFailedAfter(cond *metav1.Condition, jobCompletion *metav1.Time) bool {
+	if cond == nil || cond.Status != metav1.ConditionTrue {
+		return false
+	}
+	return jobCompletion == nil || cond.LastTransitionTime.After(jobCompletion.Time)
 }

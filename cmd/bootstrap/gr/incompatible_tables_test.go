@@ -54,7 +54,7 @@ func TestIncompatibleTablesFailure(t *testing.T) {
 				Message: messagePrefix + "tables with a storage engine Group Replication does not support: app.t1, app.t3, shop.orders",
 			},
 		},
-		"only missing primary keys, without colour codes": {
+		"only missing primary keys, without color codes": {
 			stderr: "ERROR: The following tables do not have a Primary Key or equivalent column: \n" +
 				"app.t2\n" +
 				"\n" +

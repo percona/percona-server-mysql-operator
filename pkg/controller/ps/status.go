@@ -260,6 +260,8 @@ func (r *PerconaServerMySQLReconciler) reconcileCRStatus(ctx context.Context, cr
 			} else {
 				meta.RemoveStatusCondition(&status.Conditions, apiv1.ConditionAwaitingExternalBootstrap)
 			}
+		} else {
+			meta.RemoveStatusCondition(&status.Conditions, apiv1.ConditionBootstrapFailed)
 		}
 
 		status.Host, err = appHost(ctx, r.Client, cr)

@@ -43,8 +43,8 @@ func crashLoopingMySQLStatus(message string) corev1.ContainerStatus {
 
 func podWithStatuses(name string, statuses ...corev1.ContainerStatus) corev1.Pod {
 	return corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: name},
-		Status:     corev1.PodStatus{ContainerStatuses: statuses},
+		Name:   name,
+		Status: corev1.PodStatus{ContainerStatuses: statuses},
 	}
 }
 
@@ -211,6 +211,17 @@ func TestReconcileStatusBootstrapFailed(t *testing.T) {
 				State:                corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
 				LastTerminationState: crashLoopingMySQLStatus(incompatibleTablesMarker).LastTerminationState,
 			}),
+			wantState: apiv1.StateInitializing,
+		},
+		"condition is removed once the cluster is no longer group replication": {
+			setup: func(cr *apiv1.PerconaServerMySQL) {
+				cr.Spec.MySQL.ClusterType = apiv1.ClusterTypeAsync
+				cr.Status.ClusterType = apiv1.ClusterTypeAsync
+				cr.Spec.Orchestrator.Enabled = false
+				cr.Status.State = apiv1.StateError
+				meta.SetStatusCondition(&cr.Status.Conditions, bootstrapFailedCondition)
+			},
+			pods:      mysqlPods(crashLoopingMySQLStatus(incompatibleTablesMarker)),
 			wantState: apiv1.StateInitializing,
 		},
 	}

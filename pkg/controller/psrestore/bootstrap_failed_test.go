@@ -2,6 +2,7 @@ package psrestore
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -31,13 +32,18 @@ func TestRestoreFailsWhenClusterBootstrapFails(t *testing.T) {
 		failureMessage = "pod ps-cluster-mysql-0 failed to bootstrap: tables with a storage engine Group Replication does not support: app.t1"
 	)
 
-	bootstrapFailed := func(status metav1.ConditionStatus) func(*apiv1.PerconaServerMySQL) {
+	jobCompletion := metav1.NewTime(time.Now().Add(-time.Hour).Truncate(time.Second))
+	afterJob := metav1.NewTime(jobCompletion.Add(30 * time.Minute))
+	beforeJob := metav1.NewTime(jobCompletion.Add(-30 * time.Minute))
+
+	bootstrapFailed := func(status metav1.ConditionStatus, at metav1.Time) func(*apiv1.PerconaServerMySQL) {
 		return func(c *apiv1.PerconaServerMySQL) {
 			meta.SetStatusCondition(&c.Status.Conditions, metav1.Condition{
-				Type:    apiv1.ConditionBootstrapFailed,
-				Status:  status,
-				Reason:  mysql.BootstrapFailureIncompatibleTables,
-				Message: failureMessage,
+				Type:               apiv1.ConditionBootstrapFailed,
+				Status:             status,
+				Reason:             mysql.BootstrapFailureIncompatibleTables,
+				Message:            failureMessage,
+				LastTransitionTime: at,
 			})
 		}
 	}
@@ -51,7 +57,7 @@ func TestRestoreFailsWhenClusterBootstrapFails(t *testing.T) {
 		"group replication cluster failed to bootstrap": {
 			mutateCluster: []func(*apiv1.PerconaServerMySQL){
 				func(c *apiv1.PerconaServerMySQL) { c.Status.State = apiv1.StateError },
-				bootstrapFailed(metav1.ConditionTrue),
+				bootstrapFailed(metav1.ConditionTrue, afterJob),
 			},
 			wantState:     apiv1.RestoreFailed,
 			wantStateDesc: "cluster failed to bootstrap after restore: " + failureMessage,
@@ -59,7 +65,7 @@ func TestRestoreFailsWhenClusterBootstrapFails(t *testing.T) {
 		"bootstrap failure wins over a stale initializing state": {
 			mutateCluster: []func(*apiv1.PerconaServerMySQL){
 				func(c *apiv1.PerconaServerMySQL) { c.Status.State = apiv1.StateInitializing },
-				bootstrapFailed(metav1.ConditionTrue),
+				bootstrapFailed(metav1.ConditionTrue, afterJob),
 			},
 			wantState:     apiv1.RestoreFailed,
 			wantStateDesc: "cluster failed to bootstrap after restore: " + failureMessage,
@@ -70,7 +76,7 @@ func TestRestoreFailsWhenClusterBootstrapFails(t *testing.T) {
 					c.Spec.MySQL.ClusterType = apiv1.ClusterTypeAsync
 					c.Status.State = apiv1.StateError
 				},
-				bootstrapFailed(metav1.ConditionTrue),
+				bootstrapFailed(metav1.ConditionTrue, afterJob),
 			},
 			wantState:     apiv1.RestoreFailed,
 			wantStateDesc: "cluster failed to bootstrap after restore: " + failureMessage,
@@ -78,7 +84,16 @@ func TestRestoreFailsWhenClusterBootstrapFails(t *testing.T) {
 		"bootstrap failed condition that is not true keeps waiting": {
 			mutateCluster: []func(*apiv1.PerconaServerMySQL){
 				func(c *apiv1.PerconaServerMySQL) { c.Status.State = apiv1.StateInitializing },
-				bootstrapFailed(metav1.ConditionFalse),
+				bootstrapFailed(metav1.ConditionFalse, afterJob),
+			},
+			wantState:     apiv1.RestoreRunning,
+			wantStateDesc: "Waiting for cluster to become ready after restore",
+			wantLease:     true,
+		},
+		"bootstrap failure from before the restore job completed keeps waiting": {
+			mutateCluster: []func(*apiv1.PerconaServerMySQL){
+				func(c *apiv1.PerconaServerMySQL) { c.Status.State = apiv1.StateError },
+				bootstrapFailed(metav1.ConditionTrue, beforeJob),
 			},
 			wantState:     apiv1.RestoreRunning,
 			wantStateDesc: "Waiting for cluster to become ready after restore",
@@ -109,6 +124,7 @@ func TestRestoreFailsWhenClusterBootstrapFails(t *testing.T) {
 			restore.Status.State = apiv1.RestoreRunning
 
 			completed := batchv1.JobStatus{
+				CompletionTime: &jobCompletion,
 				Conditions: []batchv1.JobCondition{{
 					Type:   batchv1.JobComplete,
 					Status: corev1.ConditionTrue,
