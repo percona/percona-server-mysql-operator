@@ -731,6 +731,51 @@ func TestSwitchOverAsync(t *testing.T) {
 		})
 	}
 
+	// a second takeover would race the unanswered one, and its answer would end
+	// the downtime they share
+	t.Run("no second takeover while an unanswered one may be running", func(t *testing.T) {
+		downtimed, err := json.Marshal(orchestrator.Instance{
+			Key:            orchestrator.InstanceKey{Hostname: primary.Name, Port: mysql.DefaultPort},
+			Alias:          primary.Name,
+			IsDowntimed:    true,
+			DowntimeReason: orchestrator.DowntimeReasonSwitchover,
+		})
+		require.NoError(t, err)
+
+		cli := fake.NewClientBuilder().WithScheme(s).WithObjects(makeOrcPod(true)).Build()
+		scripts := append([]fakeClientScript{raftLeaderScript}, takeoverScripts(nil)...)
+		scripts = append(scripts,
+			raftLeaderScript,
+			allInstancesScript,
+			fakeClientScript{cmd: orcURL(fmt.Sprintf("api/master/%s", clusterHint)), stdout: downtimed},
+		)
+		fc := &fakeClient{scripts: scripts}
+		r := newReconciler(cli, fc)
+
+		require.ErrorIs(t, r.switchOverAsync(t.Context(), cr, target), orchestrator.ErrEmptyResponse)
+		require.EqualError(t, r.switchOverAsync(t.Context(), cr, target),
+			"ensure node is primary: an earlier switchover from "+primary.Name+" may still be running")
+		assert.Equal(t, len(fc.scripts), fc.execCount)
+	})
+
+	t.Run("another downtime does not hold the takeover", func(t *testing.T) {
+		downtimed, err := json.Marshal(orchestrator.Instance{
+			Key:            orchestrator.InstanceKey{Hostname: primary.Name, Port: mysql.DefaultPort},
+			Alias:          primary.Name,
+			IsDowntimed:    true,
+			DowntimeReason: "backup",
+		})
+		require.NoError(t, err)
+
+		cli := fake.NewClientBuilder().WithScheme(s).WithObjects(makeOrcPod(true)).Build()
+		scripts := append([]fakeClientScript{raftLeaderScript}, takeoverScripts(takeoverResp)...)
+		scripts[2].stdout = downtimed
+		fc := &fakeClient{scripts: append(scripts, endDowntime)}
+
+		require.NoError(t, newReconciler(cli, fc).switchOverAsync(t.Context(), cr, target))
+		assert.Equal(t, len(fc.scripts), fc.execCount)
+	})
+
 	t.Run("refused takeover ends the downtime", func(t *testing.T) {
 		refused, _ := json.Marshal(map[string]string{"Code": "ERROR", "Message": "replica is lagging"})
 		cli := fake.NewClientBuilder().WithScheme(s).WithObjects(makeOrcPod(true)).Build()

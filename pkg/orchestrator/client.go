@@ -355,6 +355,13 @@ func EnsureNodeIsPrimary(ctx context.Context, cliCmd clientcmd.Client, pod *core
 		return nil
 	}
 
+	// orchestrator doesn't stop a second takeover from racing one that went
+	// unanswered, and either's end would end the downtime for both. The first
+	// is over once the primary changes or the downtime expires
+	if primary.IsDowntimed && primary.DowntimeReason == DowntimeReasonSwitchover {
+		return errors.Errorf("an earlier switchover from %s may still be running", primary.Alias)
+	}
+
 	// Graceful takeover sets the primary read-only while the candidate catches
 	// up. With RecoverNonWriteableMaster enabled, orchestrator treats that as a
 	// problem and makes it writable again, so downtime the primary to keep
