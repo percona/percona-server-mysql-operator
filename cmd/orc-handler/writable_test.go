@@ -2,6 +2,7 @@ package main
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -128,7 +129,7 @@ func TestPendingFailover(t *testing.T) {
 	const other = "cluster1-mysql-0.cluster1-mysql.ps-7382"
 
 	t.Run("no failover is pending", func(t *testing.T) {
-		got, err := testGate(t).pendingFailover(source)
+		got, _, err := testGate(t).pendingFailover(source)
 
 		require.NoError(t, err)
 		assert.Empty(t, got)
@@ -138,10 +139,11 @@ func TestPendingFailover(t *testing.T) {
 		g := testGate(t)
 		markSeen(t, g, other)
 
-		got, err := g.pendingFailover(source)
+		got, mark, err := g.pendingFailover(source)
 
 		require.NoError(t, err)
 		assert.Equal(t, other, got)
+		assert.Equal(t, testTimeout, mark.timeout)
 	})
 
 	// a primary that restarted comes back read-only while its own failover is
@@ -150,10 +152,46 @@ func TestPendingFailover(t *testing.T) {
 		g := testGate(t)
 		markSeen(t, g, source)
 
-		got, err := g.pendingFailover(source)
+		got, _, err := g.pendingFailover(source)
 
 		require.NoError(t, err)
 		assert.Empty(t, got)
+	})
+
+	// nothing else renews the mark once orchestrator stops retrying the failover
+	t.Run("a refusal keeps the failover pending", func(t *testing.T) {
+		g := testGate(t)
+		markSeen(t, g, other)
+		backdateSeen(t, g, other, 2*seenIdle)
+		require.NoError(t, backdate(t, g, seenDir, other, seenIdle-time.Minute))
+		before, ok, err := g.firstSeen(other)
+		require.NoError(t, err)
+		require.True(t, ok)
+
+		err = refusePending(t.Context(), g, source, other, before)
+
+		require.EqualError(t, err, "refuse to make "+source+" writable: the failover of "+other+" is pending")
+		age, ok, err := g.markAge(seenDir, other)
+		require.NoError(t, err)
+		require.True(t, ok)
+		assert.Less(t, age, time.Minute)
+		after, _, err := g.firstSeen(other)
+		require.NoError(t, err)
+		assert.True(t, before.first.Equal(after.first), "a refusal must not restart the timeout")
+	})
+
+	t.Run("a refusal does not bring back a failover that ended", func(t *testing.T) {
+		g := testGate(t)
+		markSeen(t, g, other)
+		mark, _, err := g.firstSeen(other)
+		require.NoError(t, err)
+		require.NoError(t, g.clearSeen(other))
+
+		require.Error(t, refusePending(t.Context(), g, source, other, mark))
+
+		_, ok, err := g.firstSeen(other)
+		require.NoError(t, err)
+		assert.False(t, ok)
 	})
 
 	t.Run("a failover gone idle does not count", func(t *testing.T) {
@@ -161,9 +199,42 @@ func TestPendingFailover(t *testing.T) {
 		markSeen(t, g, other)
 		require.NoError(t, backdate(t, g, seenDir, other, 2*seenIdle))
 
-		got, err := g.pendingFailover(source)
+		got, _, err := g.pendingFailover(source)
 
 		require.NoError(t, err)
 		assert.Empty(t, got)
 	})
+}
+
+// Orchestrator stops reporting the dead primary once it comes back replicating
+// from the restarted replica, so no attempt is left to report the timeout.
+func TestPendingRefusal(t *testing.T) {
+	const pending = "cluster1-mysql-0.cluster1-mysql.ps-7382"
+	first := time.Date(2026, 12, 22, 9, 23, 4, 0, time.UTC)
+	mark := seen{first: first, timeout: 10 * time.Minute, policy: testPolicy}
+
+	refusing := "Refusing to make " + source + " writable while the failover of " + pending +
+		" is pending: it may lack the transactions stranded there."
+	timedOut := "Could not recover the transactions stranded on " + pending + " within 10m0s. " + source +
+		" restarted as a primary meanwhile and may lack them, so it stays read-only and the cluster" +
+		" has no writable primary."
+
+	tests := map[string]struct {
+		after       time.Duration
+		wantAbout   string
+		wantMessage string
+	}{
+		"before the timeout": {after: 10*time.Minute - time.Second, wantAbout: source, wantMessage: refusing},
+		"at the timeout":     {after: 10 * time.Minute, wantAbout: pending, wantMessage: timedOut},
+		"long after it":      {after: 50 * time.Minute, wantAbout: pending, wantMessage: timedOut},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			about, message := pendingRefusal(source, pending, mark, first.Add(tt.after))
+
+			assert.Equal(t, tt.wantAbout, about)
+			assert.Equal(t, tt.wantMessage, message)
+		})
+	}
 }

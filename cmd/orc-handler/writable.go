@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"time"
 
 	"github.com/pkg/errors"
 	corev1 "k8s.io/api/core/v1"
@@ -24,18 +25,12 @@ const nonWriteableMaster = "NoWriteableMasterStructureWarning"
 func checkWritable(ctx context.Context, source string) error {
 	g := newGate()
 
-	pending, err := g.pendingFailover(source)
+	pending, mark, err := g.pendingFailover(source)
 	if err != nil {
 		return err
 	}
 	if pending != "" {
-		if notifyErr := notify(ctx, g, source, corev1.EventTypeWarning, naming.EventFailoverBlocked,
-			"Refusing to make %s writable while the failover of %s is pending: it may lack the transactions stranded there.",
-			source, pending); notifyErr != nil {
-			log.Error(notifyErr, "failed to record the refused writable event", "source", source)
-		}
-
-		return errors.Errorf("refuse to make %s writable: the failover of %s is pending", source, pending)
+		return refusePending(ctx, g, source, pending, mark)
 	}
 
 	c, orcPod, err := connectOrchestrator(ctx)
@@ -118,21 +113,55 @@ func sourceHoldsReplicas(instances []*orchestrator.Instance, source string) erro
 	return nil
 }
 
+// refusePending refuses to make source writable while the failover of pending is
+// timed, and reports it.
+func refusePending(ctx context.Context, g *gate, source, pending string, mark seen) error {
+	about, message := pendingRefusal(source, pending, mark, time.Now())
+	if err := notify(ctx, g, about, corev1.EventTypeWarning, naming.EventFailoverBlocked, "%s", message); err != nil {
+		log.Error(err, "failed to record the refused writable event", "source", source)
+	}
+
+	// orchestrator may have stopped retrying the failover, and an idle mark
+	// would let source become writable without the stranded transactions
+	if err := g.refreshSeen(pending); err != nil {
+		log.Error(err, "failed to keep the failover pending", "source", pending)
+	}
+
+	return errors.Errorf("refuse to make %s writable: the failover of %s is pending", source, pending)
+}
+
+// pendingRefusal returns the event for refusing to make source writable while
+// the failover of pending is timed, and the host to report it for. Past the
+// timeout this is the only place left to report it: orchestrator stops retrying
+// the failover once the old primary replicates from source. It does not suggest
+// a forced promotion, which the operator refuses while source is read-only.
+func pendingRefusal(source, pending string, mark seen, now time.Time) (about, message string) {
+	if now.Before(mark.first.Add(mark.timeout)) {
+		return source, fmt.Sprintf("Refusing to make %s writable while the failover of %s is pending:"+
+			" it may lack the transactions stranded there.", source, pending)
+	}
+
+	return pending, fmt.Sprintf("Could not recover the transactions stranded on %s within %s. %s restarted as a"+
+		" primary meanwhile and may lack them, so it stays read-only and the cluster has no writable primary.",
+		pending, mark.timeout, source)
+}
+
 // pendingFailover returns another source whose failover the hook is still
-// timing, empty if there is none. While one is pending, only the hook may
-// promote: a replica that restarted meanwhile can come up as a primary of its
-// own, holding everything the live pods hold but not what was stranded.
-func (g *gate) pendingFailover(source string) (string, error) {
+// timing and its first-seen mark, empty if there is none. While one is pending,
+// only the hook may promote: a replica that restarted meanwhile can come up as
+// a primary of its own, holding everything the live pods hold but not what was
+// stranded.
+func (g *gate) pendingFailover(source string) (string, seen, error) {
 	timed, err := g.failovers()
 	if err != nil {
-		return "", err
+		return "", seen{}, err
 	}
 
 	for _, other := range slices.Sorted(maps.Keys(timed)) {
 		if other != source {
-			return other, nil
+			return other, timed[other].mark, nil
 		}
 	}
 
-	return "", nil
+	return "", seen{}, nil
 }
