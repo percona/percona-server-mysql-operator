@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"log"
 	"os"
@@ -15,6 +17,8 @@ import (
 	"github.com/percona/percona-server-mysql-operator/cmd/bootstrap/utils"
 	"github.com/percona/percona-server-mysql-operator/pkg/mysql"
 )
+
+const terminationLogPath = "/dev/termination-log"
 
 func main() {
 	f, err := os.OpenFile(filepath.Join(mysql.DataMountPath, "bootstrap.log"), os.O_RDWR|os.O_CREATE|os.O_APPEND, 0666)
@@ -60,13 +64,36 @@ func main() {
 	switch clusterType {
 	case "group-replication":
 		if err := gr.Bootstrap(ctx); err != nil {
-			log.Fatalf("bootstrap failed: %v", err)
+			failBootstrap(err)
 		}
 	case "async":
 		if err := async.Bootstrap(ctx); err != nil {
-			log.Fatalf("bootstrap failed: %v", err)
+			failBootstrap(err)
 		}
 	default:
 		log.Fatalf("Invalid cluster type: %v", clusterType)
 	}
+}
+
+func failBootstrap(err error) {
+	if rerr := reportBootstrapFailure(terminationLogPath, err); rerr != nil {
+		log.Printf("WARNING: failed to report bootstrap failure: %v", rerr)
+	}
+	log.Fatalf("bootstrap failed: %v", err)
+}
+
+func reportBootstrapFailure(path string, err error) error {
+	f, ok := errors.AsType[*mysql.BootstrapFailure](err)
+	if !ok {
+		return nil
+	}
+
+	msg, err := f.TerminationMessage()
+	if err != nil {
+		return fmt.Errorf("encode bootstrap failure: %w", err)
+	}
+	if err := os.WriteFile(path, msg, 0o644); err != nil {
+		return fmt.Errorf("write %s: %w", path, err)
+	}
+	return nil
 }

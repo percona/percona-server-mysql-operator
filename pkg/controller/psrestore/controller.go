@@ -267,6 +267,13 @@ func (r *PerconaServerMySQLRestoreReconciler) Reconcile(ctx context.Context, req
 			}
 		}
 
+		if cond := meta.FindStatusCondition(cluster.Status.Conditions, apiv1.ConditionBootstrapFailed); cond != nil && cond.Status == metav1.ConditionTrue {
+			status.State = apiv1.RestoreFailed
+			status.StateDesc = fmt.Sprintf("cluster failed to bootstrap after restore: %s", cond.Message)
+			log.Info("Cluster failed to bootstrap after restore", "restore", cr.Name, "cluster", cluster.Name, "reason", cond.Reason)
+			return ctrl.Result{}, nil
+		}
+
 		if !clusterReadyAfterRestore(cluster) {
 			status.State = apiv1.RestoreRunning
 			status.StateDesc = "Waiting for cluster to become ready after restore"

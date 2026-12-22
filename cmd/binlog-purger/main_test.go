@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/percona/percona-server-mysql-operator/pkg/binlogserver"
+	"github.com/percona/percona-server-mysql-operator/pkg/util"
 )
 
 const listOutput = `[2026-09-09 14:00:00] [info] opened storage
@@ -239,7 +240,7 @@ func TestPurgeResultIsParsable(t *testing.T) {
 	result := binlogserver.PurgeResult{
 		Status:  binlogserver.PurgeStatusWarning,
 		UpTo:    "binlog.000002",
-		Message: truncate(strings.Repeat("x", 10000)),
+		Message: util.Truncate(strings.Repeat("x", 10000), maxMessageLength),
 	}
 	assert.LessOrEqual(t, len(result.Message), maxMessageLength+3)
 
