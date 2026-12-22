@@ -245,8 +245,9 @@ type seen struct {
 	first   time.Time
 	timeout time.Duration
 	policy  apiv1.FailoverPolicy
-	// sourceUUID is the failed primary's server_uuid, empty if unknown. Only
-	// the first attempt can tell: a later one may see the pod that replaced it
+	// sourceUUID is the failed primary's server_uuid, empty if unknown. The
+	// first attempt that reads one pins it: a later one may see the pod that
+	// replaced it
 	sourceUUID string
 }
 
@@ -352,6 +353,12 @@ func (g *gate) markSeen(source string, timeout time.Duration, policy apiv1.Failo
 		return seen{}, false, err
 	}
 	if ok {
+		if mark.sourceUUID == "" && sourceUUID != "" {
+			mark.sourceUUID = sourceUUID
+			if err := g.pinSourceUUID(source, sourceUUID); err != nil {
+				return seen{}, false, err
+			}
+		}
 		return mark, false, g.touch(seenDir, source)
 	}
 
@@ -363,6 +370,28 @@ func (g *gate) markSeen(source string, timeout time.Duration, policy apiv1.Failo
 	mark = seen{first: time.Now(), timeout: timeout, policy: policy, sourceUUID: sourceUUID}
 
 	return mark, true, g.write(seenDir, source, []byte(mark.String()))
+}
+
+// pinSourceUUID adds the server_uuid to a mark written without one. It appends
+// to the existing file, so a clear racing it cannot bring the old clock back.
+func (g *gate) pinSourceUUID(source, sourceUUID string) error {
+	path, err := g.markPath(seenDir, source)
+	if err != nil {
+		return err
+	}
+
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o644)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return errors.Wrapf(err, "open %s", path)
+	}
+	defer f.Close() //nolint:errcheck
+
+	_, err = f.WriteString(" " + sourceUUID)
+
+	return errors.Wrapf(err, "write %s", path)
 }
 
 // recordCandidate stores the replica an attempt picked to promote and reports

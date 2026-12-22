@@ -516,6 +516,38 @@ func TestGateMarkSeenPinsSourceUUID(t *testing.T) {
 	assert.Equal(t, old, later.sourceUUID)
 }
 
+func TestGateMarkSeenPinsSourceUUIDLate(t *testing.T) {
+	const uuid = "fcc71086-fadd-11f1-98b4-a8a159366a35"
+	g := testGate(t)
+
+	first, _, err := g.markSeen(source, testTimeout, testPolicy, "")
+	require.NoError(t, err)
+	assert.Empty(t, first.sourceUUID)
+
+	later, isFirst, err := g.markSeen(source, testTimeout, testPolicy, uuid)
+	require.NoError(t, err)
+	assert.False(t, isFirst)
+	assert.Equal(t, uuid, later.sourceUUID)
+
+	stored, ok, err := g.firstSeen(source)
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.Equal(t, uuid, stored.sourceUUID)
+	assert.True(t, first.first.Equal(stored.first), "pinning must not move the clock")
+}
+
+func TestGatePinSourceUUIDLeavesAClearedMarkAlone(t *testing.T) {
+	g := testGate(t)
+	markSeen(t, g, source)
+	require.NoError(t, g.clearSeen(source))
+
+	require.NoError(t, g.pinSourceUUID(source, "fcc71086-fadd-11f1-98b4-a8a159366a35"))
+
+	_, ok, err := g.firstSeen(source)
+	require.NoError(t, err)
+	assert.False(t, ok)
+}
+
 func TestGateRefreshSeen(t *testing.T) {
 	t.Run("bumps the mark without restarting the clock", func(t *testing.T) {
 		g := testGate(t)

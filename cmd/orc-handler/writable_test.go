@@ -16,14 +16,23 @@ func TestSourceHoldsReplicas(t *testing.T) {
 		host2 = "cluster1-mysql-2.cluster1-mysql.ps"
 		old   = "fcc71086-fadd-11f1-98b4-a8a159366a35"
 		fresh = "11805791-fade-11f1-bd7e-a8a159366a35"
+		uuid1 = "22905791-fade-11f1-bd7e-a8a159366a35"
+		uuid2 = "33a05791-fade-11f1-bd7e-a8a159366a35"
 	)
 
+	uuids := map[string]string{host0: old, host1: uuid1, host2: uuid2}
 	instance := func(host, master, executed string) *orchestrator.Instance {
 		return &orchestrator.Instance{
 			Key:             orchestrator.InstanceKey{Hostname: host, Port: 3306},
 			MasterKey:       orchestrator.InstanceKey{Hostname: master, Port: 3306},
 			ExecutedGtidSet: executed,
+			ServerUUID:      uuids[host],
 		}
+	}
+	unread := func(host, master string) *orchestrator.Instance {
+		i := instance(host, master, "")
+		i.ServerUUID = ""
+		return i
 	}
 
 	tests := map[string]struct {
@@ -44,6 +53,26 @@ func TestSourceHoldsReplicas(t *testing.T) {
 				instance(host2, host0, fresh+":1-2"),
 			},
 			err: host1 + " holds " + old + ":1-289 that " + host0 + " lacks",
+		},
+		"a fresh cluster": {
+			instances: []*orchestrator.Instance{
+				instance(host0, "", ""),
+				instance(host1, host0, ""),
+			},
+		},
+		"a replica whose GTID set was not read": {
+			instances: []*orchestrator.Instance{
+				instance(host0, "", fresh+":1-2"),
+				unread(host1, host0),
+			},
+			err: "orchestrator could not read the GTID set of " + host1,
+		},
+		"a source whose GTID set was not read": {
+			instances: []*orchestrator.Instance{
+				unread(host0, ""),
+				instance(host1, host0, old+":1-289"),
+			},
+			err: "orchestrator could not read the GTID set of " + host0,
 		},
 		"a source orchestrator does not know": {
 			instances: []*orchestrator.Instance{instance(host1, host0, old+":1-289")},
