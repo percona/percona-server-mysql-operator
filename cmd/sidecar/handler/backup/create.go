@@ -186,7 +186,8 @@ func (h *Handler) createBackupHandler(w http.ResponseWriter, req *http.Request) 
 		ctx, cancel := context.WithTimeout(context.Background(), flusherQueryTimeout)
 		defer cancel()
 		if err := flusher.restore(ctx); err != nil {
-			log.Error(err, "failed to restore dirty pages flushing setting")
+			log.Error(err, "failed to restore dirty pages flushing setting, retrying in background")
+			h.startFlushRecovery()
 		}
 	}
 
