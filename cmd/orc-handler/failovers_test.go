@@ -9,7 +9,39 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/percona/percona-server-mysql-operator/pkg/orchestrator"
 )
+
+func TestFailoverLineIsReadByTheOperator(t *testing.T) {
+	const uuid = "fcc71086-fadd-11f1-98b4-a8a159366a35"
+
+	for name, candidate := range map[string]string{
+		"no candidate yet":   "",
+		"a candidate picked": "cluster1-mysql-2",
+	} {
+		t.Run(name, func(t *testing.T) {
+			g := testGate(t)
+			mark, _, err := g.markSeen(source, testTimeout, testPolicy, uuid)
+			require.NoError(t, err)
+			if candidate != "" {
+				_, err = g.recordCandidate(source, candidate)
+				require.NoError(t, err)
+			}
+			timed, err := g.failovers()
+			require.NoError(t, err)
+
+			got, err := orchestrator.ParseFailovers(failoverLine(source, timed[source]))
+
+			require.NoError(t, err)
+			require.Contains(t, got, source)
+			assert.True(t, mark.first.Equal(got[source].FirstSeen))
+			assert.Equal(t, testTimeout, got[source].Timeout)
+			assert.Equal(t, testPolicy, got[source].Policy)
+			assert.Equal(t, candidate, got[source].Candidate)
+		})
+	}
+}
 
 func TestFailovers(t *testing.T) {
 	t.Run("nothing timed yet", func(t *testing.T) {
