@@ -1386,8 +1386,8 @@ func (r *PerconaServerMySQLReconciler) reconcileMySQLServices(ctx context.Contex
 	}
 
 	if cr.CompareVersion("1.4.0") >= 0 && cr.HAProxyEnabled() {
-		if err := k8s.EnsureService(ctx, r.Client, cr, mysql.ElectedService(cr), r.Scheme, true); err != nil {
-			return errors.Wrap(err, "reconcile elected svc")
+		if err := k8s.EnsureService(ctx, r.Client, cr, mysql.InternalPrimaryService(cr), r.Scheme, true); err != nil {
+			return errors.Wrap(err, "reconcile internal primary svc")
 		}
 	}
 
@@ -2186,8 +2186,8 @@ func (r *PerconaServerMySQLReconciler) cleanupProxies(ctx context.Context, cr *a
 			return errors.Wrap(err, "failed to delete haproxy service")
 		}
 
-		if err := r.Delete(ctx, mysql.ElectedService(cr)); err != nil && !k8serrors.IsNotFound(err) {
-			return errors.Wrap(err, "failed to delete elected service")
+		if err := r.Delete(ctx, mysql.InternalPrimaryService(cr)); err != nil && !k8serrors.IsNotFound(err) {
+			return errors.Wrap(err, "failed to delete internal primary service")
 		}
 
 		if err := r.Delete(ctx, &corev1.ConfigMap{

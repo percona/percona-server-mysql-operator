@@ -26,11 +26,11 @@ CLUSTER_TYPE=${CLUSTER_TYPE:-$(/bin/cat /tmp/cluster_type)}
 IS_CLUSTERSET_REPLICA="$(/bin/cat /etc/haproxy/internal-config/is_clusterset_replica 2>/dev/null || echo 0)"
 
 # two servers can look like a primary, e.g. an old one cut off from orchestrator. this one loses
-# if the elected service points to another server, unless that one is gone or says it isn't the
-# primary: after a failover the service can be behind by a few seconds
+# if the internal primary service points to another server, unless that one is gone or says it
+# isn't the primary: after a failover the service can be behind by a few seconds
 wins_election() {
 	local elected
-	elected=$(/usr/bin/timeout 1 /usr/bin/getent ahosts "${HAPROXY_SERVER_NAME%-mysql-*}-mysql-elected" | /usr/bin/awk '{ print $1 }' | /usr/bin/sort -u)
+	elected=$(/usr/bin/timeout 1 /usr/bin/getent ahosts "${HAPROXY_SERVER_NAME%-mysql-*}-primary-internal" | /usr/bin/awk '{ print $1 }' | /usr/bin/sort -u)
 	if [[ -z ${elected} ]] || /bin/grep -qxF "${MYSQL_SERVER_IP}" <<<"${elected}"; then
 		return 0
 	fi

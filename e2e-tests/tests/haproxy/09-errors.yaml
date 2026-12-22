@@ -11,4 +11,4 @@ metadata:
 apiVersion: v1
 kind: Service
 metadata:
-  name: haproxy-mysql-elected
+  name: haproxy-primary-internal
