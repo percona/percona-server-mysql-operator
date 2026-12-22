@@ -1055,6 +1055,24 @@ func TestOrchestratorRaftLeader(t *testing.T) {
 			},
 			expectedErr: "multiple pods report being the Raft leader",
 		},
+		{
+			name: "credentials are refused",
+			scripts: []fakeClientScript{
+				{cmd: raftStateCmd, stdout: []byte("Not Authorized\n")},
+				{cmd: raftStateCmd, stdout: followerResp},
+				{cmd: raftStateCmd, stdout: followerResp},
+			},
+			expectedErr: "unauthorized",
+		},
+		{
+			name: "leader is found although a pod refuses the credentials",
+			scripts: []fakeClientScript{
+				{cmd: raftStateCmd, stdout: []byte("Not Authorized\n")},
+				{cmd: raftStateCmd, stdout: leaderResp},
+				{cmd: raftStateCmd, stdout: followerResp},
+			},
+			expected: orchestrator.PodName(cr, 1),
+		},
 	}
 
 	for _, tt := range tests {
@@ -1114,6 +1132,22 @@ func TestDeleteMySQLPodsWithoutOrcLeader(t *testing.T) {
 		err := r.deleteMySQLPods(t.Context(), cr)
 		require.ErrorIs(t, err, psrestore.ErrWaitingTermination)
 		assert.Equal(t, 2, fc.execCount)
+	})
+
+	t.Run("downscales when orchestrator refuses the credentials", func(t *testing.T) {
+		sts := &appsv1.StatefulSet{Name: mysql.Name(cr), Namespace: cr.Namespace}
+		sts.Spec.Replicas = new(int32(2))
+		cl := fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(append(objects(true), sts)...).Build()
+		refused := fakeClientScript{cmd: raftStateCmd, stdout: []byte("Not Authorized\n")}
+		fc := &fakeClient{scripts: []fakeClientScript{refused, refused}}
+		r := &PerconaServerMySQLReconciler{Client: cl, ClientCmd: fc}
+
+		err := r.deleteMySQLPods(t.Context(), cr)
+		require.ErrorIs(t, err, psrestore.ErrWaitingTermination)
+		assert.Equal(t, 2, fc.execCount)
+
+		require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(sts), sts))
+		assert.Equal(t, int32(1), *sts.Spec.Replicas)
 	})
 
 	t.Run("skips the switchover without a ready orchestrator", func(t *testing.T) {

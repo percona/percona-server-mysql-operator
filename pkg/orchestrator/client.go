@@ -150,6 +150,11 @@ func RaftState(ctx context.Context, cliCmd clientcmd.Client, pod *corev1.Pod) (s
 		return "", err
 	}
 
+	// orchestrator turns bad credentials away in plain text, not JSON
+	if strings.TrimSpace(res.String()) == "Not Authorized" {
+		return "", ErrUnauthorized
+	}
+
 	var state string
 	if err := json.Unmarshal(res.Bytes(), &state); err != nil {
 		return "", errors.Wrap(err, "unmarshal raft state")

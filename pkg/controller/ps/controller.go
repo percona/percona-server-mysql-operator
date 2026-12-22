@@ -372,6 +372,18 @@ func orchestratorTopologyUnavailable(err error) bool {
 		errors.Is(err, orchestrator.ErrSplitTopology)
 }
 
+func (r *PerconaServerMySQLReconciler) ensureNodeIsPrimary(ctx context.Context, cr *apiv1.PerconaServerMySQL, orcPod *corev1.Pod, host string) error {
+	catchUp, err := orchestrator.SwitchoverCatchUp(cr)
+	if err != nil {
+		return errors.Wrap(err, "switchover catch-up")
+	}
+	cluster, err := orchestrator.ResolveCluster(ctx, r.ClientCmd, orcPod, cr.ClusterHint())
+	if err != nil {
+		return err
+	}
+	return orchestrator.EnsureNodeIsPrimary(ctx, r.ClientCmd, orcPod, cluster, host, mysql.DefaultPort, catchUp)
+}
+
 func (r *PerconaServerMySQLReconciler) deleteMySQLPods(ctx context.Context, cr *apiv1.PerconaServerMySQL) error {
 	log := logf.FromContext(ctx).WithName("deleteMySQLPods")
 
@@ -398,25 +410,20 @@ func (r *PerconaServerMySQLReconciler) deleteMySQLPods(ctx context.Context, cr *
 
 	if cr.AppliedIsAsync() {
 		orcPod, err := getOrcLeaderPod(ctx, r.Client, r.ClientCmd, cr)
-		if err != nil {
-			if errors.Is(err, mysql.ErrNoReadyPods) {
-				log.Info("No ready orchestrator pod, skipping primary switchover")
-				return nil
-			}
+		if errors.Is(err, mysql.ErrNoReadyPods) {
+			log.Info("No ready orchestrator pod, skipping primary switchover")
+			return nil
+		}
+		if err != nil && !orchestratorTopologyUnavailable(err) {
 			// a ready orchestrator fails its health check without a raft leader,
 			// so this only lasts until the election ends
 			log.Info("Could not find the orchestrator raft leader, retrying", "reason", err.Error())
 			return psrestore.ErrWaitingTermination
 		}
 
-		log.Info("Ensuring oldest mysql node is the primary")
-		catchUp, err := orchestrator.SwitchoverCatchUp(cr)
-		if err != nil {
-			return errors.Wrap(err, "switchover catch-up")
-		}
-		cluster, err := orchestrator.ResolveCluster(ctx, r.ClientCmd, orcPod, cr.ClusterHint())
 		if err == nil {
-			err = orchestrator.EnsureNodeIsPrimary(ctx, r.ClientCmd, orcPod, cluster, firstPod.GetName(), mysql.DefaultPort, catchUp)
+			log.Info("Ensuring oldest mysql node is the primary")
+			err = r.ensureNodeIsPrimary(ctx, cr, orcPod, firstPod.GetName())
 		}
 		if err != nil {
 			if orchestratorTopologyUnavailable(err) {
