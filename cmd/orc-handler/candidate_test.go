@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"regexp"
+	"strings"
 	"testing"
 	"time"
 
@@ -24,11 +25,21 @@ type orcAPI struct {
 	failed    map[string]bool
 	bodies    map[string]any
 	deadlines []time.Time
+
+	worker func(pod string, args []string) error
 }
 
 var endpointRe = regexp.MustCompile(`localhost:\d+/([^"]+)`)
 
-func (o *orcAPI) Exec(ctx context.Context, _ *corev1.Pod, _ string, command []string, _ io.Reader, stdout, _ io.Writer, _ bool) error {
+func (o *orcAPI) Exec(ctx context.Context, pod *corev1.Pod, _ string, command []string, _ io.Reader, stdout, _ io.Writer, _ bool) error {
+	if command[0] == failoverBinary {
+		o.calls = append(o.calls, "worker "+pod.Name+" "+strings.Join(command[1:], " "))
+		if o.worker == nil {
+			return nil
+		}
+		return o.worker(pod.Name, command[1:])
+	}
+
 	endpoint := endpointRe.FindStringSubmatch(command[len(command)-1])[1]
 	o.calls = append(o.calls, endpoint)
 	deadline, _ := ctx.Deadline()
@@ -128,6 +139,40 @@ func TestSplitCandidate(t *testing.T) {
 	t.Run("no replica has started", func(t *testing.T) {
 		_, _, err := chooseCandidate(instances, "mysql-1", "", nil)
 		require.ErrorIs(t, err, errNoStartedReplica)
+	})
+
+	t.Run("a replica with problems holding every GTID is the candidate", func(t *testing.T) {
+		ranked := []*orchestrator.Instance{
+			replica("mysql-0", "", 0),
+			replica("mysql-1", "mysql-0", 200),
+			replica("mysql-2", "mysql-0", 100),
+		}
+		ranked[1].ExecutedGtidSet = "3e11fa47-71ca-11e1-9e33-c80aa9429562:1-114"
+		ranked[2].ExecutedGtidSet = "3e11fa47-71ca-11e1-9e33-c80aa9429562:1-160"
+		ranked[2].Problems = []string{"not_replicating"}
+
+		candidate, others, err := chooseCandidate(ranked, "mysql-0", "", map[string]bool{"mysql-1": true, "mysql-2": true})
+		require.NoError(t, err)
+		require.NotNil(t, candidate)
+		assert.Equal(t, "mysql-2", candidate.Hostname)
+		require.Len(t, others, 1)
+		assert.Equal(t, "mysql-1", others[0].Hostname)
+	})
+
+	t.Run("replicas whose GTID sets diverged", func(t *testing.T) {
+		diverged := []*orchestrator.Instance{
+			replica("mysql-0", "", 0),
+			replica("mysql-1", "mysql-0", 200),
+			replica("mysql-2", "mysql-0", 100),
+		}
+		diverged[1].ExecutedGtidSet = "3e11fa47-71ca-11e1-9e33-c80aa9429562:1-5:7-9"
+		diverged[2].ExecutedGtidSet = "3e11fa47-71ca-11e1-9e33-c80aa9429562:1-8"
+
+		candidate, others, err := chooseCandidate(diverged, "mysql-0", "", map[string]bool{"mysql-1": true, "mysql-2": true})
+		require.ErrorIs(t, err, orchestrator.ErrDivergedReplicas)
+		assert.ErrorContains(t, err, "rank replicas of mysql-0")
+		assert.Nil(t, candidate)
+		assert.Nil(t, others)
 	})
 }
 

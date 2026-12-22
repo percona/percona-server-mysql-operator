@@ -392,6 +392,6 @@ after-release-versions:
 		-e "s#^IMAGE_TOOLKIT=.*#IMAGE_TOOLKIT=$(IMAGE_TAG_BASE):main-toolkit#" \
 		-e "s#^IMAGE_PMM_CLIENT=.*#IMAGE_PMM_CLIENT=perconalab/pmm-client:3-dev-latest#" \
 		-e "s#^IMAGE_PMM_SERVER=.*#IMAGE_PMM_SERVER=perconalab/pmm-server:3-dev-latest#" \
-		-e "s#^IMAGE_BINLOG_SERVER=.*#IMAGE_BINLOG_SERVER=perconalab/percona-binlog-server:0.4.1#" \
+		-e "s#^IMAGE_BINLOG_SERVER=.*#IMAGE_BINLOG_SERVER=perconalab/percona-binlog-server:latest#" \
 		-e "s#^IMAGE_LOG_COLLECTOR=.*#IMAGE_LOG_COLLECTOR=perconalab/fluentbit:main-logcollector#" \
 		e2e-tests/release_versions

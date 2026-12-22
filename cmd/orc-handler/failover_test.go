@@ -3,6 +3,9 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -15,6 +18,7 @@ import (
 
 	apiv1 "github.com/percona/percona-server-mysql-operator/api/v1"
 	failoverlock "github.com/percona/percona-server-mysql-operator/cmd/internal/failover"
+	"github.com/percona/percona-server-mysql-operator/pkg/mysql"
 	"github.com/percona/percona-server-mysql-operator/pkg/naming"
 	"github.com/percona/percona-server-mysql-operator/pkg/orchestrator"
 )
@@ -267,19 +271,6 @@ func TestPinnedTimeout(t *testing.T) {
 	})
 }
 
-// timedOut needs a cluster to talk to for anything beyond the abort path, and
-// there is none in a unit test. What can be pinned down here is that aborting
-// stays the outcome that needs no cluster at all, and that it reports why.
-func TestTimedOutAborts(t *testing.T) {
-	g := testGate(t)
-
-	err := timedOut(context.Background(), g, source, "", time.Hour, apiv1.FailoverPolicyAbort)
-
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "could not recover the transactions stranded on "+source)
-	assert.Contains(t, err.Error(), "within 1h0m0s")
-}
-
 // The attempt that hands the whole budget to the worker still has to probe
 // the source and acknowledge the recovery once the worker is done.
 func TestHookTimeoutOutlastsTheBudget(t *testing.T) {
@@ -413,4 +404,434 @@ func TestWorkerTimeout(t *testing.T) {
 
 	_, err = workerTimeout(now.Add(-time.Second), now)
 	assert.EqualError(t, err, "the budget ran out 1s ago, before the worker started")
+}
+
+const (
+	deadSource   = "cluster1-mysql-0.cluster1-mysql.ps"
+	bestReplica  = "cluster1-mysql-1.cluster1-mysql.ps"
+	otherReplica = "cluster1-mysql-2.cluster1-mysql.ps"
+
+	clusterEndpoint = "api/cluster/" + deadSource + ":3306"
+
+	applyCall = "worker cluster1-mysql-1 -source " + deadSource + " -timeout"
+	probeCall = "worker cluster1-mysql-1 -source " + deadSource + " -probe -timeout 1m0s"
+)
+
+var errSourceBack = fmt.Errorf("command terminated with exit code 1, stdout: %s", failoverlock.ResultSourceRecovered)
+
+func topology() []*orchestrator.Instance {
+	return []*orchestrator.Instance{
+		replica(deadSource, "", 0),
+		replica(otherReplica, deadSource, 100),
+		replica(bestReplica, deadSource, 200),
+	}
+}
+
+func newOrcPod() *corev1.Pod {
+	return &corev1.Pod{
+		Name: "cluster1-orc-0", Namespace: "ps",
+		Labels: map[string]string{
+			naming.LabelInstance:  "cluster1",
+			naming.LabelComponent: naming.ComponentOrchestrator,
+		},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning,
+			Conditions: []corev1.PodCondition{
+				{Type: corev1.PodReady, Status: corev1.ConditionTrue},
+				{Type: corev1.ContainersReady, Status: corev1.ConditionTrue},
+			},
+		},
+	}
+}
+
+func mysqlPod(name, ip string) *corev1.Pod {
+	return &corev1.Pod{
+		Name: name, Namespace: "ps",
+		Status: corev1.PodStatus{
+			PodIP:             ip,
+			ContainerStatuses: []corev1.ContainerStatus{{Name: mysql.AppName, Started: new(true)}},
+		},
+	}
+}
+
+func clusterPods() []*corev1.Pod {
+	return []*corev1.Pod{
+		newOrcPod(),
+		mysqlPod("cluster1-mysql-0", "10.0.0.10"),
+		mysqlPod("cluster1-mysql-1", "10.0.0.11"),
+		mysqlPod("cluster1-mysql-2", "10.0.0.12"),
+	}
+}
+
+func testOrcAPI() *orcAPI {
+	return &orcAPI{bodies: map[string]any{clusterEndpoint: topology()}}
+}
+
+func testCluster(t *testing.T, api *orcAPI, pods []*corev1.Pod) *cluster {
+	t.Helper()
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, apiv1.AddToScheme(scheme))
+
+	cr := &apiv1.PerconaServerMySQL{
+		Name: "cluster1", Namespace: "ps",
+		Spec: apiv1.PerconaServerMySQLSpec{Backup: &apiv1.BackupSpec{Enabled: true}},
+	}
+
+	builder := fake.NewClientBuilder().WithScheme(scheme)
+	for _, pod := range pods {
+		builder = builder.WithObjects(pod)
+	}
+
+	return &cluster{cr: cr, client: builder.Build(), cliCmd: api}
+}
+
+func eventReasons(t *testing.T, c *cluster) []string {
+	t.Helper()
+
+	list := new(corev1.EventList)
+	require.NoError(t, c.client.List(t.Context(), list))
+
+	reasons := make([]string, 0, len(list.Items))
+	for _, e := range list.Items {
+		reasons = append(reasons, e.Reason)
+	}
+	return reasons
+}
+
+func workerFails(flag string, err error) func(string, []string) error {
+	return func(_ string, args []string) error {
+		if slices.Contains(args, flag) {
+			return err
+		}
+		return nil
+	}
+}
+
+func workerBudget(t *testing.T, call string) time.Duration {
+	t.Helper()
+
+	fields := strings.Fields(call)
+	i := slices.Index(fields, "-timeout")
+	require.Positive(t, i, "no -timeout in %q", call)
+	d, err := time.ParseDuration(fields[i+1])
+	require.NoError(t, err)
+	return d
+}
+
+func withoutBudget(t *testing.T, calls []string) []string {
+	t.Helper()
+
+	out := make([]string, 0, len(calls))
+	for _, call := range calls {
+		if strings.HasPrefix(call, applyCall+" ") {
+			workerBudget(t, call)
+			call = applyCall
+		}
+		out = append(out, call)
+	}
+	return out
+}
+
+func TestClusterFailover(t *testing.T) {
+	tests := map[string]struct {
+		instances   []*orchestrator.Instance
+		noneStarted bool
+		worker      func(pod string, args []string) error
+		failed      []string
+		wantErr     error
+		wantErrMsg  string
+		wantCalls   []string
+		wantEvents  []string
+	}{
+		"applies, probes, bans the others, then prefers the candidate": {
+			wantCalls: []string{
+				clusterEndpoint,
+				applyCall,
+				probeCall,
+				"api/register-candidate/" + otherReplica + "/3306/must_not",
+				"api/register-candidate/" + bestReplica + "/3306/prefer",
+			},
+			wantEvents: []string{naming.EventFailoverWaiting},
+		},
+		"the worker fails": {
+			worker:     workerFails("-timeout", errors.New("fetch logs from source: connection refused")),
+			wantErrMsg: "connection refused",
+			wantCalls:  []string{clusterEndpoint, applyCall},
+			wantEvents: []string{naming.EventFailoverWaiting},
+		},
+		"the source came back while the worker ran": {
+			worker:     workerFails("-probe", errSourceBack),
+			wantErrMsg: failoverlock.ResultSourceRecovered,
+			wantCalls:  []string{clusterEndpoint, applyCall, probeCall},
+			wantEvents: []string{naming.EventFailoverWaiting},
+		},
+		"a replica that cannot be banned blocks the promotion": {
+			failed:     []string{"api/register-candidate/" + otherReplica + "/3306/must_not"},
+			wantErrMsg: "register " + otherReplica + " as must_not",
+			wantCalls: []string{
+				clusterEndpoint,
+				applyCall,
+				probeCall,
+				"api/register-candidate/" + otherReplica + "/3306/must_not",
+			},
+			wantEvents: []string{naming.EventFailoverWaiting},
+		},
+		"the source has no replicas": {
+			instances: []*orchestrator.Instance{replica(deadSource, "", 0)},
+			wantCalls: []string{clusterEndpoint},
+		},
+		"no replica has started": {
+			noneStarted: true,
+			wantErr:     errNoStartedReplica,
+			wantCalls:   []string{clusterEndpoint},
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			api := testOrcAPI()
+			api.worker = tt.worker
+			if tt.instances != nil {
+				api.bodies[clusterEndpoint] = tt.instances
+			}
+			if len(tt.failed) > 0 {
+				api.failed = make(map[string]bool, len(tt.failed))
+				for _, endpoint := range tt.failed {
+					api.failed[endpoint] = true
+				}
+			}
+
+			pods := clusterPods()
+			if tt.noneStarted {
+				for _, pod := range pods[2:] {
+					pod.Status.ContainerStatuses[0].Started = new(false)
+				}
+			}
+			c := testCluster(t, api, pods)
+
+			err := c.failover(t.Context(), testGate(t), deadSource, "", time.Now().Add(time.Hour), apiv1.FailoverPolicyAbort)
+
+			switch {
+			case tt.wantErr != nil:
+				require.ErrorIs(t, err, tt.wantErr)
+			case tt.wantErrMsg != "":
+				require.ErrorContains(t, err, tt.wantErrMsg)
+			default:
+				require.NoError(t, err)
+			}
+
+			assert.Equal(t, tt.wantCalls, withoutBudget(t, api.calls))
+			assert.ElementsMatch(t, tt.wantEvents, eventReasons(t, c))
+		})
+	}
+
+	t.Run("the worker gets what is left of the budget", func(t *testing.T) {
+		api := testOrcAPI()
+		c := testCluster(t, api, clusterPods())
+
+		require.NoError(t, c.failover(t.Context(), testGate(t), deadSource, "", time.Now().Add(30*time.Minute), apiv1.FailoverPolicyAbort))
+
+		require.Greater(t, len(api.calls), 1)
+		assert.InDelta(t, 30*time.Minute, workerBudget(t, api.calls[1]), float64(time.Minute))
+	})
+
+	t.Run("the source pod is gone and the budget is spent waiting for it", func(t *testing.T) {
+		api := testOrcAPI()
+		pods := slices.DeleteFunc(clusterPods(), func(p *corev1.Pod) bool { return p.Name == "cluster1-mysql-0" })
+		c := testCluster(t, api, pods)
+
+		err := c.failover(t.Context(), testGate(t), deadSource, "", time.Now(), apiv1.FailoverPolicyAbort)
+
+		require.ErrorIs(t, err, errNoSourcePod)
+		assert.Equal(t, []string{clusterEndpoint}, api.calls)
+	})
+}
+
+func TestClusterTimedOut(t *testing.T) {
+	t.Run("Abort leaves the cluster without a primary and says so", func(t *testing.T) {
+		api := testOrcAPI()
+		c := testCluster(t, api, clusterPods())
+
+		err := c.timedOut(t.Context(), testGate(t), deadSource, "", time.Hour, apiv1.FailoverPolicyAbort)
+
+		require.EqualError(t, err, "could not recover the transactions stranded on "+deadSource+" within 1h0m0s")
+		assert.Empty(t, api.calls)
+		assert.Equal(t, []string{naming.EventFailoverBlocked}, eventReasons(t, c))
+	})
+
+	t.Run("Abort reports a blocked failover once", func(t *testing.T) {
+		c := testCluster(t, testOrcAPI(), clusterPods())
+		g := testGate(t)
+
+		for range 2 {
+			require.Error(t, c.timedOut(t.Context(), g, deadSource, "", time.Hour, apiv1.FailoverPolicyAbort))
+		}
+
+		assert.Equal(t, []string{naming.EventFailoverBlocked}, eventReasons(t, c))
+	})
+
+	t.Run("Force probes, then lets orchestrator fall back to the others", func(t *testing.T) {
+		api := testOrcAPI()
+		c := testCluster(t, api, clusterPods())
+
+		require.NoError(t, c.timedOut(t.Context(), testGate(t), deadSource, "", time.Hour, apiv1.FailoverPolicyForce))
+
+		assert.Equal(t, []string{
+			clusterEndpoint,
+			probeCall,
+			"api/register-candidate/" + otherReplica + "/3306/neutral",
+			"api/register-candidate/" + bestReplica + "/3306/prefer",
+		}, api.calls)
+		assert.Equal(t, []string{naming.EventFailoverForced}, eventReasons(t, c))
+	})
+
+	t.Run("Force stands down for a source that is back", func(t *testing.T) {
+		api := testOrcAPI()
+		api.worker = workerFails("-probe", errSourceBack)
+		c := testCluster(t, api, clusterPods())
+
+		err := c.timedOut(t.Context(), testGate(t), deadSource, "", time.Hour, apiv1.FailoverPolicyForce)
+
+		require.ErrorContains(t, err, failoverlock.ResultSourceRecovered)
+		assert.Equal(t, []string{clusterEndpoint, probeCall}, api.calls)
+		assert.Empty(t, eventReasons(t, c))
+	})
+
+	t.Run("Force with no replica to promote", func(t *testing.T) {
+		api := testOrcAPI()
+		api.bodies[clusterEndpoint] = []*orchestrator.Instance{replica(deadSource, "", 0)}
+		c := testCluster(t, api, clusterPods())
+
+		require.NoError(t, c.timedOut(t.Context(), testGate(t), deadSource, "", time.Hour, apiv1.FailoverPolicyForce))
+
+		assert.Equal(t, []string{clusterEndpoint}, api.calls)
+		assert.Empty(t, eventReasons(t, c))
+	})
+}
+
+func TestProbeSource(t *testing.T) {
+	errExec := errors.New("unable to upgrade connection: pod not found")
+
+	tests := map[string]struct {
+		sourceIP   string
+		noSource   bool
+		worker     error
+		wantErr    error
+		wantCalled bool
+	}{
+		"the source is still down": {sourceIP: "10.0.0.10", wantCalled: true},
+		"the source is back":       {sourceIP: "10.0.0.10", worker: errSourceBack, wantErr: errSourceBack, wantCalled: true},
+		"the probe cannot run":     {sourceIP: "10.0.0.10", worker: errExec, wantErr: errExec, wantCalled: true},
+		"the source pod is gone":   {noSource: true},
+		"the source pod has no IP": {sourceIP: ""},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			api := testOrcAPI()
+			api.worker = func(string, []string) error { return tt.worker }
+
+			pods := []*corev1.Pod{mysqlPod("cluster1-mysql-1", "10.0.0.11")}
+			if !tt.noSource {
+				pods = append(pods, mysqlPod("cluster1-mysql-0", tt.sourceIP))
+			}
+			c := testCluster(t, api, pods)
+
+			err := probeSource(t.Context(), c, deadSource, bestReplica)
+
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+
+			if tt.wantCalled {
+				assert.Equal(t, []string{probeCall}, api.calls)
+			} else {
+				assert.Empty(t, api.calls)
+			}
+		})
+	}
+}
+
+func TestClusterAttempt(t *testing.T) {
+	t.Run("backups disabled leave the promotion to orchestrator", func(t *testing.T) {
+		api := testOrcAPI()
+		c := testCluster(t, api, clusterPods())
+		c.cr.Spec.Backup = nil
+		g := testGate(t)
+
+		require.NoError(t, c.attempt(t.Context(), g, deadSource, "", time.Hour, apiv1.FailoverPolicyAbort))
+
+		assert.Empty(t, api.calls)
+		assert.Equal(t, []string{naming.EventFailoverUnprotected}, eventReasons(t, c))
+		_, ok, err := g.firstSeen(deadSource)
+		require.NoError(t, err)
+		assert.False(t, ok, "an unprotected cluster is not timed")
+	})
+
+	t.Run("the budget is spent", func(t *testing.T) {
+		api := testOrcAPI()
+		c := testCluster(t, api, clusterPods())
+		g := testGate(t)
+		_, _, err := g.markSeen(deadSource, time.Hour, apiv1.FailoverPolicyAbort)
+		require.NoError(t, err)
+		backdateSeen(t, g, deadSource, 2*time.Hour)
+
+		err = c.attempt(t.Context(), g, deadSource, "", time.Hour, apiv1.FailoverPolicyForce)
+
+		require.ErrorContains(t, err, "within 1h0m0s")
+		assert.Empty(t, api.calls)
+	})
+
+	t.Run("later attempts go by the timeout and policy the first one pinned", func(t *testing.T) {
+		api := testOrcAPI()
+		c := testCluster(t, api, clusterPods())
+		g := testGate(t)
+		_, _, err := g.markSeen(deadSource, 2*time.Hour, apiv1.FailoverPolicyForce)
+		require.NoError(t, err)
+		backdateSeen(t, g, deadSource, 90*time.Minute)
+
+		require.NoError(t, c.attempt(t.Context(), g, deadSource, "", time.Hour, apiv1.FailoverPolicyAbort))
+
+		require.Greater(t, len(api.calls), 1)
+		assert.InDelta(t, 30*time.Minute, workerBudget(t, api.calls[1]), float64(time.Minute))
+	})
+
+	t.Run("a source that is back restarts the clock and its receivers", func(t *testing.T) {
+		api := testOrcAPI()
+		api.worker = workerFails("-probe", errSourceBack)
+		c := testCluster(t, api, clusterPods())
+		g := testGate(t)
+
+		err := c.attempt(t.Context(), g, deadSource, "", time.Hour, apiv1.FailoverPolicyAbort)
+
+		require.True(t, isSourceRecovered(err))
+		_, ok, err := g.firstSeen(deadSource)
+		require.NoError(t, err)
+		assert.False(t, ok, "the next failure gets the whole budget")
+
+		should, err := g.notifyOnce(deadSource, naming.EventFailoverFailed)
+		require.NoError(t, err)
+		assert.False(t, should, "the report of a failed recovery is muted")
+
+		assert.Contains(t, api.calls, "worker cluster1-mysql-1 -source "+deadSource+" -start-receiver")
+		assert.Contains(t, api.calls, "worker cluster1-mysql-2 -source "+deadSource+" -start-receiver")
+	})
+
+	t.Run("a failed attempt keeps the clock running", func(t *testing.T) {
+		api := testOrcAPI()
+		api.worker = workerFails("-timeout", errors.New("connection refused"))
+		c := testCluster(t, api, clusterPods())
+		g := testGate(t)
+
+		require.Error(t, c.attempt(t.Context(), g, deadSource, "", time.Hour, apiv1.FailoverPolicyAbort))
+
+		mark, ok, err := g.firstSeen(deadSource)
+		require.NoError(t, err)
+		require.True(t, ok)
+		assert.Equal(t, time.Hour, mark.timeout)
+	})
 }
