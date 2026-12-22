@@ -1136,7 +1136,15 @@ func (r *PerconaServerMySQLBackupReconciler) getIncrementalChainSource(
 	if source == "" {
 		return "", nil
 	}
-	sourcePod, _, _ := strings.Cut(source, ".")
+	sourcePod, err := r.resolveBackupSourcePod(ctx, cluster, source)
+	if err != nil {
+		return "", errors.Wrapf(err, "resolve source %s of the previous backup %s in the incremental backup chain", source, prevBackup.Name)
+	}
+	if cluster.AppliedIsGR() {
+		// The recorded source may be an advertised address: use the pod's internal address,
+		// as the regular source selection does for an explicit sourcePod.
+		source = sourcePod + "." + mysql.ServiceFQDN(cluster)
+	}
 
 	if cr.Spec.SourcePod != "" && cr.Spec.SourcePod != sourcePod {
 		return "", errors.Errorf(
@@ -1152,6 +1160,34 @@ func (r *PerconaServerMySQLBackupReconciler) getIncrementalChainSource(
 		"source", source, "previousBackup", prevBackup.Name)
 
 	return source, nil
+}
+
+// resolveBackupSourcePod returns the name of the pod a recorded backup source belongs to.
+// With Group Replication the source may be the address a pod advertises (e.g. a LoadBalancer
+// IP such as 34.14.1.2) instead of its internal FQDN, so it is resolved through the
+// advertised addresses ConfigMap. Otherwise the source is "<pod>.<service>.<namespace>".
+func (r *PerconaServerMySQLBackupReconciler) resolveBackupSourcePod(
+	ctx context.Context,
+	cluster *apiv1.PerconaServerMySQL,
+	source string,
+) (string, error) {
+	if !cluster.AppliedIsGR() {
+		sourcePod, _, _ := strings.Cut(source, ".")
+		return sourcePod, nil
+	}
+
+	advertised := &corev1.ConfigMap{}
+	nn := types.NamespacedName{Namespace: cluster.Namespace, Name: mysql.AdvertisedAddressesConfigMapName(cluster)}
+	if err := r.Get(ctx, nn, advertised); client.IgnoreNotFound(err) != nil {
+		return "", errors.Wrapf(err, "get advertised addresses config map %s", nn)
+	}
+
+	sourcePod, ok := mysql.PodNameFromMemberAddress(cluster, source, advertised.Data)
+	if !ok {
+		return "", errors.Errorf("%s is neither a pod address nor an address advertised by a pod; "+
+			"take a new full backup to start a new incremental backup chain", source)
+	}
+	return sourcePod, nil
 }
 
 func (r *PerconaServerMySQLBackupReconciler) getIncrementalBaseBackup(ctx context.Context, cr *apiv1.PerconaServerMySQLBackup, storage *apiv1.BackupStorageSpec) (*apiv1.PerconaServerMySQLBackup, error) {

@@ -1408,6 +1408,21 @@ func TestGetBackupSourceIncrementalChain(t *testing.T) {
 		}
 	}
 
+	grCluster := func(size int32) *apiv1.PerconaServerMySQL {
+		c := newCluster(size)
+		c.Spec.MySQL.ClusterType = apiv1.ClusterTypeGR
+		return c
+	}
+
+	advertisedAddresses := &corev1.ConfigMap{
+		Name:      "ps-cluster1-mysql-advertised-addresses",
+		Namespace: ns,
+		Data: map[string]string{
+			"ps-cluster1-mysql-0": "34.14.1.1",
+			"ps-cluster1-mysql-1": "34.14.1.2",
+		},
+	}
+
 	fullBackup := func(src string) *apiv1.PerconaServerMySQLBackup {
 		return &apiv1.PerconaServerMySQLBackup{
 			Name:      "base-full",
@@ -1479,6 +1494,7 @@ func TestGetBackupSourceIncrementalChain(t *testing.T) {
 		cluster     *apiv1.PerconaServerMySQL
 		cr          *apiv1.PerconaServerMySQLBackup
 		chain       []client.Object
+		objects     []client.Object
 		noPods      bool
 		want        string
 		expectedErr string
@@ -1534,11 +1550,55 @@ func TestGetBackupSourceIncrementalChain(t *testing.T) {
 			chain:   []client.Object{fullBackup("")},
 			want:    source(0),
 		},
+		{
+			name:    "group replication: advertised address is resolved to the pod",
+			cluster: grCluster(3),
+			cr:      newIncremental(nil),
+			chain:   []client.Object{fullBackup("34.14.1.2")},
+			objects: []client.Object{advertisedAddresses},
+			want:    source(1),
+		},
+		{
+			name:    "group replication: advertised address matches explicit sourcePod",
+			cluster: grCluster(3),
+			cr: newIncremental(func(b *apiv1.PerconaServerMySQLBackup) {
+				b.Spec.SourcePod = "ps-cluster1-mysql-1"
+			}),
+			chain:   []client.Object{fullBackup("34.14.1.2")},
+			objects: []client.Object{advertisedAddresses},
+			want:    source(1),
+		},
+		{
+			name:    "group replication: advertised address different from explicit sourcePod is rejected",
+			cluster: grCluster(3),
+			cr: newIncremental(func(b *apiv1.PerconaServerMySQLBackup) {
+				b.Spec.SourcePod = "ps-cluster1-mysql-0"
+			}),
+			chain:       []client.Object{fullBackup("34.14.1.2")},
+			objects:     []client.Object{advertisedAddresses},
+			expectedErr: "take a new full backup to change the backup source",
+		},
+		{
+			name:    "group replication: internal address without advertised addresses",
+			cluster: grCluster(3),
+			cr:      newIncremental(nil),
+			chain:   []client.Object{fullBackup(source(2))},
+			want:    source(2),
+		},
+		{
+			name:        "group replication: unknown address is an error",
+			cluster:     grCluster(3),
+			cr:          newIncremental(nil),
+			chain:       []client.Object{fullBackup("34.14.1.9")},
+			objects:     []client.Object{advertisedAddresses},
+			expectedErr: "34.14.1.9 is neither a pod address nor an address advertised by a pod",
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			objs := append([]client.Object{tt.cluster, tt.cr}, tt.chain...)
+			objs = append(objs, tt.objects...)
 			if !tt.noPods {
 				objs = append(objs, pods...)
 			}
