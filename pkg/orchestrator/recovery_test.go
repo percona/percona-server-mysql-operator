@@ -47,7 +47,7 @@ func TestParseClaims(t *testing.T) {
 }
 
 func TestParseFailovers(t *testing.T) {
-	got, err := parseFailovers("cluster1-mysql-0 2026-12-09T10:00:00.5Z 1h0m0s Abort\n\n" +
+	got, err := ParseFailovers("cluster1-mysql-0 2026-12-09T10:00:00.5Z 1h0m0s Abort\n\n" +
 		"cluster1-mysql-1 2026-12-09T11:00:00Z 30m0s ForceWithPossibleDataLoss cluster1-mysql-2\n")
 	require.NoError(t, err)
 	assert.Equal(t, map[string]Failover{
@@ -64,23 +64,23 @@ func TestParseFailovers(t *testing.T) {
 		},
 	}, got)
 
-	got, err = parseFailovers("")
+	got, err = ParseFailovers("")
 	require.NoError(t, err)
 	assert.Empty(t, got)
 
-	_, err = parseFailovers("cluster1-mysql-0 2026-12-09T10:00:00Z\n")
+	_, err = ParseFailovers("cluster1-mysql-0 2026-12-09T10:00:00Z\n")
 	assert.EqualError(t, err, `unexpected line "cluster1-mysql-0 2026-12-09T10:00:00Z"`)
 
-	_, err = parseFailovers("cluster1-mysql-0 2026-12-09T10:00:00Z 1h0m0s Abort cluster1-mysql-1 extra\n")
+	_, err = ParseFailovers("cluster1-mysql-0 2026-12-09T10:00:00Z 1h0m0s Abort cluster1-mysql-1 extra\n")
 	assert.EqualError(t, err, `unexpected line "cluster1-mysql-0 2026-12-09T10:00:00Z 1h0m0s Abort cluster1-mysql-1 extra"`)
 
-	_, err = parseFailovers("cluster1-mysql-0 yesterday 1h0m0s Abort\n")
+	_, err = ParseFailovers("cluster1-mysql-0 yesterday 1h0m0s Abort\n")
 	assert.EqualError(t, err, `parse first seen of cluster1-mysql-0: parsing time "yesterday" as "2006-01-02T15:04:05.999999999Z07:00": cannot parse "yesterday" as "2006"`)
 
-	_, err = parseFailovers("cluster1-mysql-0 2026-12-09T10:00:00Z forever Abort\n")
+	_, err = ParseFailovers("cluster1-mysql-0 2026-12-09T10:00:00Z forever Abort\n")
 	assert.EqualError(t, err, `parse timeout of cluster1-mysql-0: time: invalid duration "forever"`)
 
-	_, err = parseFailovers("cluster1-mysql-0 2026-12-09T10:00:00Z 1h0m0s Retry\n")
+	_, err = ParseFailovers("cluster1-mysql-0 2026-12-09T10:00:00Z 1h0m0s Retry\n")
 	assert.EqualError(t, err, `unknown policy "Retry" of cluster1-mysql-0`)
 }
 
