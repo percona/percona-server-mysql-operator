@@ -269,6 +269,9 @@ func (m *mysqlsh) createCluster(ctx context.Context, opts *createClusterOpts) er
 		if strings.Contains(stderr.String(), "dba.rebootClusterFromCompleteOutage") {
 			return errRebootClusterFromCompleteOutage
 		}
+		if f := incompatibleTablesFailure(stderr.String()); f != nil {
+			return f
+		}
 		return errors.Wrap(err, "create InnoDB cluster")
 	}
 

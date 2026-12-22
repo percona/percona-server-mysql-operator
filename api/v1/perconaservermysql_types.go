@@ -1169,6 +1169,7 @@ const (
 	ConditionPrimaryWritable             string = "PrimaryWritable"
 	ConditionFailoverInProgress          string = "FailoverInProgress"
 	ConditionReplicationLagging          string = "ReplicationLagging"
+	ConditionBootstrapFailed             string = "BootstrapFailed"
 
 	// ConditionBinlogPurgeInProgress reports the binlog purge requested with the
 	// percona.com/purge-binlogs-to or percona.com/purge-binlogs-before annotation.
