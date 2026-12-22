@@ -17,12 +17,9 @@ import (
 
 	apiv1 "github.com/percona/percona-server-mysql-operator/api/v1"
 	"github.com/percona/percona-server-mysql-operator/pkg/mysql"
-	xb "github.com/percona/percona-server-mysql-operator/pkg/xtrabackup"
 )
 
 const (
-	pageTrackingFlag = "--page-tracking"
-
 	// pageTrackingWaitMarker is logged by xtrabackup every second while it waits
 	// for the InnoDB checkpoint LSN to reach the page tracking start LSN.
 	pageTrackingWaitMarker = "pagetracking: Sleeping for 1 second, waiting for checkpoint lsn"
@@ -46,19 +43,6 @@ const (
 // even with a read-only root filesystem and survives sidecar container restarts.
 // The name doesn't end with .log, so it is not picked up by the log collector.
 var defaultFlushStateFile = filepath.Join(mysql.BackupLogDir, "."+maxDirtyPagesPctVar+".orig")
-
-// usesPageTracking reports whether xtrabackup is run with --page-tracking.
-func usesPageTracking(conf *xb.BackupConfig) bool {
-	if conf == nil {
-		return false
-	}
-	for _, arg := range conf.ContainerOptions.GetArgs().Xtrabackup {
-		if arg == pageTrackingFlag || strings.HasPrefix(arg, pageTrackingFlag+"=") {
-			return true
-		}
-	}
-	return false
-}
 
 // mysqlExecFunc runs a query on the local MySQL instance and returns its output.
 type mysqlExecFunc func(ctx context.Context, query string) (string, error)

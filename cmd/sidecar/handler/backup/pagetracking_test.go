@@ -13,46 +13,7 @@ import (
 	"github.com/pkg/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-
-	apiv1 "github.com/percona/percona-server-mysql-operator/api/v1"
-	xb "github.com/percona/percona-server-mysql-operator/pkg/xtrabackup"
 )
-
-func TestUsesPageTracking(t *testing.T) {
-	withArgs := func(args ...string) *xb.BackupConfig {
-		return &xb.BackupConfig{
-			ContainerOptions: &apiv1.BackupContainerOptions{
-				Args: apiv1.BackupContainerArgs{Xtrabackup: args},
-			},
-		}
-	}
-
-	tests := map[string]struct {
-		conf *xb.BackupConfig
-		want bool
-	}{
-		"nil config":                {conf: nil, want: false},
-		"no container options":      {conf: &xb.BackupConfig{}, want: false},
-		"no page tracking":          {conf: withArgs("--compress", "--parallel=2"), want: false},
-		"page tracking":             {conf: withArgs("--compress", "--page-tracking"), want: true},
-		"page tracking with value":  {conf: withArgs("--page-tracking=ON"), want: true},
-		"similar flag is not match": {conf: withArgs("--page-tracking-foo"), want: false},
-		"xbcloud arg is not match": {
-			conf: &xb.BackupConfig{
-				ContainerOptions: &apiv1.BackupContainerOptions{
-					Args: apiv1.BackupContainerArgs{Xbcloud: []string{"--page-tracking"}},
-				},
-			},
-			want: false,
-		},
-	}
-
-	for name, tt := range tests {
-		t.Run(name, func(t *testing.T) {
-			assert.Equal(t, tt.want, usesPageTracking(tt.conf))
-		})
-	}
-}
 
 type fakeMySQL struct {
 	mu      sync.Mutex
