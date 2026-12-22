@@ -262,7 +262,7 @@ The operator derives these orchestrator settings from the block, and it ignores 
 |---|---|
 | `PreFailoverProcesses` | `timeout`, `onTimeout` (passed to `orc-handler failover`) |
 | `RecoveryPeriodBlockSeconds` | `timeout` + 1h |
-| `UnseenInstanceForgetHours` | ceil(`timeout` + 1h) |
+| `UnseenInstanceForgetHours` | ceil(`timeout` + 1h), or a year with [`autoRecovery` off](#disabling-automated-failover-specmysqlautorecovery) |
 
 The post hooks and orchestrator's own promotion gates (`FailMasterPromotionOnLagMinutes`, `DelayMasterPromotionIfSQLThreadNotUpToDate`) are also closed to overrides from 1.3.0 on. See [forced orchestrator settings](#forced-orchestrator-settings).
 
@@ -288,17 +288,19 @@ The pre hook is the only thing that decides whether the candidate is safe to pro
 |---|---|---|
 | `FailMasterPromotionOnLagMinutes` | `0` | `ReplicationLagQuery` reads `sys_operator.heartbeat`, whose newest row came from the dead primary. The "lag" it measures is really the wall-clock time since the failure, and it grows with the hook's own runtime. Any non-zero value vetoes failovers. The orchestrator image sets it to `10`, so a hook running longer than 10 minutes would always be vetoed without this. |
 | `DelayMasterPromotionIfSQLThreadNotUpToDate` | `false` | Keeps orchestrator from adding its own apply gate on top of the hook, which has already waited for the applier to work through the spliced events. `FailMasterPromotionIfSQLThreadNotUpToDate` stays `false` for the same reason. It was already reserved before 1.3.0. |
-| `UnseenInstanceForgetHours` | ceil(`timeout` + 1h) | Orchestrator forgets an instance it hasn't seen for this long, and the dead primary is exactly such an instance. Once its row is gone, there's no `DeadMaster` analysis left to retry the hook for, and no primary for a forced takeover to demote. So it has to outlast the failover timeout. |
+| `UnseenInstanceForgetHours` | ceil(`timeout` + 1h), or `8760` with `autoRecovery` off | Orchestrator forgets an instance it hasn't seen for this long, and the dead primary is exactly such an instance. Once its row is gone, there's no `DeadMaster` analysis left to retry the hook for, and no primary for a forced takeover to demote. So it has to outlast the failover timeout. |
 | `RecoveryPeriodBlockSeconds` | `timeout` + 1h | Orchestrator measures this from the start of a recovery. A shorter value would let it register a second recovery of the same failure while the hook is still working on the first. `finish` acknowledges the recovery when it's over, which ends the block early, so a promoted cluster isn't left unrecoverable for this long. |
 | `PreFailoverProcesses`, `PostFailoverProcesses`, `PostUnsuccessfulFailoverProcesses` | the `orc-handler` hooks | The mechanism itself. |
 
-With the default `1h` timeout, the shipped `build/orchestrator.conf.json` already carries the derived values (`RecoveryPeriodBlockSeconds: 7200`, `UnseenInstanceForgetHours: 2`).
+With the default `1h` timeout and `autoRecovery` on, the shipped `build/orchestrator.conf.json` already carries the derived values (`RecoveryPeriodBlockSeconds: 7200`, `UnseenInstanceForgetHours: 2`).
 
 ### Disabling automated failover (`spec.mysql.autoRecovery`)
 
 From `crVersion` 1.4.0 on, `spec.mysql.autoRecovery: false` (or leaving it out) stops orchestrator from failing over on its own. The operator renders `RecoverMasterClusterFilters` and `RecoverIntermediateMasterClusterFilters` as `[]` and ignores any user override of them while `autoRecovery` is off. With `autoRecovery: true` they aren't rendered, so the baked `[".*"]` applies and they stay user-tunable.
 
 Orchestrator checks the filters only for recoveries it starts itself. Graceful switchovers and forced takeovers bypass them, so the `percona.com/force-promote-with-possible-data-loss` annotation still promotes a replica. `RecoverNonWriteableMaster` isn't gated by the filters either, so a primary that restarts still gets its read-only cleared. When the primary is dead, `PrimaryWritable` is `False` with reason `AutoRecoveryDisabled`.
+
+A dead primary then waits for a manual takeover for as long as that takes, so the operator sets `UnseenInstanceForgetHours` to a year (`8760`). With the value derived from `timeout`, orchestrator would forget the primary after 2 hours by default, and the annotation would be refused because there's no known primary to demote.
 
 Failing the pre-failover hook would also stop a failover, but orchestrator then abandons the recovery and blocks retries for `RecoveryPeriodBlockSeconds`, leaving every pod read-only. The filters stop the recovery before it's registered.
 

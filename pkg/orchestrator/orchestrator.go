@@ -664,13 +664,22 @@ func recoveryPeriodBlockSeconds(failover *apiv1.FailoverSpec) int {
 	return int((failover.TimeoutDuration() + time.Hour).Seconds())
 }
 
+// manualTakeoverForgetHours is a year, as long as orchestrator's own downtime
+// of a primary lost in recovery
+const manualTakeoverForgetHours = 365 * 24
+
 // unseenInstanceForgetHours is how long orchestrator keeps an instance it
 // cannot reach. The dead primary is unreachable from the moment the failure
 // is detected, and forgetting it ends the recovery attempts and disables the
 // forced promotion alike, so it has to outlast the failover timeout the same
 // way the recovery block does. Orchestrator only takes whole hours.
-func unseenInstanceForgetHours(failover *apiv1.FailoverSpec) int {
-	return int(math.Ceil((failover.TimeoutDuration() + time.Hour).Hours()))
+// Without auto recovery the dead primary waits for a manual takeover, which no
+// timeout bounds.
+func unseenInstanceForgetHours(cr *apiv1.PerconaServerMySQL) int {
+	if AutoRecoveryOff(cr) {
+		return manualTakeoverForgetHours
+	}
+	return int(math.Ceil((cr.FailoverSpec().TimeoutDuration() + time.Hour).Hours()))
 }
 
 func ConfigMapData(cr *apiv1.PerconaServerMySQL) (string, error) {
@@ -762,7 +771,7 @@ func configuration(cr *apiv1.PerconaServerMySQL) (map[string]any, error) {
 		config["PostFailoverProcesses"] = postFailoverProcesses()
 		config["PostUnsuccessfulFailoverProcesses"] = postUnsuccessfulFailoverProcesses()
 		config["RecoveryPeriodBlockSeconds"] = recoveryPeriodBlockSeconds(failover)
-		config["UnseenInstanceForgetHours"] = unseenInstanceForgetHours(failover)
+		config["UnseenInstanceForgetHours"] = unseenInstanceForgetHours(cr)
 		config["ReasonableReplicationLagSeconds"] = reasonableReplicationLagSeconds
 	}
 

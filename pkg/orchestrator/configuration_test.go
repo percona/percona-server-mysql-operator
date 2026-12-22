@@ -496,6 +496,28 @@ func TestConfigMapDataRendersFailoverHook(t *testing.T) {
 		assert.EqualValues(t, 3, cfg["UnseenInstanceForgetHours"], "orchestrator takes whole hours, so the value rounds up")
 	})
 
+	t.Run("the dead primary is kept for a manual takeover without autoRecovery", func(t *testing.T) {
+		tests := map[string]struct {
+			version      string
+			autoRecovery bool
+			want         int
+		}{
+			"autoRecovery off":              {"1.4.0", false, 365 * 24},
+			"autoRecovery on":               {"1.4.0", true, 2},
+			"autoRecovery off before 1.4.0": {"1.3.0", false, 2},
+		}
+		for name, tt := range tests {
+			t.Run(name, func(t *testing.T) {
+				cr := &apiv1.PerconaServerMySQL{}
+				cr.Spec.CRVersion = tt.version
+				cr.Spec.MySQL.AutoRecovery = tt.autoRecovery
+				cr.Spec.Orchestrator.Configuration = `{"UnseenInstanceForgetHours": 3}`
+
+				assert.EqualValues(t, tt.want, parse(t, cr)["UnseenInstanceForgetHours"])
+			})
+		}
+	})
+
 	t.Run("spec values are plumbed through", func(t *testing.T) {
 		cr := &apiv1.PerconaServerMySQL{}
 		cr.Spec.CRVersion = "1.3.0"
