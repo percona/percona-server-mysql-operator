@@ -1,0 +1,29 @@
+with-expecter: true
+issue-845-fix: true
+resolve-type-alias: false
+disable-version-string: true
+packages:
+  github.com/percona/percona-server-mysql-operator/pkg/clientcmd:
+    interfaces:
+      Client:
+        config:
+          dir: "{{.InterfaceDir}}/mock"
+          filename: "client.go"
+          outpkg: mock
+          mockname: Client
+  github.com/percona/percona-server-mysql-operator/pkg/controller/psclusterset:
+    interfaces:
+      ClusterSetManager:
+        config:
+          dir: "{{.InterfaceDir}}/mock"
+          filename: "cluster_set_manager.go"
+          outpkg: mock
+          mockname: ClusterSetManager
+  k8s.io/client-go/tools/events:
+    interfaces:
+      EventRecorder:
+        config:
+          dir: "pkg/controller/psclusterset/mock"
+          filename: "event_recorder.go"
+          outpkg: mock
+          mockname: EventRecorder
