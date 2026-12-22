@@ -154,7 +154,7 @@ func (r *PerconaServerMySQLReconciler) ensurePrimaryLabel(ctx context.Context, p
 		return nil
 	}
 
-	log.Info("Labelling primary pod", "primary", primary)
+	log.Info("Labeling primary pod", "primary", primary)
 	return r.assignPrimaryLabel(ctx, primaryPod)
 }
 

@@ -42,35 +42,35 @@ func TestEnsurePrimaryLabel(t *testing.T) {
 		primary string
 		update  updateFunc
 		// wantErrs has the expected error of each call, empty for none
-		wantErrs     []string
-		wantLabelled []string
+		wantErrs    []string
+		wantLabeled []string
 	}{
-		"moves the label from a stale pod to an unlabelled primary": {
-			pods:         []corev1.Pod{pod("mysql-0", false), pod("mysql-1", true), pod("mysql-2", false)},
-			primary:      "mysql-0",
-			wantErrs:     []string{""},
-			wantLabelled: []string{"mysql-0"},
+		"moves the label from a stale pod to an unlabeled primary": {
+			pods:        []corev1.Pod{pod("mysql-0", false), pod("mysql-1", true), pod("mysql-2", false)},
+			primary:     "mysql-0",
+			wantErrs:    []string{""},
+			wantLabeled: []string{"mysql-0"},
 		},
-		"removes the label from a replica when both are labelled": {
-			pods:         []corev1.Pod{pod("mysql-0", true), pod("mysql-1", true)},
-			primary:      "mysql-0",
-			wantErrs:     []string{""},
-			wantLabelled: []string{"mysql-0"},
+		"removes the label from a replica when both are labeled": {
+			pods:        []corev1.Pod{pod("mysql-0", true), pod("mysql-1", true)},
+			primary:     "mysql-0",
+			wantErrs:    []string{""},
+			wantLabeled: []string{"mysql-0"},
 		},
-		"does not update an already labelled primary": {
+		"does not update an already labeled primary": {
 			pods:    []corev1.Pod{pod("mysql-0", true)},
 			primary: "mysql-0",
 			update: func(context.Context, client.WithWatch, client.Object, ...client.UpdateOption) error {
 				return errors.New("unexpected update")
 			},
-			wantErrs:     []string{""},
-			wantLabelled: []string{"mysql-0"},
+			wantErrs:    []string{""},
+			wantLabeled: []string{"mysql-0"},
 		},
 		"leaves the labels alone for a primary without a pod": {
-			pods:         []corev1.Pod{pod("mysql-1", true), pod("mysql-2", false)},
-			primary:      "mysql-0",
-			wantErrs:     []string{""},
-			wantLabelled: []string{"mysql-1"},
+			pods:        []corev1.Pod{pod("mysql-1", true), pod("mysql-2", false)},
+			primary:     "mysql-0",
+			wantErrs:    []string{""},
+			wantLabeled: []string{"mysql-1"},
 		},
 		"reports a failed label": {
 			pods:     []corev1.Pod{pod("mysql-0", false)},
@@ -79,11 +79,11 @@ func TestEnsurePrimaryLabel(t *testing.T) {
 			wantErrs: []string{"update pod to assign primary label: api unavailable"},
 		},
 		"retries a failed label on the next call": {
-			pods:         []corev1.Pod{pod("mysql-0", false)},
-			primary:      "mysql-0",
-			update:       failFirstUpdate(),
-			wantErrs:     []string{"update pod to assign primary label: api unavailable", ""},
-			wantLabelled: []string{"mysql-0"},
+			pods:        []corev1.Pod{pod("mysql-0", false)},
+			primary:     "mysql-0",
+			update:      failFirstUpdate(),
+			wantErrs:    []string{"update pod to assign primary label: api unavailable", ""},
+			wantLabeled: []string{"mysql-0"},
 		},
 	}
 
@@ -106,11 +106,11 @@ func TestEnsurePrimaryLabel(t *testing.T) {
 
 			podList := &corev1.PodList{}
 			require.NoError(t, cl.List(t.Context(), podList, client.MatchingLabels{naming.LabelMySQLPrimary: "true"}))
-			var labelled []string
+			var labeled []string
 			for _, p := range podList.Items {
-				labelled = append(labelled, p.Name)
+				labeled = append(labeled, p.Name)
 			}
-			assert.ElementsMatch(t, tt.wantLabelled, labelled)
+			assert.ElementsMatch(t, tt.wantLabeled, labeled)
 		})
 	}
 }
