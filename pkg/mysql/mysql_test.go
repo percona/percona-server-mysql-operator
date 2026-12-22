@@ -663,6 +663,7 @@ func TestPrimaryService_GroupReplication(t *testing.T) {
 		Name:      "test-cluster",
 		Namespace: "test-namespace",
 		Spec: apiv1.PerconaServerMySQLSpec{
+			CRVersion: version.Version(),
 			MySQL: apiv1.MySQLSpec{
 				ClusterType: apiv1.ClusterTypeGR,
 				ExposePrimary: apiv1.ServiceExposeTogglable{
@@ -754,6 +755,7 @@ func TestPodService(t *testing.T) {
 		Name:      "test-cluster",
 		Namespace: "test-namespace",
 		Spec: apiv1.PerconaServerMySQLSpec{
+			CRVersion: version.Version(),
 			MySQL: apiv1.MySQLSpec{
 				ClusterType: apiv1.ClusterTypeGR,
 				Expose: apiv1.MySQLExpose{
@@ -1142,4 +1144,41 @@ func TestStatefulSetAdvertisedAddresses(t *testing.T) {
 		assert.Nil(t, findMount(c))
 		assert.Nil(t, findEnv(c))
 	})
+}
+
+func TestExposedServicePorts(t *testing.T) {
+	hasSidecarPort := func(svc *corev1.Service) bool {
+		for _, p := range svc.Spec.Ports {
+			if p.Port == SidecarHTTPPort {
+				return true
+			}
+		}
+		return false
+	}
+
+	for _, crVersion := range []string{"1.3.0", "1.3.1", "1.4.0"} {
+		for _, st := range []corev1.ServiceType{corev1.ServiceTypeClusterIP, corev1.ServiceTypeNodePort, corev1.ServiceTypeLoadBalancer} {
+			t.Run(crVersion+"/"+string(st), func(t *testing.T) {
+				cr := &apiv1.PerconaServerMySQL{
+					Name:      "test-cluster",
+					Namespace: "test-namespace",
+					Spec: apiv1.PerconaServerMySQLSpec{
+						CRVersion: crVersion,
+						MySQL: apiv1.MySQLSpec{
+							ClusterType: apiv1.ClusterTypeGR,
+							ExposePrimary: apiv1.ServiceExposeTogglable{
+								Enabled:       true,
+								ServiceExpose: apiv1.ServiceExpose{Type: st},
+							},
+						},
+					},
+				}
+				wantSidecarPort := crVersion == "1.3.0"
+
+				assert.Equal(t, wantSidecarPort, hasSidecarPort(PodService(cr, st, "test-pod")), "pod service")
+				assert.Equal(t, wantSidecarPort, hasSidecarPort(PrimaryService(cr)), "primary service")
+				assert.True(t, hasSidecarPort(HeadlessService(cr)), "headless service")
+			})
+		}
+	}
 }

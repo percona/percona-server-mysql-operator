@@ -105,6 +105,7 @@ func reconciler() *PerconaServerMySQLReconciler {
 	DeferCleanup(cr.crons.Stop)
 	return &PerconaServerMySQLReconciler{
 		Client:          k8sClient,
+		APIReader:       k8sClient,
 		Scheme:          k8sClient.Scheme(),
 		CertWaitPoll:    10 * time.Millisecond,
 		CertWaitTimeout: 50 * time.Millisecond,

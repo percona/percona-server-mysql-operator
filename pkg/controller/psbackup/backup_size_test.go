@@ -134,7 +134,8 @@ func TestBackupSize(t *testing.T) {
 			userSecret := &corev1.Secret{
 				Name: cluster.InternalSecretName(), Namespace: tt.namespace,
 				Data: map[string][]byte{
-					string(apiv1.UserOperator): []byte("operator-pass"),
+					string(apiv1.UserOperator):   []byte("operator-pass"),
+					string(apiv1.UserXtraBackup): []byte("xtrabackup-pass"),
 				},
 			}
 
@@ -163,7 +164,8 @@ func TestBackupSize(t *testing.T) {
 
 				sidecar := &fakeSidecarClient{backupSize: tt.backupSize, uncompressedBackupSize: tt.uncompressedBackupSize}
 				r.NewStorageClient = fakestorage.NewFakeClient
-				r.NewSidecarClient = func(_ string) xtrabackup.SidecarClient {
+				r.NewSidecarClient = func(_, password string) xtrabackup.SidecarClient {
+					assert.Equal(t, "xtrabackup-pass", password)
 					return sidecar
 				}
 			}

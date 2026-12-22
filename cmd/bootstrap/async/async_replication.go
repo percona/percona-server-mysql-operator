@@ -5,6 +5,8 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
+	"time"
 
 	"github.com/pkg/errors"
 	"github.com/sjmudd/stopwatch"
@@ -32,19 +34,25 @@ func Bootstrap(ctx context.Context) error {
 
 	svc := os.Getenv("SERVICE_NAME_UNREADY")
 	mysqlSvc := os.Getenv("SERVICE_NAME")
-	peers, err := utils.Lookup(svc)
-	if err != nil {
-		return errors.Wrap(err, "lookup")
-	}
-	log.Printf("Peers: %v", sets.List(peers))
-
 	fqdn, err := utils.GetFQDN(mysqlSvc)
 	if err != nil {
 		return errors.Wrap(err, "get FQDN")
 	}
 	log.Printf("FQDN: %s", fqdn)
 
-	primary, replicas, err := getTopology(ctx, fqdn, peers)
+	lookup := func() (sets.Set[string], error) {
+		peers, err := utils.Lookup(svc)
+		if err != nil {
+			return nil, errors.Wrap(err, "lookup")
+		}
+		log.Printf("Peers: %v", sets.List(peers))
+		return peers, nil
+	}
+	topology := func(ctx context.Context, peers sets.Set[string]) (string, []string, error) {
+		return getTopology(ctx, fqdn, peers)
+	}
+
+	primary, replicas, err := waitForTopology(ctx, lookup, topology, topologyRetryInterval, topologyWaitTimeout)
 	if err != nil {
 		return errors.Wrap(err, "get topology")
 	}
@@ -272,6 +280,45 @@ func Bootstrap(ctx context.Context) error {
 	return nil
 }
 
+const (
+	topologyRetryInterval = 5 * time.Second
+	topologyWaitTimeout   = 10 * time.Minute
+)
+
+func waitForTopology(
+	ctx context.Context,
+	lookup func() (sets.Set[string], error),
+	topology func(ctx context.Context, peers sets.Set[string]) (string, []string, error),
+	interval time.Duration,
+	timeout time.Duration,
+) (string, []string, error) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	lastReason := ""
+	for {
+		peers, err := lookup()
+		if err != nil {
+			return "", nil, err
+		}
+
+		primary, replicas, err := topology(ctx, peers)
+		if !errors.Is(err, errIncompleteTopology) {
+			return primary, replicas, err
+		}
+		if reason := err.Error(); reason != lastReason {
+			log.Printf("Waiting for peers (giving up after %s): %s", timeout, reason)
+			lastReason = reason
+		}
+
+		select {
+		case <-ctx.Done():
+			return "", nil, errors.Wrapf(ctx.Err(), "wait for peers: %v", err)
+		case <-time.After(interval):
+		}
+	}
+}
+
 func getTopology(ctx context.Context, fqdn string, peers sets.Set[string]) (string, []string, error) {
 	operatorPass, err := utils.GetSecret(apiv1.UserOperator)
 	if err != nil {
@@ -303,10 +350,15 @@ type topologyPeer interface {
 	Close() error
 }
 
-func readTopology(ctx context.Context, fqdn string, peers sets.Set[string], connect func(ctx context.Context, host string) (topologyPeer, error)) (string, []string, error) {
-	replicas := sets.New[string]()
-	gtids := make(map[string]string)
-	sources := make(map[string]string)
+func readTopology(
+	ctx context.Context,
+	fqdn string,
+	peers sets.Set[string],
+	connect func(ctx context.Context, host string) (topologyPeer, error),
+) (string, []string, error) {
+	replicas := sets.New[string]()     // report_host of each reachable peer that has one set
+	gtids := make(map[string]string)   // report_host -> GTID_EXECUTED
+	sources := make(map[string]string) // report_host -> configured replication source host
 	primary := ""
 	writable := ""
 
@@ -487,7 +539,14 @@ func orderDonors(ctx context.Context, s gtidSubtractor, replicas []string, fqdn 
 // choosePrimary decides the primary from what getTopology read off the peers:
 // the source of an actively replicating peer, else a writable peer with no
 // channel, else the GTID election.
-func choosePrimary(ctx context.Context, s gtidSubtractor, fqdn string, peers sets.Set[string], active, writable string, gtids, sources map[string]string) (string, error) {
+func choosePrimary(
+	ctx context.Context,
+	s gtidSubtractor,
+	fqdn string,
+	peers sets.Set[string],
+	active, writable string,
+	gtids, sources map[string]string,
+) (string, error) {
 	switch {
 	case active != "":
 		return active, nil
@@ -497,9 +556,37 @@ func choosePrimary(ctx context.Context, s gtidSubtractor, fqdn string, peers set
 		// only a primary is writable, and the replicas may not have been
 		// repointed to it yet
 		return writable, nil
-	default:
-		return electPrimary(ctx, s, fqdn, gtids, sources)
 	}
+
+	// After a full restart the StatefulSet recreates pods in ordinal order, so
+	// the old primary may not exist yet. A peer elected now can be missing its
+	// transactions, and Orchestrator makes a source writable as soon as a
+	// replica follows it. Stand alone instead, and leave rejoining the primary
+	// to the split topology recovery.
+	if source := missingSource(fqdn, gtids, sources); source != "" {
+		log.Printf("Source %s has not come back yet, not following any peer", source)
+		return fqdn, nil
+	}
+
+	return electPrimary(ctx, s, fqdn, gtids, sources)
+}
+
+// missingSource returns a pod of this cluster that a peer is configured to
+// replicate from but that is not among the peers, or "" if there is none.
+func missingSource(fqdn string, gtids, sources map[string]string) string {
+	_, domain, _ := strings.Cut(fqdn, ".")
+
+	for _, peer := range sets.List(sets.KeySet(sources)) {
+		source := sources[peer]
+		if _, ok := gtids[source]; ok {
+			continue
+		}
+		if strings.HasSuffix(source, "."+domain) {
+			return source
+		}
+	}
+
+	return ""
 }
 
 // electPrimary picks the peer whose executed GTID set holds every other peer's.

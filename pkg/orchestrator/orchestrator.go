@@ -790,7 +790,7 @@ func RBAC(cr *apiv1.PerconaServerMySQL) (*rbacv1.Role, *rbacv1.RoleBinding, *cor
 		{
 			APIGroups: []string{corev1.SchemeGroupVersion.Group},
 			Resources: []string{"pods/exec"},
-			Verbs:     []string{"create"},
+			Verbs:     []string{"get", "create"},
 		},
 		{
 			APIGroups: []string{cr.GroupVersionKind().Group},
