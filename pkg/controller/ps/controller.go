@@ -1764,7 +1764,7 @@ func (r *PerconaServerMySQLReconciler) reconcileReplication(ctx context.Context,
 	}
 
 	if sts.Status.ReadyReplicas == 0 {
-		log.Info("orchestrator is not ready. skip", "ready", sts.Status.ReadyReplicas)
+		log.V(1).Info("Orchestrator is not ready, skipping replication reconcile")
 		return nil
 	}
 
@@ -1775,23 +1775,13 @@ func (r *PerconaServerMySQLReconciler) reconcileReplication(ctx context.Context,
 
 	if err := orchestrator.Discover(ctx, r.ClientCmd, pod, mysql.ServiceName(cr), mysql.DefaultPort); err != nil {
 		switch {
-		case errors.Is(err, orchestrator.ErrUnauthorized):
-			log.Info("mysql is not ready, unauthorized orchestrator discover response. skip")
-			return nil
-		case errors.Is(err, orchestrator.ErrEmptyResponse):
-			log.Info("mysql is not ready, empty orchestrator discover response. skip")
-			return nil
-		case errors.Is(err, orchestrator.ErrBadConn):
-			log.Info("mysql is not ready, bad connection. skip")
-			return nil
-		case errors.Is(err, orchestrator.ErrNoSuchHost):
-			log.Info("mysql is not ready, host not found. skip")
-			return nil
-		case errors.Is(err, orchestrator.ErrTimeout):
-			log.Info("mysql is not ready, connection timeout. skip")
-			return nil
-		case errors.Is(err, orchestrator.ErrContainerNotFound):
-			log.Info("orchestrator is not ready, container not found. skip")
+		case errors.Is(err, orchestrator.ErrUnauthorized),
+			errors.Is(err, orchestrator.ErrEmptyResponse),
+			errors.Is(err, orchestrator.ErrBadConn),
+			errors.Is(err, orchestrator.ErrNoSuchHost),
+			errors.Is(err, orchestrator.ErrTimeout),
+			errors.Is(err, orchestrator.ErrContainerNotFound):
+			log.V(1).Info("Orchestrator discovery is not possible yet, skipping replication reconcile", "reason", err.Error())
 			return nil
 		}
 		return errors.Wrap(err, "failed to discover cluster")
@@ -1811,7 +1801,7 @@ func (r *PerconaServerMySQLReconciler) reconcileReplication(ctx context.Context,
 		return errors.Wrap(err, "get cluster primary")
 	}
 	if primary.Alias == "" {
-		log.Info("Mysql is not ready, orchestrator cluster primary alias is empty. skip")
+		log.V(1).Info("Orchestrator reports no primary yet, skipping replication reconcile")
 		return nil
 	}
 
