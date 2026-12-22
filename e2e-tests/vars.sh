@@ -21,7 +21,6 @@ if [[ -z ${MYSQL_VERSION-} && -n ${IMAGE_MYSQL-} ]]; then
 fi
 
 export MYSQL_VERSION=${MYSQL_VERSION:-"9.7"}
-export MYSQL_AUTOCONFIG_VERSION=${MYSQL_AUTOCONFIG_VERSION:-"${MYSQL_VERSION}.0"}
 
 export date=$(which gdate || which date)
 export sed=$(which gsed || which sed)
@@ -71,3 +70,21 @@ set_image IMAGE_BINLOG_SERVER "perconalab/percona-binlog-server:latest"
 set_image IMAGE_LOG_COLLECTOR "perconalab/fluentbit:main-logcollector"
 set_image IMAGE_PMM_CLIENT "perconalab/pmm-client:3-dev-latest"
 set_image IMAGE_PMM_SERVER "perconalab/pmm-server:3-dev-latest"
+
+# autoConfig.version must be <major>.<minor>.<patch>. Release images carry it in
+# the tag (percona-server:8.4.11-11.1 -> 8.4.11). Main images do not, so fall back
+# to <major>.<minor>.0, or 8.0.46 for 8.0: the autoconfig calculator supports
+# 8.0.46 and later only and falls back to autotune for older versions.
+autoconfig_version() {
+	local tag="${IMAGE_MYSQL##*:}"
+
+	if [[ $IMAGE_MYSQL == *:* && $tag =~ ^([0-9]+\.[0-9]+\.[0-9]+) ]]; then
+		echo "${BASH_REMATCH[1]}"
+	elif [[ ${MYSQL_VERSION} == "8.0" ]]; then
+		echo "8.0.46"
+	else
+		echo "${MYSQL_VERSION}.0"
+	fi
+}
+
+export MYSQL_AUTOCONFIG_VERSION=${MYSQL_AUTOCONFIG_VERSION:-$(autoconfig_version)}
