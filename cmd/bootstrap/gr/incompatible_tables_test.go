@@ -1,9 +1,12 @@
 package gr
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/percona/percona-server-mysql-operator/pkg/mysql"
 )
@@ -91,6 +94,93 @@ func TestIncompatibleTablesFailure(t *testing.T) {
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
 			assert.Equal(t, tc.want, incompatibleTablesFailure(tc.stderr))
+		})
+	}
+}
+
+func TestIncompatibleTablesFailureFitsTerminationMessage(t *testing.T) {
+	tables := func(format string, n int) []string {
+		names := make([]string, 0, n)
+		for i := range n {
+			names = append(names, fmt.Sprintf(format, i+1))
+		}
+		return names
+	}
+	stderr := func(unsupportedEngine, missingPrimaryKey []string) string {
+		var b strings.Builder
+		if len(unsupportedEngine) > 0 {
+			b.WriteString("\x1b[31mERROR: \x1b[0mThe following tables use a storage engine that are not supported by Group Replication:\n")
+			b.WriteString(strings.Join(unsupportedEngine, ", ") + "\n\n")
+		}
+		if len(missingPrimaryKey) > 0 {
+			b.WriteString("\x1b[31mERROR: \x1b[0mThe following tables do not have a Primary Key or equivalent column: \n")
+			b.WriteString(strings.Join(missingPrimaryKey, "\n") + "\n\n")
+		}
+		b.WriteString("Instance check failed (RuntimeError)\n")
+		return b.String()
+	}
+
+	tests := map[string]struct {
+		unsupportedEngine []string
+		missingPrimaryKey []string
+		wantAllShown      bool
+		wantHiddenPK      bool
+	}{
+		"150 unsupported engine tables on one line": {
+			unsupportedEngine: tables("legacyDB.customer_orders_archive_%03d", 150),
+		},
+		"all unsupported engine tables fit, primary key tables are cut": {
+			unsupportedEngine: tables("app.myisam_%d", 5),
+			missingPrimaryKey: tables("app.no_pk_table_%03d", 200),
+		},
+		"unsupported engine tables fill the budget, primary key tables are only counted": {
+			unsupportedEngine: tables("legacyDB.customer_orders_archive_%03d", 200),
+			missingPrimaryKey: tables("app.no_pk_%d", 5),
+			wantHiddenPK:      true,
+		},
+		"table name longer than the budget": {
+			unsupportedEngine: []string{"app." + strings.Repeat("x", 2000)},
+		},
+		"tables that fit are all listed": {
+			unsupportedEngine: tables("app.t%d", 10),
+			missingPrimaryKey: tables("app.u%d", 10),
+			wantAllShown:      true,
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			got := incompatibleTablesFailure(stderr(tc.unsupportedEngine, tc.missingPrimaryKey))
+			require.NotNil(t, got)
+			assert.LessOrEqual(t, len(got.Message), mysql.BootstrapFailureMessageMaxBytes)
+
+			total := len(tc.unsupportedEngine) + len(tc.missingPrimaryKey)
+			shown := -1
+			for n := range total + 1 {
+				if incompatibleTablesMessage(tc.unsupportedEngine, tc.missingPrimaryKey, n) == got.Message {
+					shown = n
+					break
+				}
+			}
+			require.GreaterOrEqual(t, shown, 0, "message does not list a prefix of the tables: %s", got.Message)
+
+			if tc.wantAllShown {
+				assert.Equal(t, total, shown)
+				assert.NotContains(t, got.Message, "more tables listed in bootstrap.log")
+			} else {
+				assert.Less(t, shown, total)
+				assert.Greater(t, len(incompatibleTablesMessage(tc.unsupportedEngine, tc.missingPrimaryKey, shown+1)), mysql.BootstrapFailureMessageMaxBytes)
+				assert.True(t, strings.HasSuffix(got.Message, fmt.Sprintf("; %d more tables listed in bootstrap.log", total-shown)), got.Message)
+			}
+			if tc.wantHiddenPK {
+				assert.NotContains(t, got.Message, "tables without a primary key")
+			}
+
+			marker, err := got.TerminationMessage()
+			require.NoError(t, err)
+			parsed, ok := mysql.ParseBootstrapFailure(string(marker))
+			require.True(t, ok)
+			assert.Equal(t, got, parsed)
 		})
 	}
 }

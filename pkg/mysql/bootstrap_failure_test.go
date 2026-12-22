@@ -13,6 +13,7 @@ func TestBootstrapFailureTerminationMessage(t *testing.T) {
 	longASCII := strings.Repeat("app.t1, ", 1000)
 	longMultibyte := strings.Repeat("ταμπλό", 1000)
 	htmlChars := strings.Repeat("<&>", 2000)
+	quotes := strings.Repeat(`"`, 3000)
 
 	tests := map[string]struct {
 		failure     BootstrapFailure
@@ -26,21 +27,25 @@ func TestBootstrapFailureTerminationMessage(t *testing.T) {
 		"empty message": {
 			failure: BootstrapFailure{Reason: BootstrapFailureIncompatibleTables},
 		},
-		"long ascii message is truncated": {
+		"message of the budget a caller builds to is kept whole": {
+			failure:     BootstrapFailure{Reason: BootstrapFailureIncompatibleTables, Message: longASCII[:BootstrapFailureMessageMaxBytes]},
+			wantMessage: longASCII[:BootstrapFailureMessageMaxBytes],
+		},
+		"long ascii message is truncated to fill the limit": {
 			failure:     BootstrapFailure{Reason: BootstrapFailureIncompatibleTables, Message: longASCII},
-			wantMessage: longASCII[:bootstrapFailureMessageMaxBytes] + "...",
+			wantMessage: longASCII[:977] + "...",
 		},
 		"long multibyte message is truncated on a rune boundary": {
 			failure:     BootstrapFailure{Reason: BootstrapFailureIncompatibleTables, Message: longMultibyte},
-			wantMessage: longMultibyte[:bootstrapFailureMessageMaxBytes] + "...",
+			wantMessage: longMultibyte[:976] + "...",
 		},
 		"html characters are not escaped": {
 			failure:     BootstrapFailure{Reason: BootstrapFailureIncompatibleTables, Message: htmlChars},
-			wantMessage: htmlChars[:bootstrapFailureMessageMaxBytes] + "...",
+			wantMessage: htmlChars[:977] + "...",
 		},
-		"message that doubles when escaped exceeds the limit": {
-			failure: BootstrapFailure{Reason: BootstrapFailureIncompatibleTables, Message: strings.Repeat(`"`, bootstrapFailureMessageMaxBytes)},
-			wantErr: ErrBootstrapFailureTooLong,
+		"message that doubles when escaped is shortened until it fits": {
+			failure:     BootstrapFailure{Reason: BootstrapFailureIncompatibleTables, Message: quotes},
+			wantMessage: quotes[:488] + "...",
 		},
 		"reason alone exceeds the limit": {
 			failure: BootstrapFailure{Reason: strings.Repeat("A", terminationMessageMaxBytes), Message: "app.t1"},

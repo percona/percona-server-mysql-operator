@@ -13,10 +13,10 @@ import (
 
 const (
 	BootstrapFailureIncompatibleTables = "IncompatibleTables"
+	BootstrapFailureMessageMaxBytes    = 896
 
-	terminationMessageMaxBytes      = 4096
-	bootstrapFailureMessageMaxBytes = 3072
-	conditionReasonMaxBytes         = 1024
+	terminationMessageMaxBytes = 1024
+	conditionReasonMaxBytes    = 1024
 )
 
 var ErrBootstrapFailureTooLong = errors.New("bootstrap failure does not fit in the termination message")
@@ -31,19 +31,30 @@ func (f *BootstrapFailure) Error() string {
 }
 
 func (f *BootstrapFailure) TerminationMessage() ([]byte, error) {
+	cut := len(f.Message)
+	for {
+		b, err := encodeBootstrapFailure(BootstrapFailure{Reason: f.Reason, Message: util.Truncate(f.Message, cut)})
+		if err != nil {
+			return nil, err
+		}
+		if len(b) <= terminationMessageMaxBytes {
+			return b, nil
+		}
+		if cut == 0 {
+			return nil, ErrBootstrapFailureTooLong
+		}
+		cut = min(cut-1, cut*terminationMessageMaxBytes/len(b))
+	}
+}
+
+func encodeBootstrapFailure(f BootstrapFailure) ([]byte, error) {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
-	failure := BootstrapFailure{Reason: f.Reason, Message: util.Truncate(f.Message, bootstrapFailureMessageMaxBytes)}
-	if err := enc.Encode(failure); err != nil {
+	if err := enc.Encode(f); err != nil {
 		return nil, fmt.Errorf("marshal bootstrap failure: %w", err)
 	}
-
-	b := bytes.TrimSpace(buf.Bytes())
-	if len(b) > terminationMessageMaxBytes {
-		return nil, ErrBootstrapFailureTooLong
-	}
-	return b, nil
+	return bytes.TrimSpace(buf.Bytes()), nil
 }
 
 func ParseBootstrapFailure(message string) (*BootstrapFailure, bool) {
