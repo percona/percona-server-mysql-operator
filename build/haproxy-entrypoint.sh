@@ -76,8 +76,14 @@ emit_backend() {
 
 	# writes must go to a single server even if two pass the primary check
 	local balance=first
+	local keepalive='' tcp_ut=''
 	if [ "$name" = mysql-replicas ]; then
 		balance=roundrobin
+		# a down replica keeps its sessions, so close them ~30s after its node or network is gone.
+		# tcp-ut has no effect on default-server.
+		# not on the primary: tcp-ut would also cut a long write that mysqld is slow to read
+		keepalive=$'\n  srvtcpka-idle 10s\n  srvtcpka-intvl 5s\n  srvtcpka-cnt 4'
+		tcp_ut=' tcp-ut 30s'
 	fi
 
 	# no on-marked-down shutdown-sessions: a stalled primary would lose its sessions.
@@ -85,7 +91,7 @@ emit_backend() {
 	cat <<-EOF
 		backend ${name}
 		  mode tcp
-		  option srvtcpka
+		  option srvtcpka${keepalive}
 		  balance ${balance}
 		  option external-check
 		  external-check command /opt/percona/${check_script}
@@ -101,7 +107,7 @@ emit_backend() {
 		if [ -f "$path_to_slots" ] && grep -qx "$i" "$path_to_slots"; then
 			disabled=''
 		fi
-		echo "  server ${server} ${server}.${fqdn_suffix}:${port}${disabled}${tracked:+ track ${tracked}/${server}}"
+		echo "  server ${server} ${server}.${fqdn_suffix}:${port}${disabled}${tcp_ut}${tracked:+ track ${tracked}/${server}}"
 	done
 }
 
