@@ -354,7 +354,7 @@ func TestChoosePrimaryRefusesToFollowOwnReplica(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			s := &fakeSubtractor{t: t, results: results}
 
-			got, err := choosePrimary(t.Context(), s, host0, peers, tt.active, "", gtids, tt.sources, nil)
+			got, err := choosePrimary(t.Context(), s, host0, peers, tt.active, "", gtids, tt.sources, nil, nil)
 
 			if tt.wantErr != nil {
 				require.ErrorIs(t, err, tt.wantErr)
@@ -365,6 +365,122 @@ func TestChoosePrimaryRefusesToFollowOwnReplica(t *testing.T) {
 
 			require.NoError(t, err)
 			assert.Equal(t, host1, got)
+		})
+	}
+}
+
+// host0 restarted with its data intact and its replicas have not reconnected
+// yet, so nothing but their retrying channels names it.
+func TestChoosePrimaryWithRetryingReplicas(t *testing.T) {
+	const (
+		uuid2    = "33a05791-fade-11f1-bd7e-a8a159366a35"
+		executed = donorUUID + ":1-100"
+		behind   = donorUUID + ":1-90"
+		errant   = selfUUID + ":1"
+		ahead    = executed + "," + errant
+	)
+	peers := sets.New(host0, host1, host2)
+	uuids := map[string]string{host0: donorUUID, host1: selfUUID, host2: uuid2}
+	replicas := map[string]string{host1: host0, host2: host0}
+	refused := func(lost string) string {
+		return host1 + " replicates from this pod and holds " + lost + " it lacks: " + errSourceOfPrimary.Error()
+	}
+
+	tests := map[string]struct {
+		gtids    map[string]string
+		sources  map[string]string
+		retrying sets.Set[string]
+		results  map[[2]string]string
+		want     string
+		wantErr  string
+	}{
+		"a replica's own errant transaction does not win it the election": {
+			gtids:    map[string]string{host0: executed, host1: ahead, host2: executed},
+			sources:  replicas,
+			retrying: sets.New(host1, host2),
+			results: map[[2]string]string{
+				{ahead, executed}:    errant,
+				{executed, executed}: "",
+			},
+			want: host0,
+		},
+		"an errant replica that lags does not make the peers diverge": {
+			gtids:    map[string]string{host0: executed, host1: behind + "," + errant, host2: executed},
+			sources:  replicas,
+			retrying: sets.New(host1, host2),
+			results: map[[2]string]string{
+				{behind + "," + errant, executed}: errant,
+				{executed, executed}:              "",
+			},
+			want: host0,
+		},
+		// it may have been promoted, and these are its writes
+		"a peer that stopped its channel is followed or refused": {
+			gtids:    map[string]string{host0: executed, host1: ahead, host2: executed},
+			sources:  replicas,
+			retrying: sets.New(host2),
+			results: map[[2]string]string{
+				{ahead, executed}:    errant,
+				{executed, ahead}:    "",
+				{executed, executed}: "",
+			},
+			wantErr: refused(errant),
+		},
+		"another replica holds the same transactions": {
+			gtids:    map[string]string{host0: executed, host1: ahead, host2: ahead},
+			sources:  replicas,
+			retrying: sets.New(host1, host2),
+			results: map[[2]string]string{
+				{ahead, executed}: errant,
+				{executed, ahead}: "",
+				{ahead, ahead}:    "",
+			},
+			wantErr: refused(errant),
+		},
+		"a re-provisioned datadir lacks its former transactions": {
+			gtids:    map[string]string{host0: uuid2 + ":1-2", host1: ahead},
+			sources:  map[string]string{host1: host0},
+			retrying: sets.New(host1),
+			results: map[[2]string]string{
+				{ahead, uuid2 + ":1-2"}: ahead,
+				{uuid2 + ":1-2", ahead}: uuid2 + ":1-2",
+			},
+			wantErr: "none of [" + host0 + " " + host1 + "] holds every transaction: " + errDivergedPeers.Error(),
+		},
+		"an empty datadir": {
+			gtids:    map[string]string{host0: "", host1: errant},
+			sources:  map[string]string{host1: host0},
+			retrying: sets.New(host1),
+			results: map[[2]string]string{
+				{errant, ""}: errant,
+				{"", errant}: "",
+			},
+			wantErr: refused(errant),
+		},
+		"a replica that restarted does not take over a ring": {
+			gtids:    map[string]string{host0: executed, host1: ahead},
+			sources:  map[string]string{host0: host1, host1: host0},
+			retrying: sets.New(host1),
+			results: map[[2]string]string{
+				{ahead, executed}: errant,
+				{executed, ahead}: "",
+			},
+			wantErr: refused(errant),
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			s := &fakeSubtractor{t: t, results: tt.results}
+
+			got, err := choosePrimary(t.Context(), s, host0, peers, "", "", tt.gtids, tt.sources, uuids, tt.retrying)
+
+			if tt.wantErr != "" {
+				require.EqualError(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
 		})
 	}
 }
@@ -429,6 +545,38 @@ func TestCheckLostSource(t *testing.T) {
 	}
 }
 
+// a pod whose old primary is not back yet stands alone, but not over a replica
+// of its own that holds what it lost
+func TestChoosePrimaryMissingSource(t *testing.T) {
+	const missing = "cluster1-mysql-3.cluster1-mysql.ps-7382"
+	executed := donorUUID + ":1-289"
+	peers := sets.New(host0, host1, host2)
+	sources := map[string]string{host1: host0, host2: missing}
+	results := map[[2]string]string{
+		{executed, executed}: "",
+		{executed, ""}:       executed,
+	}
+
+	t.Run("stands alone", func(t *testing.T) {
+		s := &fakeSubtractor{t: t, results: results}
+		gtids := map[string]string{host0: executed, host1: executed, host2: executed}
+
+		got, err := choosePrimary(t.Context(), s, host0, peers, "", "", gtids, sources, nil, nil)
+
+		require.NoError(t, err)
+		assert.Equal(t, host0, got)
+	})
+
+	t.Run("refuses with its data lost", func(t *testing.T) {
+		s := &fakeSubtractor{t: t, results: results}
+		gtids := map[string]string{host0: "", host1: executed, host2: executed}
+
+		_, err := choosePrimary(t.Context(), s, host0, peers, "", "", gtids, sources, nil, nil)
+
+		assert.EqualError(t, err, host1+" replicates from this pod and holds "+executed+" it lacks: "+errSourceOfPrimary.Error())
+	})
+}
+
 func TestChoosePrimary(t *testing.T) {
 	executed := donorUUID + ":1-8411," + selfUUID + ":1-123853"
 	peers := sets.New(host0, host1, host2)
@@ -475,7 +623,7 @@ func TestChoosePrimary(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			s := &fakeSubtractor{t: t, results: tt.results}
 
-			got, err := choosePrimary(t.Context(), s, host0, peers, tt.active, tt.writable, gtids, sources, nil)
+			got, err := choosePrimary(t.Context(), s, host0, peers, tt.active, tt.writable, gtids, sources, nil, nil)
 
 			require.NoError(t, err)
 			assert.Equal(t, tt.want, got)
@@ -561,6 +709,7 @@ type fakePeer struct {
 	host      string
 	gtid      string
 	uuid      string
+	retrying  bool
 	writable  bool
 	closed    bool
 }
@@ -574,6 +723,8 @@ func (p *fakePeer) ReportHost(context.Context) (string, error) { return p.host, 
 func (p *fakePeer) GetGTIDExecuted(context.Context) (string, error) { return p.gtid, nil }
 
 func (p *fakePeer) ServerUUID(context.Context) (string, error) { return p.uuid, nil }
+
+func (p *fakePeer) IsRetryingSource(context.Context) (bool, error) { return p.retrying, nil }
 
 func (p *fakePeer) IsWritable(context.Context) (bool, error) { return p.writable, nil }
 
@@ -632,6 +783,25 @@ func TestReadTopology(t *testing.T) {
 			fqdn:        host0,
 			wantPrimary: host0,
 			wantDonors:  []string{host1},
+		},
+		"a replica's errant transaction does not elect it before it reconnects": {
+			setup: func(t *testing.T) map[string]*fakePeer {
+				errant := selfUUID + ":1"
+				ahead := executed + "," + errant
+				s := &fakeSubtractor{t: t, results: map[[2]string]string{
+					{executed, executed}: "",
+					{ahead, executed}:    errant,
+					{executed, ahead}:    "",
+				}}
+				return map[string]*fakePeer{
+					host0: {fakeSubtractor: s, status: mysqldb.ReplicationStatusNotInitiated, host: host0, gtid: executed, uuid: donorUUID},
+					host1: {fakeSubtractor: s, status: mysqldb.ReplicationStatusStopped, retrying: true, source: host0, host: host1, gtid: ahead, uuid: selfUUID},
+					host2: {fakeSubtractor: s, status: mysqldb.ReplicationStatusStopped, retrying: true, source: host0, host: host2, gtid: executed, uuid: "33a05791-fade-11f1-bd7e-a8a159366a35"},
+				}
+			},
+			fqdn:        host0,
+			wantPrimary: host0,
+			wantDonors:  []string{host1, host2},
 		},
 		"a replica is unreachable and the primary is writable": {
 			setup: func(t *testing.T) map[string]*fakePeer {
