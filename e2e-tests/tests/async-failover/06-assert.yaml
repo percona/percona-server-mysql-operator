@@ -1,6 +1,6 @@
 apiVersion: kuttl.dev/v1beta1
 kind: TestAssert
-timeout: 300
+timeout: 600
 commands:
   - script: |-
       set -o errexit
@@ -8,33 +8,96 @@ commands:
       source ../../functions
 
       cluster=$(get_cluster_name)
+      returning=$(cat "${TEMP_DIR}/returning-primary")
 
-      # Nothing was promoted: the label went away with the pod and nobody
-      # moved it.
-      primary=$(get_primary_from_label 2>/dev/null || true)
-      if [[ -n ${primary} ]]; then
-          echo "a primary was promoted although the policy is Abort: ${primary}"
+      # Orchestrator, not the hook, makes it writable again.
+      retry=0
+      until [[ $(run_mysql "SELECT @@read_only" "-h ${returning}.${cluster}-mysql") == "0" ]]; do
+          if [[ ${retry} -ge 60 ]]; then
+              echo "orchestrator never made ${returning} writable after the stand-down"
+              exit 1
+          fi
+          sleep 5
+          retry=$((retry + 1))
+      done
+
+      retry=0
+      until [[ $(get_primary_from_label) == "${returning}" ]]; do
+          if [[ ${retry} -ge 24 ]]; then
+              echo "the primary label is on '$(get_primary_from_label)', expected ${returning}"
+              exit 1
+          fi
+          sleep 5
+          retry=$((retry + 1))
+      done
+
+      for pod in $(get_mysql_pods); do
+          [[ ${pod} == "${returning}" ]] && continue
+          retry=0
+          until [[ $(run_mysql "SELECT SERVICE_STATE FROM performance_schema.replication_connection_status" "-h ${pod}.${cluster}-mysql") == "ON" ]]; do
+              if [[ ${retry} -ge 24 ]]; then
+                  echo "the receiver on ${pod} never came back after the stand-down"
+                  exit 1
+              fi
+              sleep 5
+              retry=$((retry + 1))
+          done
+      done
+
+      wait_cluster_consistency_async "${cluster}" 3 3
+
+      for pod in $(get_mysql_pods); do
+          row=$(run_mysql "SELECT COUNT(*) FROM myDB.myTable WHERE id = 100901" "-h ${pod}.${cluster}-mysql")
+          if [[ ${row} != "1" ]]; then
+              echo "${pod} lost the row the stand-down should have kept"
+              exit 1
+          fi
+      done
+
+      stop_writable_sampler
+
+      # a stand-down drops the staged logs too
+      candidate=$(cat "${TEMP_DIR}/returning-candidate")
+      if kubectl -n "${NAMESPACE}" exec "${candidate}" -c mysql -- test -e /var/lib/mysql/source-logs; then
+          echo "the stand-down left its staged logs on ${candidate}"
+          exit 1
+      fi
+
+      run_mysql "INSERT IGNORE myDB.myTable (id) VALUES (100703)" "-h $(get_haproxy_svc "${cluster}")"
+      check_gtids_match_primary "${cluster}"
+      check_orc_topology "${cluster}"
+
+      forced_after=$(count_events "${cluster}" FailoverForced)
+      if [[ ${forced_after} -gt $(cat "${TEMP_DIR}/forced-events-before") ]]; then
+          echo "a forced promotion was announced during the stand-down:"
+          kubectl -n "${NAMESPACE}" get events \
+              --field-selector "reason=FailoverForced,involvedObject.name=${cluster}" \
+              -o jsonpath='{range .items[*]}{.message}{"\n"}{end}'
           exit 1
       fi
 
       writable=$(get_cluster_condition "${cluster}" PrimaryWritable)
-      reason=$(get_cluster_condition_reason "${cluster}" PrimaryWritable)
       in_progress=$(get_cluster_condition "${cluster}" FailoverInProgress)
-      if [[ ${writable} != "False" || ${reason} != "FailoverAborted" || -n ${in_progress} ]]; then
+      if [[ ${writable} != "True" || -n ${in_progress} ]]; then
           kubectl -n "${NAMESPACE}" get ps "${cluster}" -o jsonpath='{.status.conditions}'
-          echo "PrimaryWritable is '${writable}/${reason}' and FailoverInProgress '${in_progress}' while the failover is blocked, expected False/FailoverAborted and none"
+          echo "PrimaryWritable is '${writable}' and FailoverInProgress '${in_progress}' after the stand-down, expected True and none"
           exit 1
       fi
 
-      # Abort never promotes on its own, so no forced event may come from
-      # this failover. Step 05's was a refusal.
-      forced=$(kubectl -n "${NAMESPACE}" get events \
-          --field-selector "reason=FailoverForced,involvedObject.name=${cluster}" \
-          -o jsonpath='{.items[*].message}')
-      if echo "${forced}" | grep -q "promoting .* anyway"; then
-          echo "the failover was forced although the policy is Abort"
-          exit 1
-      fi
+      # The NoWriteableMaster recovery must not be left active, or it blocks
+      # the next failover for RecoveryPeriodBlockSeconds.
+      retry=0
+      unacknowledged='[.[] | select(.Acknowledged == false) | select(.Id as $id | ($before | index($id)) | not)]'
+      until [[ $(run_curl_orc "http://$(get_orc_svc "${cluster}"):3000/api/audit-recovery" | jq --argjson before "$(cat "${TEMP_DIR}/unacknowledged-before")" "${unacknowledged} | length") == "0" ]]; do
+          if [[ ${retry} -ge 24 ]]; then
+              echo "orchestrator still holds an unacknowledged recovery"
+              run_curl_orc "http://$(get_orc_svc "${cluster}"):3000/api/audit-recovery" | jq --argjson before "$(cat "${TEMP_DIR}/unacknowledged-before")" "${unacknowledged}"
+              exit 1
+          fi
+          sleep 5
+          retry=$((retry + 1))
+      done
+    timeout: 600
   - script: |-
       source ../../functions
 

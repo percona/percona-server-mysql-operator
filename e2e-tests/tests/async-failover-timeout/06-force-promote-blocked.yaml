@@ -53,8 +53,7 @@ commands:
       echo "rows after forced promotion: ${rows}"
 
       echo "${rows}" | grep -q 100500
-      echo "${rows}" | grep -q 100501
-      echo "${rows}" | grep -q 100600
+      echo "${rows}" | grep -q 101400
 
       # The row was on the dead primary and nowhere else. Finding it here would
       # mean the promotion did not lose what it said it would, so the data came

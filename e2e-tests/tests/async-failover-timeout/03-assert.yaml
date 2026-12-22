@@ -1,0 +1,34 @@
+apiVersion: kuttl.dev/v1beta1
+kind: TestAssert
+timeout: 420
+collectors:
+  - type: command
+    command: bash -c "source ../../functions && dump_async_failover_state async-failover-timeout"
+  - type: command
+    command: bash -c "source ../../functions && tail_failover_logs"
+commands:
+  - script: |-
+      set -o errexit
+
+      source ../../functions
+
+      cluster=$(get_cluster_name)
+      primary=${cluster}-mysql-0
+
+      [[ $(get_primary_from_label) == "${primary}" ]]
+      [[ $(run_mysql "SELECT @@read_only" "-h ${primary}.${cluster}-mysql") == "0" ]]
+      [[ $(get_cluster_condition "${cluster}" PrimaryWritable) == "True" ]]
+      [[ $(kubectl -n "${NAMESPACE}" get ps "${cluster}" -o jsonpath='{.status.state}') == "ready" ]]
+
+      run_mysql "INSERT IGNORE myDB.myTable (id) VALUES (101401)" "-h $(get_haproxy_svc "${cluster}")"
+      check_gtids_match_primary "${cluster}"
+      check_orc_topology "${cluster}"
+
+      for pod in $(get_mysql_pods); do
+          rows=$(run_mysql "SELECT COUNT(*) FROM myDB.myTable WHERE id IN (101400, 101401)" "-h ${pod}.${cluster}-mysql")
+          if [[ ${rows} != "2" ]]; then
+              echo "${pod} has ${rows} of rows 101400 and 101401"
+              exit 1
+          fi
+      done
+    timeout: 240

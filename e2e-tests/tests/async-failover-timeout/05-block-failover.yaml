@@ -48,6 +48,7 @@ commands:
 
       primary_before=$(get_primary_from_label)
       echo "${primary_before}" >"${TEMP_DIR}/dead-primary"
+      count_events "${cluster}" FailoverForced >"${TEMP_DIR}/forced-events-before"
       run_mysql "SELECT @@server_id" "-h ${primary_before}.${cluster}-mysql" >"${TEMP_DIR}/dead-primary-server-id"
 
       # A quota of zero pods leaves the running ones alone and refuses every new
@@ -65,8 +66,7 @@ commands:
       # The quota is enforced only once its status is populated.
       kubectl -n "${NAMESPACE}" wait --for=jsonpath='{.status.hard.pods}'=0 resourcequota/no-new-pods --timeout=60s
 
-      # Strand a row on the primary, as in step 04. This time nothing can
-      # recover it.
+      # Strand a row on the primary, as in step 04.
       for pod in $(get_mysql_pods | grep -v "^${primary_before}$"); do
           run_mysql "STOP REPLICA IO_THREAD" "-h ${pod}.${cluster}-mysql"
       done
