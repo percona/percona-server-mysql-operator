@@ -372,6 +372,18 @@ func orchestratorTopologyUnavailable(err error) bool {
 		errors.Is(err, orchestrator.ErrSplitTopology)
 }
 
+func (r *PerconaServerMySQLReconciler) ensureNodeIsPrimary(ctx context.Context, cr *apiv1.PerconaServerMySQL, orcPod *corev1.Pod, host string) error {
+	catchUp, err := orchestrator.SwitchoverCatchUp(cr)
+	if err != nil {
+		return errors.Wrap(err, "switchover catch-up")
+	}
+	cluster, err := orchestrator.ResolveCluster(ctx, r.ClientCmd, orcPod, cr.ClusterHint())
+	if err != nil {
+		return err
+	}
+	return orchestrator.EnsureNodeIsPrimary(ctx, r.ClientCmd, orcPod, cluster, host, mysql.DefaultPort, catchUp)
+}
+
 func (r *PerconaServerMySQLReconciler) deleteMySQLPods(ctx context.Context, cr *apiv1.PerconaServerMySQL) error {
 	log := logf.FromContext(ctx).WithName("deleteMySQLPods")
 
@@ -397,19 +409,21 @@ func (r *PerconaServerMySQLReconciler) deleteMySQLPods(ctx context.Context, cr *
 	}
 
 	if cr.AppliedIsAsync() {
-		orcPod, err := getReadyOrcPod(ctx, r.Client, cr)
-		if err != nil {
+		orcPod, err := getOrcLeaderPod(ctx, r.Client, r.ClientCmd, cr)
+		if errors.Is(err, mysql.ErrNoReadyPods) {
+			log.Info("No ready orchestrator pod, skipping primary switchover")
 			return nil
 		}
-
-		log.Info("Ensuring oldest mysql node is the primary")
-		catchUp, err := orchestrator.SwitchoverCatchUp(cr)
-		if err != nil {
-			return errors.Wrap(err, "switchover catch-up")
+		if err != nil && !orchestratorTopologyUnavailable(err) {
+			// a ready orchestrator fails its health check without a raft leader,
+			// so this only lasts until the election ends
+			log.Info("Could not find the orchestrator raft leader, retrying", "reason", err.Error())
+			return psrestore.ErrWaitingTermination
 		}
-		cluster, err := orchestrator.ResolveCluster(ctx, r.ClientCmd, orcPod, cr.ClusterHint())
+
 		if err == nil {
-			err = orchestrator.EnsureNodeIsPrimary(ctx, r.ClientCmd, orcPod, cluster, firstPod.GetName(), mysql.DefaultPort, catchUp)
+			log.Info("Ensuring oldest mysql node is the primary")
+			err = r.ensureNodeIsPrimary(ctx, cr, orcPod, firstPod.GetName())
 		}
 		if err != nil {
 			if orchestratorTopologyUnavailable(err) {
@@ -1815,8 +1829,8 @@ func (r *PerconaServerMySQLReconciler) reconcileReplication(ctx context.Context,
 		return nil
 	}
 
-	// orchestrator doesn't attempt to recover from NonWriteableMaster if there's only 1 MySQL pod
-	if cr.MySQLSpec().Size == 1 && primary.ReadOnly {
+	if primaryNeedsWriteable(cr, primary) {
+		log.Info("Making primary writable", "primary", primary.Key.Hostname)
 		if err := orchestrator.SetWriteable(ctx, r.ClientCmd, pod, primary.Key.Hostname, int(primary.Key.Port)); err != nil {
 			return errors.Wrapf(err, "set %s writeable", primary.Key.Hostname)
 		}
@@ -1830,6 +1844,14 @@ func (r *PerconaServerMySQLReconciler) reconcileReplication(ctx context.Context,
 	mysqlPods, err := k8s.PodsByLabels(ctx, r.Client, mysql.MatchLabels(cr), cr.Namespace)
 	if err != nil {
 		return errors.Wrap(err, "get mysql pods")
+	}
+
+	// orchestrator's post hook labels the primary after each recovery, but a
+	// single pod has none, and a label that failed once is never retried
+	if stillPrimary(primary, clusterInstances) {
+		if err := r.ensurePrimaryLabel(ctx, mysqlPods, primary.Alias); err != nil {
+			return errors.Wrap(err, "ensure primary label")
+		}
 	}
 
 	r.discoverMissingInstances(ctx, cr, pod, clusterInstances, mysqlPods)
@@ -2550,6 +2572,38 @@ func (r *PerconaServerMySQLReconciler) startAsyncReplication(ctx context.Context
 	}
 
 	return errors.Wrap(g.Wait(), "start replication on replicas")
+}
+
+var errOrcLeaderUnknown = errors.New("orchestrator raft leader is unknown")
+
+// getOrcLeaderPod returns the ready orchestrator pod that is the raft leader.
+// A graceful takeover sent to a follower is proxied to the leader, and the
+// proxy times out after ~5s while the leader is still running it.
+func getOrcLeaderPod(ctx context.Context, cl client.Reader, cliCmd clientcmd.Client, cr *apiv1.PerconaServerMySQL) (*corev1.Pod, error) {
+	pods, err := k8s.PodsByLabels(ctx, cl, orchestrator.MatchLabels(cr), cr.Namespace)
+	if err != nil {
+		return nil, errors.Wrap(err, "get pods")
+	}
+
+	ready := make([]corev1.Pod, 0, len(pods))
+	for _, pod := range pods {
+		if k8s.IsPodReady(pod) {
+			ready = append(ready, pod)
+		}
+	}
+	if len(ready) == 0 {
+		return nil, mysql.ErrNoReadyPods
+	}
+
+	leader, err := orchestratorRaftLeader(ctx, cliCmd, ready)
+	if err != nil {
+		return nil, err
+	}
+	if leader == nil {
+		return nil, errOrcLeaderUnknown
+	}
+
+	return leader, nil
 }
 
 func getReadyOrcPod(ctx context.Context, cl client.Reader, cr *apiv1.PerconaServerMySQL) (*corev1.Pod, error) {
