@@ -1011,11 +1011,13 @@ func TestSwitchOverAndWait(t *testing.T) {
 		})
 
 		cli := fake.NewClientBuilder().WithScheme(s).WithObjects(makeReadyOrcPod(cr)).Build()
+		waitErr := fmt.Errorf("connection refused")
 		fc := &fakeClient{
 			disableCheck: true,
 			scripts: []fakeClientScript{
-				{stdout: raftLeaderScript.stdout},
-				{stdout: []byte("[]")},
+				raftLeaderScript,
+				allInstancesScript,
+				{stdout: []byte("[]")}, // no unacknowledged recoveries
 				{stdout: oldPrimaryResp},
 				{stdout: downtimeResp},
 				{stdout: takeoverResp},
@@ -1023,7 +1025,7 @@ func TestSwitchOverAndWait(t *testing.T) {
 				// The wait loop's first call to orchestrator fails with a
 				// non-retriable error so the loop exits immediately instead
 				// of polling.
-				{err: fmt.Errorf("connection refused")},
+				{err: waitErr},
 			},
 		}
 		r := &PerconaServerMySQLReconciler{
@@ -1037,9 +1039,9 @@ func TestSwitchOverAndWait(t *testing.T) {
 		}
 
 		err := r.switchOverAndWait(t.Context(), cr, primary, target)
-		require.Error(t, err)
+		require.ErrorIs(t, err, waitErr)
 		assert.Contains(t, err.Error(), "wait for new primary")
-		assert.Equal(t, 7, fc.execCount)
+		assert.Equal(t, len(fc.scripts), fc.execCount)
 	})
 }
 
@@ -1535,6 +1537,7 @@ func TestSmartUpdateMySQL(t *testing.T) {
 				{stdout: primaryFromOrchestrator(0)},
 				raftLeaderScript,
 				allInstancesScript,
+				{stdout: []byte("[]")}, // no unacknowledged recoveries
 				{stdout: primaryFromOrchestrator(0)},
 				{stdout: downtimeResp},
 				{stdout: primaryFromOrchestrator(1)},

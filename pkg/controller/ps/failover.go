@@ -605,9 +605,19 @@ func forcePromoteCandidate(instances []*orchestrator.Instance, value string) (st
 		return "", errors.Errorf("%s is not an instance of this cluster, refusing to promote it", value)
 	}
 
-	candidate, ok := orchestrator.BestCandidate(instances)
-	if !ok {
+	replicas := make([]*orchestrator.Instance, 0, len(instances))
+	for _, instance := range instances {
+		if instance.MasterKey.Hostname != "" {
+			replicas = append(replicas, instance)
+		}
+	}
+	if len(replicas) == 0 {
 		return "", errors.New("the cluster has no replica to promote")
+	}
+
+	candidate, err := orchestrator.MostUpToDate(replicas)
+	if err != nil {
+		return "", errors.Wrap(err, "rank replicas")
 	}
 
 	return candidate.Hostname, nil

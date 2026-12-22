@@ -92,6 +92,10 @@ func (r *PerconaServerMySQLReconciler) smartUpdate(ctx context.Context, sts *app
 			log.Info("Can't start/continue 'SmartUpdate': no ready pod to identify the primary")
 			return nil
 		}
+		if errors.Is(err, orchestrator.ErrSplitTopology) {
+			log.Info("Can't start/continue 'SmartUpdate': waiting for split topology recovery")
+			return nil
+		}
 		if err != nil {
 			return errors.Wrap(err, "get primary pod")
 		}
@@ -378,6 +382,9 @@ func (r *PerconaServerMySQLReconciler) switchOverAsync(
 		}
 	}()
 
+	// A recovery left active blocks the takeover. reconcileAsyncFailover
+	// would acknowledge it, but it runs after smartUpdate.
+	r.reconcileStaleRecoveries(ctx, cr, orcPod)
 	err = orchestrator.EnsureNodeIsPrimary(ctx, r.ClientCmd, orcPod, cluster, target.GetName(), mysql.DefaultPort, catchUp)
 	if err != nil {
 		return errors.Wrap(err, "ensure node is primary")
