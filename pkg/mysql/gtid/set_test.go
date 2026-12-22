@@ -433,6 +433,14 @@ func TestSetAddSet(t *testing.T) {
 	assert.Equal(t, testUUIDA+":4-5:9,"+testUUIDA+":x:1", other.String())
 }
 
+func TestSetWithoutUUID(t *testing.T) {
+	set, err := Parse(testUUIDA + ":1-5:x:1," + testUUIDB + ":5")
+	require.NoError(t, err)
+
+	assert.Equal(t, testUUIDB+":5", set.WithoutUUID(testUUIDA).String())
+	assert.Equal(t, testUUIDA+":1-5,"+testUUIDA+":x:1,"+testUUIDB+":5", set.String())
+}
+
 func TestSetSubtract(t *testing.T) {
 	tests := map[string]struct {
 		target, observed, expected string

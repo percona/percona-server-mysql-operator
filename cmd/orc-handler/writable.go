@@ -105,7 +105,12 @@ func sourceHoldsReplicas(instances []*orchestrator.Instance, source string) erro
 			return err
 		}
 
-		if missing := set.Subtract(sourceSet); !missing.IsEmpty() {
+		missing := set.Subtract(sourceSet)
+		// an empty source may have lost what the replica wrote as a former primary
+		if !sourceSet.IsEmpty() {
+			missing = missing.WithoutUUID(replica.ServerUUID)
+		}
+		if !missing.IsEmpty() {
 			return errors.Errorf("%s holds %s that %s lacks", replica.Key.Hostname, missing, source)
 		}
 	}
