@@ -10,5 +10,7 @@ commands:
 
       git_tag="v$(latest_operator_version_in_vs)"
       deploy_operator_gh ${git_tag}
-      deploy_tls_cluster_secrets
       deploy_client
+      apply_s3_secret
+      deploy_s3_storage
+    timeout: 480

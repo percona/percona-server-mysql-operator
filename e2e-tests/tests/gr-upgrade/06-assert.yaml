@@ -22,6 +22,15 @@ status:
   readyReplicas: 3
   updatedReplicas: 3
 ---
+kind: StatefulSet
+apiVersion: apps/v1
+metadata:
+  name: gr-upgrade-binlog-server
+status:
+  replicas: 1
+  readyReplicas: 1
+  updatedReplicas: 1
+---
 apiVersion: ps.percona.com/v1
 kind: PerconaServerMySQL
 metadata:

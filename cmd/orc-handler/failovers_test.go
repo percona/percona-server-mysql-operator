@@ -159,6 +159,31 @@ func TestRecordCandidate(t *testing.T) {
 		assert.Empty(t, got)
 	})
 
+	t.Run("clearing the clock clears the candidate", func(t *testing.T) {
+		g := testGate(t)
+		markSeen(t, g, source)
+		_, err := g.recordCandidate(source, "cluster1-mysql-1")
+		require.NoError(t, err)
+
+		require.NoError(t, g.clearSeen(source))
+
+		got, err := g.candidate(source)
+		require.NoError(t, err)
+		assert.Empty(t, got)
+	})
+
+	t.Run("a new clock drops a candidate left without one", func(t *testing.T) {
+		g := testGate(t)
+		_, err := g.recordCandidate(source, "cluster1-mysql-1")
+		require.NoError(t, err)
+
+		markSeen(t, g, source)
+
+		got, err := g.candidate(source)
+		require.NoError(t, err)
+		assert.Empty(t, got)
+	})
+
 	t.Run("clearing every mark clears the candidates", func(t *testing.T) {
 		g := testGate(t)
 		markSeen(t, g, source)
