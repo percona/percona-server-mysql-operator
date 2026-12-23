@@ -332,11 +332,13 @@ func TestSetFailoverConditionsTellsWhyPrimaryStaysReadOnly(t *testing.T) {
 	aborted := metav1.Condition{Type: apiv1.ConditionPrimaryWritable, Status: metav1.ConditionFalse, Reason: reasonFailoverAborted}
 
 	tests := map[string]struct {
-		existing []metav1.Condition
-		reason   string
+		existing        []metav1.Condition
+		autoRecoveryOff bool
+		reason          string
 	}{
-		"no failover":    {reason: reasonNoWritablePrimary},
-		"after an abort": {existing: []metav1.Condition{aborted}, reason: reasonFailoverAborted},
+		"no failover":      {reason: reasonNoWritablePrimary},
+		"after an abort":   {existing: []metav1.Condition{aborted}, reason: reasonFailoverAborted},
+		"autoRecovery off": {autoRecoveryOff: true, reason: reasonAutoRecoveryDisabled},
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -349,9 +351,11 @@ func TestSetFailoverConditionsTellsWhyPrimaryStaysReadOnly(t *testing.T) {
 				return pw.Message
 			}
 
-			without := message(failoverObservation{primary: readOnly, seenKnown: true})
+			obs := failoverObservation{primary: readOnly, seenKnown: true, autoRecoveryOff: tt.autoRecoveryOff}
+			without := message(obs)
 			assert.NotContains(t, without, "does not make the primary writable")
-			assert.Equal(t, without+detail, message(failoverObservation{primary: readOnly, seenKnown: true, readOnlyReason: reason}))
+			obs.readOnlyReason = reason
+			assert.Equal(t, without+detail, message(obs))
 		})
 	}
 }
@@ -1494,18 +1498,27 @@ func TestObserveFailoverTellsWhyPrimaryStaysReadOnly(t *testing.T) {
 	primaryKey := orchestrator.InstanceKey{Hostname: "cluster1-mysql-0.cluster1-mysql.ns", Port: 3306}
 
 	tests := map[string]struct {
-		replicaGTIDs string
-		want         string
+		replicaGTIDs    string
+		autoRecoveryOff bool
+		want            string
 	}{
 		"replica has more than the primary": {
 			replicaGTIDs: uuid + ":1-6",
 			want:         "cluster1-mysql-1 has transactions the primary lacks: " + uuid + ":6",
+		},
+		"autoRecovery off": {
+			replicaGTIDs:    uuid + ":1-6",
+			autoRecoveryOff: true,
+			want:            "cluster1-mysql-1 has transactions the primary lacks: " + uuid + ":6",
 		},
 		"operator is about to make it writable": {replicaGTIDs: uuid + ":1-5"},
 	}
 
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
+			cr := cr.DeepCopy()
+			cr.Spec.MySQL.AutoRecovery = !tt.autoRecoveryOff
+
 			toJSON := func(v any) string {
 				b, err := json.Marshal(v)
 				require.NoError(t, err)

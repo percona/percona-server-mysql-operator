@@ -115,9 +115,10 @@ func (r *PerconaServerMySQLReconciler) observeFailover(ctx context.Context, cr *
 
 	obs.primary = primary
 	obs.autoRecoveryOff = orchestrator.AutoRecoveryOff(cr)
-	if cr.CompareVersion("1.4.0") >= 0 && !obs.autoRecoveryOff && primary.Alias != "" &&
-		!hasWritablePrimary(primary) && !isSwitchover(primary) {
-		obs.failover, obs.seenKnown = r.failoverOf(ctx, cr, primary.Key.Hostname)
+	if cr.CompareVersion("1.4.0") >= 0 && primary.Alias != "" && !hasWritablePrimary(primary) && !isSwitchover(primary) {
+		if !obs.autoRecoveryOff {
+			obs.failover, obs.seenKnown = r.failoverOf(ctx, cr, primary.Key.Hostname)
+		}
 		if primary.ReadOnly {
 			obs.readOnlyReason = r.readOnlyReason(ctx, cr, orcPod, cluster, primary)
 		}
@@ -371,7 +372,7 @@ func setFailoverConditions(conds *[]metav1.Condition, generation int64, obs fail
 		writable.Reason = reasonAutoRecoveryDisabled
 		writable.Message = "The cluster has no writable primary and spec.mysql.autoRecovery is off, so" +
 			" orchestrator does not fail over. Annotating the cluster with " +
-			naming.AnnotationForcePromote.String() + " promotes a replica."
+			naming.AnnotationForcePromote.String() + " promotes a replica." + readOnlyDetail(obs)
 		meta.SetStatusCondition(conds, writable)
 		meta.RemoveStatusCondition(conds, apiv1.ConditionFailoverInProgress)
 		return
