@@ -17,6 +17,13 @@ path_to_slots="${path_to_haproxy_cfg}/slots"
 # haproxy resolvers don't use the resolv.conf search list, so servers need the full name
 DOMAIN=$(awk '/^search/ { print $2; exit }' /etc/resolv.conf)
 
+# haproxy ignores a server's tcp-ut unless its address family is known when the config is parsed,
+# which a hostname alone doesn't give; the cluster's family is the pod's
+ADDR_FAMILY='ipv4@'
+if [[ ${POD_IP} == *:* ]]; then
+	ADDR_FAMILY='ipv6@'
+fi
+
 # inter is also the external check's whole budget ('timeout check' doesn't apply),
 # so keep it well above a check on a loaded primary (2s+ seen under sysbench)
 # fastinter/downinter: confirm a failure and recheck a down server quickly
@@ -127,7 +134,7 @@ emit_backend() {
 		if [ -n "$INIT_STATE" ] && [ -f "$path_to_slots" ] && grep -qx "$i" "$path_to_slots"; then
 			disabled=''
 		fi
-		echo "  server ${server} ${server}.${fqdn_suffix}:${port}${disabled}${tcp_ut}${tracked:+ track ${tracked}/${server}}"
+		echo "  server ${server} ${ADDR_FAMILY}${server}.${fqdn_suffix}:${port}${disabled}${tcp_ut}${tracked:+ track ${tracked}/${server}}"
 	done
 }
 

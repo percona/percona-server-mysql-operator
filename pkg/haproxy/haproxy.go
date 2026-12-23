@@ -342,6 +342,12 @@ func haproxyContainer(cr *apiv1.PerconaServerMySQL) corev1.Container {
 				Name:  "HA_MAX_SLOTS",
 				Value: strconv.Itoa(int(max(9, cr.Spec.MySQL.Size))),
 			},
+			{
+				Name: "POD_IP",
+				ValueFrom: &corev1.EnvVarSource{
+					FieldRef: &corev1.ObjectFieldSelector{FieldPath: "status.podIP"},
+				},
+			},
 		}...)
 	}
 
