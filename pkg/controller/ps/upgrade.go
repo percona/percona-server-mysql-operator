@@ -93,13 +93,17 @@ func (r *PerconaServerMySQLReconciler) smartUpdate(ctx context.Context, sts *app
 			log.Info("Can't start/continue 'SmartUpdate': no ready pod to identify the primary")
 			return nil
 		}
+		if errors.Is(err, orchestrator.ErrSplitTopology) {
+			log.Info("Can't start/continue 'SmartUpdate': waiting for split topology recovery")
+			return nil
+		}
 		if err != nil {
 			return errors.Wrap(err, "get primary pod")
 		}
 		log.Info("MySQL primary pod that will be updated last", "pod", last.Name)
 	case naming.ComponentOrchestrator:
 		last, err = orchestratorRaftLeader(ctx, r.ClientCmd, pods.Items)
-		if err != nil {
+		if err != nil && !errors.Is(err, orchestrator.ErrUnauthorized) {
 			return errors.Wrap(err, "get raft leader")
 		}
 		if last == nil {
@@ -158,9 +162,11 @@ func orchestratorRaftLeader(ctx context.Context, cliCmd clientcmd.Client, pods [
 	log := logf.FromContext(ctx).WithName("SmartUpdate").WithName("orchestratorRaftLeader")
 
 	var leader *corev1.Pod
+	unauthorized := false
 	for _, pod := range pods {
 		state, err := orchestrator.RaftState(ctx, cliCmd, &pod)
 		if err != nil {
+			unauthorized = unauthorized || errors.Is(err, orchestrator.ErrUnauthorized)
 			log.V(1).Info("Failed to get Raft state", "pod", pod.Name, "error", err.Error())
 			continue
 		}
@@ -171,6 +177,9 @@ func orchestratorRaftLeader(ctx context.Context, cliCmd clientcmd.Client, pods [
 			return nil, errors.Errorf("multiple pods report being the Raft leader: %s and %s", leader.Name, pod.Name)
 		}
 		leader = &pod
+	}
+	if leader == nil && unauthorized {
+		return nil, orchestrator.ErrUnauthorized
 	}
 
 	return leader, nil
@@ -352,7 +361,7 @@ func (r *PerconaServerMySQLReconciler) switchOverAsync(
 ) (*corev1.Pod, error) {
 	log := logf.FromContext(ctx)
 
-	orcPod, err := r.orchestratorLeaderPod(ctx, cr)
+	orcPod, err := getOrcLeaderPod(ctx, r.Client, r.ClientCmd, cr)
 	if err != nil {
 		return nil, errors.Wrap(err, "get orchestrator raft leader")
 	}
@@ -391,6 +400,9 @@ func (r *PerconaServerMySQLReconciler) switchOverAsync(
 		}
 	}()
 
+	// A recovery left active blocks the takeover. reconcileAsyncFailover
+	// would acknowledge it, but it runs after smartUpdate.
+	r.reconcileStaleRecoveries(ctx, cr, orcPod)
 	err = orchestrator.EnsureNodeIsPrimary(ctx, r.ClientCmd, orcPod, cluster, target.GetName(), mysql.DefaultPort, catchUp)
 	if err != nil {
 		r.Recorder.Eventf(cr, corev1.EventTypeWarning, eventSwitchoverFailed,
@@ -444,23 +456,6 @@ func asyncSwitchoverTarget(candidates []corev1.Pod, instances []*orchestrator.In
 		return nil, fmt.Errorf("%w: %s", errNoFitReplica, strings.Join(reasons, "; "))
 	}
 	return target, nil
-}
-
-func (r *PerconaServerMySQLReconciler) orchestratorLeaderPod(ctx context.Context, cr *apiv1.PerconaServerMySQL) (*corev1.Pod, error) {
-	pods, err := k8s.PodsByLabels(ctx, r.Client, orchestrator.MatchLabels(cr), cr.Namespace)
-	if err != nil {
-		return nil, errors.Wrap(err, "get orchestrator pods")
-	}
-	pods = slices.DeleteFunc(pods, func(p corev1.Pod) bool { return !k8s.IsPodReady(p) })
-
-	leader, err := orchestratorRaftLeader(ctx, r.ClientCmd, pods)
-	if err != nil {
-		return nil, err
-	}
-	if leader == nil {
-		return nil, errors.New("no ready orchestrator pod is the raft leader")
-	}
-	return leader, nil
 }
 
 func isErrPrimaryNotTheLowest(err error) bool {

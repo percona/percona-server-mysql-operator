@@ -75,12 +75,13 @@ func TestReconcileReplicationSingletonWritable(t *testing.T) {
 			}
 
 			primary, err := json.Marshal(orchestrator.Instance{
-				Key:            orchestrator.InstanceKey{Hostname: mysql.PodName(cr, 0), Port: mysql.DefaultPort},
-				Alias:          mysql.PodName(cr, 0),
-				ReadOnly:       true,
-				IsDowntimed:    tc.downtimeReason != "",
-				DowntimeOwner:  orchestrator.DowntimeOwner,
-				DowntimeReason: tc.downtimeReason,
+				Key:              orchestrator.InstanceKey{Hostname: mysql.PodName(cr, 0), Port: mysql.DefaultPort},
+				Alias:            mysql.PodName(cr, 0),
+				ReadOnly:         true,
+				IsLastCheckValid: true,
+				IsDowntimed:      tc.downtimeReason != "",
+				DowntimeOwner:    orchestrator.DowntimeOwner,
+				DowntimeReason:   tc.downtimeReason,
 			})
 			require.NoError(t, err)
 			cmd := &routeExec{answers: map[string]string{

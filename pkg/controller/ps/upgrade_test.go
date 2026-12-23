@@ -8,6 +8,7 @@ import (
 	"maps"
 	"testing"
 
+	"github.com/pkg/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
@@ -18,10 +19,13 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/tools/record"
+	utilexec "k8s.io/client-go/util/exec"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	apiv1 "github.com/percona/percona-server-mysql-operator/api/v1"
+	"github.com/percona/percona-server-mysql-operator/pkg/clientcmd"
+	"github.com/percona/percona-server-mysql-operator/pkg/controller/psrestore"
 	"github.com/percona/percona-server-mysql-operator/pkg/mysql"
 	"github.com/percona/percona-server-mysql-operator/pkg/naming"
 	"github.com/percona/percona-server-mysql-operator/pkg/orchestrator"
@@ -452,6 +456,7 @@ var allInstancesScript = allInstancesScriptWith([]byte("[]"))
 
 var raftLeaderResp, _ = json.Marshal(orchestrator.RaftStateLeader)
 
+// raftLeaderScript answers the raft leader lookup of the only orchestrator pod.
 var raftLeaderScript = fakeClientScript{cmd: orcURL("api/raft-state"), stdout: raftLeaderResp}
 
 func fitReplica(alias string) *orchestrator.Instance {
@@ -582,8 +587,7 @@ func TestSwitchOverAsync(t *testing.T) {
 		}
 
 		_, err := r.switchOverAsync(t.Context(), cr, primary, []corev1.Pod{*target})
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "get orchestrator raft leader")
+		require.EqualError(t, err, "get orchestrator raft leader: no ready pods")
 	})
 
 	t.Run("target is already primary", func(t *testing.T) {
@@ -628,7 +632,7 @@ func TestSwitchOverAsync(t *testing.T) {
 		fc := &fakeClient{
 			disableCheck: true,
 			scripts: []fakeClientScript{
-				{stdout: raftLeaderResp},
+				{stdout: raftLeaderScript.stdout},
 				{err: fmt.Errorf("connection refused")},
 			},
 		}
@@ -647,15 +651,170 @@ func TestSwitchOverAsync(t *testing.T) {
 		assert.Contains(t, err.Error(), "resolve cluster")
 	})
 
-	t.Run("only a raft follower is ready", func(t *testing.T) {
-		followerResp, _ := json.Marshal("Follower")
-		cli := fake.NewClientBuilder().WithScheme(s).WithObjects(makeOrcPod(true)).Build()
-		fc := &fakeClient{disableCheck: true, scripts: []fakeClientScript{{stdout: followerResp}}}
-		r := &PerconaServerMySQLReconciler{Client: cli, Scheme: s, ClientCmd: fc, Recorder: new(record.FakeRecorder)}
+	newReconciler := func(cli client.Client, cmd clientcmd.Client) *PerconaServerMySQLReconciler {
+		return &PerconaServerMySQLReconciler{
+			Client:        cli,
+			Scheme:        s,
+			ClientCmd:     cmd,
+			ServerVersion: &platform.ServerVersion{Platform: platform.Kubernetes},
+			Recorder:      new(record.FakeRecorder),
+		}
+	}
+	follower, _ := json.Marshal("Follower")
+	takeoverScripts := func(takeover []byte) []fakeClientScript {
+		return []fakeClientScript{
+			allInstancesScript,
+			fitClusterScript(cr, target.Name),
+			{cmd: orcURL(fmt.Sprintf("api/master/%s", clusterHint)), stdout: clusterPrimaryResp},
+			{
+				cmd: orcURL(fmt.Sprintf("api/begin-downtime/%s/%d/%s/%s/%s",
+					primary.Name, mysql.DefaultPort, orchestrator.DowntimeOwner, orchestrator.DowntimeReasonSwitchover, "240s")),
+				stdout: downtimeResp,
+			},
+			{
+				cmd:    orcURL(fmt.Sprintf("api/graceful-master-takeover-auto/%s/%s/%d", clusterHint, target.GetName(), mysql.DefaultPort)),
+				stdout: takeover,
+			},
+		}
+	}
+	endDowntime := fakeClientScript{cmd: orcURL(fmt.Sprintf("api/end-downtime/%s/%d", primary.Name, mysql.DefaultPort)), stdout: downtimeResp}
 
-		_, err := r.switchOverAsync(t.Context(), cr, primary, []corev1.Pod{*target})
-		require.ErrorContains(t, err, "no ready orchestrator pod is the raft leader")
-		assert.Equal(t, 1, fc.execCount)
+	// A follower proxies the takeover to the leader and times out while the
+	// leader is still running it.
+	t.Run("takes over through the raft leader", func(t *testing.T) {
+		orc0, orc1 := makeOrcPod(true), makeOrcPod(true)
+		orc1.Name = orchestrator.PodName(cr, 1)
+		cli := fake.NewClientBuilder().WithScheme(s).WithObjects(orc0, orc1).Build()
+		scripts := append([]fakeClientScript{
+			{cmd: orcURL("api/raft-state"), stdout: follower},
+			raftLeaderScript,
+		}, takeoverScripts(takeoverResp)...)
+		fc := &podRecordingClient{fakeClient: &fakeClient{scripts: append(scripts, endDowntime)}}
+
+		_, err := newReconciler(cli, fc).switchOverAsync(t.Context(), cr, primary, []corev1.Pod{*target})
+		require.NoError(t, err)
+		assert.Equal(t, len(fc.scripts), fc.execCount)
+		for _, pod := range fc.pods[2:] {
+			assert.Equal(t, orc1.Name, pod)
+		}
+	})
+
+	t.Run("raft leader is unknown", func(t *testing.T) {
+		cli := fake.NewClientBuilder().WithScheme(s).WithObjects(makeOrcPod(true)).Build()
+		fc := &fakeClient{scripts: []fakeClientScript{{cmd: orcURL("api/raft-state"), stdout: follower}}}
+
+		_, err := newReconciler(cli, fc).switchOverAsync(t.Context(), cr, primary, []corev1.Pod{*target})
+		require.EqualError(t, err, "get orchestrator raft leader: orchestrator raft leader is unknown")
+	})
+
+	// Without an answer the takeover may still be running, so the old primary
+	// stays downtimed until the downtime expires.
+	t.Run("empty takeover reply keeps the downtime", func(t *testing.T) {
+		cli := fake.NewClientBuilder().WithScheme(s).WithObjects(makeOrcPod(true)).Build()
+		fc := &fakeClient{scripts: append([]fakeClientScript{raftLeaderScript}, takeoverScripts(nil)...)}
+
+		_, err := newReconciler(cli, fc).switchOverAsync(t.Context(), cr, primary, []corev1.Pod{*target})
+		require.ErrorIs(t, err, orchestrator.ErrEmptyResponse)
+		assert.Equal(t, len(fc.scripts), fc.execCount)
+	})
+
+	execErrors := map[string]struct {
+		err          error
+		endsDowntime bool
+	}{
+		"container not found ends the downtime": {
+			err:          errors.New("unable to upgrade connection: container not found (\"orchestrator\")"),
+			endsDowntime: true,
+		},
+		"failed exec request ends the downtime": {
+			err:          errors.New("unable to upgrade connection: pod does not exist"),
+			endsDowntime: true,
+		},
+		"refused connection ends the downtime": {
+			err:          utilexec.CodeExitError{Err: errors.New("command terminated with exit code 7"), Code: 7},
+			endsDowntime: true,
+		},
+		"reset connection keeps the downtime": {
+			err: utilexec.CodeExitError{Err: errors.New("command terminated with exit code 56"), Code: 56},
+		},
+		"dropped stream keeps the downtime": {
+			err: errors.New("websocket: close 1006 (abnormal closure): unexpected EOF"),
+		},
+		"deadline keeps the downtime": {err: context.DeadlineExceeded},
+	}
+	for name, tt := range execErrors {
+		t.Run(name, func(t *testing.T) {
+			cli := fake.NewClientBuilder().WithScheme(s).WithObjects(makeOrcPod(true)).Build()
+			scripts := append([]fakeClientScript{raftLeaderScript}, takeoverScripts(nil)...)
+			scripts[len(scripts)-1].err = tt.err
+			if tt.endsDowntime {
+				scripts = append(scripts, endDowntime)
+			}
+			fc := &fakeClient{scripts: scripts}
+
+			_, err := newReconciler(cli, fc).switchOverAsync(t.Context(), cr, primary, []corev1.Pod{*target})
+			require.ErrorContains(t, err, "ensure node is primary")
+			assert.Equal(t, len(scripts), fc.execCount)
+		})
+	}
+
+	// a second takeover would race the unanswered one, and its answer would end
+	// the downtime they share
+	t.Run("no second takeover while an unanswered one may be running", func(t *testing.T) {
+		downtimed, err := json.Marshal(orchestrator.Instance{
+			Key:            orchestrator.InstanceKey{Hostname: primary.Name, Port: mysql.DefaultPort},
+			Alias:          primary.Name,
+			IsDowntimed:    true,
+			DowntimeReason: orchestrator.DowntimeReasonSwitchover,
+		})
+		require.NoError(t, err)
+
+		cli := fake.NewClientBuilder().WithScheme(s).WithObjects(makeOrcPod(true)).Build()
+		scripts := append([]fakeClientScript{raftLeaderScript}, takeoverScripts(nil)...)
+		scripts = append(scripts,
+			raftLeaderScript,
+			allInstancesScript,
+			fitClusterScript(cr, target.Name),
+			fakeClientScript{cmd: orcURL(fmt.Sprintf("api/master/%s", clusterHint)), stdout: downtimed},
+		)
+		fc := &fakeClient{scripts: scripts}
+		r := newReconciler(cli, fc)
+
+		_, err = r.switchOverAsync(t.Context(), cr, primary, []corev1.Pod{*target})
+		require.ErrorIs(t, err, orchestrator.ErrEmptyResponse)
+		_, err = r.switchOverAsync(t.Context(), cr, primary, []corev1.Pod{*target})
+		require.ErrorIs(t, err, orchestrator.ErrSwitchoverInProgress)
+		assert.Equal(t, len(fc.scripts), fc.execCount)
+	})
+
+	t.Run("another downtime does not hold the takeover", func(t *testing.T) {
+		downtimed, err := json.Marshal(orchestrator.Instance{
+			Key:            orchestrator.InstanceKey{Hostname: primary.Name, Port: mysql.DefaultPort},
+			Alias:          primary.Name,
+			IsDowntimed:    true,
+			DowntimeReason: "backup",
+		})
+		require.NoError(t, err)
+
+		cli := fake.NewClientBuilder().WithScheme(s).WithObjects(makeOrcPod(true)).Build()
+		scripts := append([]fakeClientScript{raftLeaderScript}, takeoverScripts(takeoverResp)...)
+		scripts[3].stdout = downtimed
+		fc := &fakeClient{scripts: append(scripts, endDowntime)}
+
+		_, err = newReconciler(cli, fc).switchOverAsync(t.Context(), cr, primary, []corev1.Pod{*target})
+		require.NoError(t, err)
+		assert.Equal(t, len(fc.scripts), fc.execCount)
+	})
+
+	t.Run("refused takeover ends the downtime", func(t *testing.T) {
+		refused, _ := json.Marshal(map[string]string{"Code": "ERROR", "Message": "replica is lagging"})
+		cli := fake.NewClientBuilder().WithScheme(s).WithObjects(makeOrcPod(true)).Build()
+		scripts := append([]fakeClientScript{raftLeaderScript}, takeoverScripts(refused)...)
+		fc := &fakeClient{scripts: append(scripts, endDowntime)}
+
+		_, err := newReconciler(cli, fc).switchOverAsync(t.Context(), cr, primary, []corev1.Pod{*target})
+		require.EqualError(t, err, "ensure node is primary: graceful takeover: replica is lagging")
+		assert.Equal(t, len(fc.scripts), fc.execCount)
 	})
 
 	t.Run("stopped replica is refused before the primary goes read-only", func(t *testing.T) {
@@ -668,7 +827,7 @@ func TestSwitchOverAsync(t *testing.T) {
 		fc := &fakeClient{
 			disableCheck: true,
 			scripts: []fakeClientScript{
-				{stdout: raftLeaderResp},
+				raftLeaderScript,
 				{stdout: []byte("[]")},
 				{stdout: clusterResp},
 			},
@@ -690,9 +849,10 @@ func TestSwitchOverAsync(t *testing.T) {
 		fc := &fakeClient{
 			disableCheck: true,
 			scripts: []fakeClientScript{
-				{stdout: raftLeaderResp},
+				raftLeaderScript,
 				{stdout: []byte("[]")},
 				{stdout: fitClusterResp(target.Name)},
+				{stdout: []byte("[]")}, // no unacknowledged recoveries
 				{stdout: clusterPrimaryResp},
 				{stdout: downtimeResp},
 				{stdout: refused},
@@ -980,12 +1140,14 @@ func TestSwitchOverAndWait(t *testing.T) {
 		})
 
 		cli := fake.NewClientBuilder().WithScheme(s).WithObjects(makeReadyOrcPod(cr)).Build()
+		waitErr := fmt.Errorf("connection refused")
 		fc := &fakeClient{
 			disableCheck: true,
 			scripts: []fakeClientScript{
-				{stdout: raftLeaderResp},
-				{stdout: []byte("[]")},
+				raftLeaderScript,
+				allInstancesScript,
 				{stdout: fitClusterResp(target.Name)},
+				{stdout: []byte("[]")}, // no unacknowledged recoveries
 				{stdout: oldPrimaryResp},
 				{stdout: downtimeResp},
 				{stdout: takeoverResp},
@@ -993,7 +1155,7 @@ func TestSwitchOverAndWait(t *testing.T) {
 				// The wait loop's first call to orchestrator fails with a
 				// non-retriable error so the loop exits immediately instead
 				// of polling.
-				{err: fmt.Errorf("connection refused")},
+				{err: waitErr},
 			},
 		}
 		r := &PerconaServerMySQLReconciler{
@@ -1007,9 +1169,9 @@ func TestSwitchOverAndWait(t *testing.T) {
 		}
 
 		err := r.switchOverAndWait(t.Context(), cr, primary, []corev1.Pod{*target})
-		require.Error(t, err)
+		require.ErrorIs(t, err, waitErr)
 		assert.Contains(t, err.Error(), "wait for new primary")
-		assert.Equal(t, 8, fc.execCount)
+		assert.Equal(t, len(fc.scripts), fc.execCount)
 	})
 }
 
@@ -1067,6 +1229,24 @@ func TestOrchestratorRaftLeader(t *testing.T) {
 			},
 			expectedErr: "multiple pods report being the Raft leader",
 		},
+		{
+			name: "credentials are refused",
+			scripts: []fakeClientScript{
+				{cmd: raftStateCmd, stdout: []byte("Not Authorized\n")},
+				{cmd: raftStateCmd, stdout: followerResp},
+				{cmd: raftStateCmd, stdout: followerResp},
+			},
+			expectedErr: "unauthorized",
+		},
+		{
+			name: "leader is found although a pod refuses the credentials",
+			scripts: []fakeClientScript{
+				{cmd: raftStateCmd, stdout: []byte("Not Authorized\n")},
+				{cmd: raftStateCmd, stdout: leaderResp},
+				{cmd: raftStateCmd, stdout: followerResp},
+			},
+			expected: orchestrator.PodName(cr, 1),
+		},
 	}
 
 	for _, tt := range tests {
@@ -1088,6 +1268,70 @@ func TestOrchestratorRaftLeader(t *testing.T) {
 			assert.Equal(t, tt.expected, leader.Name)
 		})
 	}
+}
+
+func TestDeleteMySQLPodsWithoutOrcLeader(t *testing.T) {
+	cr := readDefaultCRForUpgrade("test-cluster", "test-ns")
+	cr.Spec.MySQL.ClusterType = apiv1.ClusterTypeAsync
+
+	raftStateCmd := []string{"sh", "-c", fmt.Sprintf(`curl -s -u "%s:$(cat %s/%s)" "localhost:3000/api/raft-state"`, apiv1.UserOrchestrator, orchestrator.CredsMountPath, apiv1.UserOrchestrator)}
+	followerResp, _ := json.Marshal("Follower")
+
+	objects := func(orcReady bool) []client.Object {
+		var objs []client.Object
+		for i := range 2 {
+			p := readyPod(mysql.PodName(cr, i), cr.Namespace)
+			p.Labels = mysql.MatchLabels(cr)
+			objs = append(objs, &p)
+		}
+		for i := range 2 {
+			p := notReadyPod(orchestrator.PodName(cr, i), cr.Namespace)
+			if orcReady {
+				p = readyPod(orchestrator.PodName(cr, i), cr.Namespace)
+			}
+			p.Labels = orchestrator.MatchLabels(cr)
+			objs = append(objs, &p)
+		}
+		return objs
+	}
+
+	t.Run("waits while ready orchestrators have no raft leader", func(t *testing.T) {
+		cl := fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(objects(true)...).Build()
+		fc := &fakeClient{scripts: []fakeClientScript{
+			{cmd: raftStateCmd, stdout: followerResp},
+			{cmd: raftStateCmd, stdout: followerResp},
+		}}
+		r := &PerconaServerMySQLReconciler{Client: cl, ClientCmd: fc}
+
+		err := r.deleteMySQLPods(t.Context(), cr)
+		require.ErrorIs(t, err, psrestore.ErrWaitingTermination)
+		assert.Equal(t, 2, fc.execCount)
+	})
+
+	t.Run("downscales when orchestrator refuses the credentials", func(t *testing.T) {
+		sts := &appsv1.StatefulSet{Name: mysql.Name(cr), Namespace: cr.Namespace}
+		sts.Spec.Replicas = new(int32(2))
+		cl := fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(append(objects(true), sts)...).Build()
+		refused := fakeClientScript{cmd: raftStateCmd, stdout: []byte("Not Authorized\n")}
+		fc := &fakeClient{scripts: []fakeClientScript{refused, refused}}
+		r := &PerconaServerMySQLReconciler{Client: cl, ClientCmd: fc}
+
+		err := r.deleteMySQLPods(t.Context(), cr)
+		require.ErrorIs(t, err, psrestore.ErrWaitingTermination)
+		assert.Equal(t, 2, fc.execCount)
+
+		require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(sts), sts))
+		assert.Equal(t, int32(1), *sts.Spec.Replicas)
+	})
+
+	t.Run("skips the switchover without a ready orchestrator", func(t *testing.T) {
+		cl := fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(objects(false)...).Build()
+		fc := &fakeClient{}
+		r := &PerconaServerMySQLReconciler{Client: cl, ClientCmd: fc}
+
+		require.NoError(t, r.deleteMySQLPods(t.Context(), cr))
+		assert.Equal(t, 0, fc.execCount)
+	})
 }
 
 func TestPodToUpdate(t *testing.T) {
@@ -1421,9 +1665,10 @@ func TestSmartUpdateMySQL(t *testing.T) {
 			scripts: []fakeClientScript{
 				allInstancesScript,
 				{stdout: primaryFromOrchestrator(0)},
-				{stdout: raftLeaderResp},
+				raftLeaderScript,
 				allInstancesScript,
 				{stdout: fitClusterResp(mysql.PodName(cr, 1), mysql.PodName(cr, 2))},
+				{stdout: []byte("[]")}, // no unacknowledged recoveries
 				{stdout: primaryFromOrchestrator(0)},
 				{stdout: downtimeResp},
 				{stdout: primaryFromOrchestrator(1)},

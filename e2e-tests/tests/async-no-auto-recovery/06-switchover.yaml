@@ -1,0 +1,36 @@
+apiVersion: kuttl.dev/v1beta1
+kind: TestStep
+timeout: 1200
+commands:
+  - script: |-
+      set -o errexit
+      set -o xtrace
+
+      source ../../functions
+
+      cluster=$(get_cluster_name)
+      wait_cluster_consistency_async "${cluster}" 3 3
+
+      primary_before=$(get_primary_from_label)
+      echo "${primary_before}" >"${TEMP_DIR}/switchover-primary"
+      for reason in FailoverWaiting FailoverBlocked FailoverForced FailoverFailed; do
+          count_events "${cluster}" "${reason}" >"${TEMP_DIR}/switchover-${reason}-before"
+      done
+
+      # a rolling restart moves the primary off its pod with a graceful
+      # takeover, which the empty recovery filters must not block
+      uids_before=$(get_mysql_pod_uids "${cluster}")
+      kubectl -n "${NAMESPACE}" patch ps "${cluster}" --type merge \
+          -p '{"spec":{"mysql":{"env":[{"name":"NO_AUTO_RECOVERY_E2E_SWITCHOVER","value":"1"}]}}}'
+
+      wait_for_pods_restart "${cluster}" database "${uids_before}" 1200
+      wait_cluster_consistency_async "${cluster}" 3 3
+
+      primary_after=$(get_primary_from_label)
+      if [[ ${primary_after} == "${primary_before}" ]]; then
+          echo "the rolling restart left the primary on ${primary_before}"
+          exit 1
+      fi
+      echo "${primary_after}" >"${TEMP_DIR}/switchover-new-primary"
+      echo "Switched over from ${primary_before} to ${primary_after}"
+    timeout: 1200

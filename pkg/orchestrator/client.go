@@ -2,6 +2,7 @@ package orchestrator
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"database/sql"
 	"database/sql/driver"
@@ -11,11 +12,13 @@ import (
 	"net/url"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/pkg/errors"
 	corev1 "k8s.io/api/core/v1"
+	utilexec "k8s.io/client-go/util/exec"
 
 	apiv1 "github.com/percona/percona-server-mysql-operator/api/v1"
 	"github.com/percona/percona-server-mysql-operator/pkg/clientcmd"
@@ -62,6 +65,27 @@ type BinlogCoordinates struct {
 	LogPos  int64  `json:"LogPos"`
 }
 
+func (c BinlogCoordinates) compare(o BinlogCoordinates) int {
+	split := func(name string) (string, uint64, bool) {
+		dot := strings.LastIndexByte(name, '.')
+		if dot < 0 {
+			return "", 0, false
+		}
+		seq, err := strconv.ParseUint(name[dot+1:], 10, 64)
+		if err != nil {
+			return "", 0, false
+		}
+		return name[:dot], seq, true
+	}
+
+	cBase, cSeq, cOK := split(c.LogFile)
+	oBase, oSeq, oOK := split(o.LogFile)
+	if !cOK || !oOK || cBase != oBase {
+		return cmp.Or(strings.Compare(c.LogFile, o.LogFile), cmp.Compare(c.LogPos, o.LogPos))
+	}
+	return cmp.Or(cmp.Compare(cSeq, oSeq), cmp.Compare(c.LogPos, o.LogPos))
+}
+
 type Instance struct {
 	Key                   InstanceKey       `json:"Key"`
 	Alias                 string            `json:"InstanceAlias"`
@@ -78,7 +102,9 @@ type Instance struct {
 	ElapsedDowntime       time.Duration     `json:"ElapsedDowntime"`
 	ExecBinlogCoordinates BinlogCoordinates `json:"ExecBinlogCoordinates"`
 	ExecutedGtidSet       string            `json:"ExecutedGtidSet"`
-	ReplicationLagSeconds sql.NullInt64     `json:"ReplicationLagSeconds"`
+	// ServerUUID tells a replica's errant transactions from those it replicated
+	ServerUUID            string        `json:"ServerUUID"`
+	ReplicationLagSeconds sql.NullInt64 `json:"ReplicationLagSeconds"`
 
 	// orchestrator's own spelling
 	ReplicationIOThreadRunning  bool `json:"ReplicationIOThreadRuning"`
@@ -161,12 +187,30 @@ func exec(ctx context.Context, cliCmd clientcmd.Client, pod *corev1.Pod, endpoin
 	return nil
 }
 
+// curlConnectFailed is curl's exit code when it could not connect
+const curlConnectFailed = 7
+
+// notSent reports whether an exec error means that the request never reached
+// orchestrator. Any other error, e.g. a dropped stream, leaves that unknown.
+func notSent(err error) bool {
+	if errors.Is(err, ErrContainerNotFound) || strings.Contains(err.Error(), "unable to upgrade connection") {
+		return true
+	}
+	var exitErr utilexec.ExitError
+	return errors.As(err, &exitErr) && exitErr.ExitStatus() == curlConnectFailed
+}
+
 const RaftStateLeader = "Leader"
 
 func RaftState(ctx context.Context, cliCmd clientcmd.Client, pod *corev1.Pod) (string, error) {
 	var res, errb bytes.Buffer
 	if err := exec(ctx, cliCmd, pod, "api/raft-state", &res, &errb); err != nil {
 		return "", err
+	}
+
+	// orchestrator turns bad credentials away in plain text, not JSON
+	if strings.TrimSpace(res.String()) == "Not Authorized" {
+		return "", ErrUnauthorized
 	}
 
 	var state string
@@ -343,12 +387,13 @@ func EnsureNodeIsPrimary(ctx context.Context, cliCmd clientcmd.Client, pod *core
 		DowntimeOwner, DowntimeReasonSwitchover, SwitchoverDowntime(catchUp)); err != nil {
 		return errors.Wrapf(err, "begin downtime on %s", primary.Key.Hostname)
 	}
-	answered := false
+	// Without orchestrator's answer the takeover may still be running, e.g.
+	// when a raft follower's proxy to the leader timed out. Ending the
+	// downtime then would let the frozen primary be made writable mid-takeover,
+	// so leave it to expire on its own.
+	mayBeRunning := true
 	defer func() {
-		// Without an answer from orchestrator we do not know whether the
-		// takeover still runs. The downtime expires on its own, and until then
-		// orchestrator does not treat the read-only primary as a failure.
-		if !answered {
+		if mayBeRunning {
 			return
 		}
 		endErr := EndDowntime(ctx, cliCmd, pod, primary.Key.Hostname, int(primary.Key.Port))
@@ -360,7 +405,9 @@ func EnsureNodeIsPrimary(ctx context.Context, cliCmd clientcmd.Client, pod *core
 	url := fmt.Sprintf("api/graceful-master-takeover-auto/%s/%s/%d", clusterHint, host, port)
 
 	var res, errb bytes.Buffer
-	if err := exec(ctx, cliCmd, pod, url, &res, &errb); err != nil {
+	err = exec(ctx, cliCmd, pod, url, &res, &errb)
+	if err != nil {
+		mayBeRunning = !notSent(err)
 		return err
 	}
 
@@ -368,7 +415,7 @@ func EnsureNodeIsPrimary(ctx context.Context, cliCmd clientcmd.Client, pod *core
 	if err := unmarshalOrcResponse(res.Bytes(), orcResp); err != nil {
 		return err
 	}
-	answered = true
+	mayBeRunning = false
 
 	return errors.Wrap(orcResp.Error(), "graceful takeover")
 }
