@@ -36,7 +36,7 @@ check_hostname() {
 # clients of the old primary must reconnect, but only once there is a new one:
 # a primary that was just slow keeps its sessions
 close_old_primary_sessions() {
-	local sock='/etc/haproxy/mysql/haproxy.sock'
+	local sock='/etc/haproxy/mysql/slots.sock'
 	local cmd
 
 	# show stat: 1 proxy, 2 server, 5 current sessions, 18 status

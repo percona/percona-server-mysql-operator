@@ -9,7 +9,7 @@ log() {
 	echo "{\"time\":\"${date}\", \"message\": \"${message}\"}"
 }
 
-SOCK='/etc/haproxy/mysql/haproxy.sock'
+SOCK='/etc/haproxy/mysql/slots.sock'
 MAX_SLOTS="${HA_MAX_SLOTS:-9}"
 BACKENDS='mysql-primary mysql-replicas mysql-x mysql-admin'
 # read by haproxy-entrypoint.sh, so a restarted haproxy comes up with the same slots

@@ -55,6 +55,16 @@ emit_resolvers() {
 	EOF
 }
 
+# haproxy_add_mysql_nodes.sh and haproxy_check_primary.sh need an admin socket,
+# and a custom config may not have one
+emit_global() {
+	cat <<-EOF
+		global
+		  stats socket ${path_to_haproxy_cfg}/slots.sock mode 600 level admin
+
+	EOF
+}
+
 emit_backend() {
 	local name=$1
 	local port=$2
@@ -141,6 +151,7 @@ if [ "$1" = 'haproxy' ]; then
 	fi
 
 	{
+		emit_global
 		emit_resolvers
 		emit_backend mysql-primary "$MYSQL_PORT" haproxy_check_primary.sh "$send_proxy"
 		emit_backend mysql-replicas "$MYSQL_PORT" haproxy_check_replicas.sh "$send_proxy"
@@ -161,10 +172,6 @@ if [ "$1" = 'haproxy' ]; then
 		haproxy -c -f $custom_conf -f /etc/haproxy/mysql/haproxy.cfg || EC=$?
 		if [ -n "$EC" ]; then
 			log "The custom config $custom_conf is not valid and will be ignored."
-		# haproxy_add_mysql_nodes.sh enables and disables servers through this socket
-		elif ! grep -Eq '^\s*stats socket /etc/haproxy/mysql/haproxy\.sock\s.*\blevel admin\b' "$custom_conf"; then
-			EC=1
-			log "The custom config $custom_conf has no 'stats socket /etc/haproxy/mysql/haproxy.sock ... level admin' and will be ignored."
 		fi
 	fi
 
