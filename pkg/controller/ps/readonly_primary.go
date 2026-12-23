@@ -103,7 +103,7 @@ func (r *PerconaServerMySQLReconciler) reconcileReadOnlyPrimary(
 	}
 
 	if err := primaryWriteableWithDeadReplicas(cr, primary, instances, recs); err != nil {
-		log.Info("Primary stays read-only", "primary", primary.Alias, "reason", err.Error())
+		log.Error(err, "Primary stays read-only", "primary", primary.Alias)
 		return nil
 	}
 
