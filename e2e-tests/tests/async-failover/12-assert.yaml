@@ -12,3 +12,4 @@ commands:
       wait_cluster_consistency_async "${cluster}" 3 3
       check_gtids_match_primary "${cluster}"
       check_orc_topology "${cluster}"
+      check_replication_ssl "${cluster}"

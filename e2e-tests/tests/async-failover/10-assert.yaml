@@ -52,6 +52,7 @@ commands:
       run_mysql "INSERT IGNORE myDB.myTable (id) VALUES (100704)" "-h $(get_haproxy_svc "${cluster}")"
       check_gtids_match_primary "${cluster}"
       check_orc_topology "${cluster}"
+      check_replication_ssl "${cluster}"
   - script: |-
       source ../../functions
 

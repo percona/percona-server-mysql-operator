@@ -3,6 +3,8 @@ async-failover,8.4
 async-failover,9.7
 async-global-metadata,9.7
 async-global-metadata,9.7
+async-graceful-switchover,8.4
+async-graceful-switchover,9.7
 async-ignore-annotations,9.7
 async-ignore-annotations,9.7
 async-no-auto-recovery,8.4

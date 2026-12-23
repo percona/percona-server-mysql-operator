@@ -549,6 +549,12 @@ var reservedOrchestratorConfigKeys = map[string]bool{
 	"FailMasterPromotionIfSQLThreadNotUpToDate": true,
 }
 
+// replicationSSLConfigKey is reserved from 1.4.0 on, the first init image whose
+// baked config carries it: a demoted primary gets a channel built from these
+// credentials, and without the CA column it comes up with SOURCE_SSL=0. Older
+// init images lack the default, so a user's own query must still get through.
+const replicationSSLConfigKey = "ReplicationCredentialsQuery"
+
 var failoverConfigKeys = map[string]bool{
 	"PostUnsuccessfulFailoverProcesses": true,
 	// The pre-failover hook is the only thing gating promotion on the candidate
@@ -760,6 +766,7 @@ func configuration(cr *apiv1.PerconaServerMySQL) (map[string]any, error) {
 	}
 
 	post130 := cr.CompareVersion("1.3.0") >= 0
+	post140 := cr.CompareVersion("1.4.0") >= 0
 	autoRecoveryOff := AutoRecoveryOff(cr)
 	if autoRecoveryOff {
 		config["RecoverMasterClusterFilters"] = []string{}
@@ -786,6 +793,7 @@ func configuration(cr *apiv1.PerconaServerMySQL) (map[string]any, error) {
 		for k, v := range userConfig {
 			if hasConfigKey(reservedOrchestratorConfigKeys, k) ||
 				(post130 && hasConfigKey(failoverConfigKeys, k)) ||
+				(post140 && strings.EqualFold(replicationSSLConfigKey, k)) ||
 				(autoRecoveryOff && hasConfigKey(autoRecoveryConfigKeys, k)) {
 				continue
 			}

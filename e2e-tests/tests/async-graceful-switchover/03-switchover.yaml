@@ -1,0 +1,23 @@
+apiVersion: kuttl.dev/v1beta1
+kind: TestStep
+commands:
+  - script: |-
+      set -o errexit
+      set -o xtrace
+
+      source ../../functions
+
+      cluster=$(get_cluster_name)
+
+      wait_cluster_consistency_async "${cluster}" 3 3
+
+      # promote a pod that was never demoted: the second takeover then leaves
+      # only ex-primaries as replicas, each on a channel orchestrator built
+      touch "${TEMP_DIR}/demoted"
+      primary=$(get_primary_from_label)
+      target=$(get_mysql_pods | grep -vx "${primary}" | grep -vxf "${TEMP_DIR}/demoted" | head -1)
+      echo "${primary}" >>"${TEMP_DIR}/demoted"
+
+      orc_graceful_takeover "${cluster}" "${target}"
+      wait_for_primary "${target}" 120
+    timeout: 300

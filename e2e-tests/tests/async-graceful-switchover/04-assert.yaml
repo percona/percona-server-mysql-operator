@@ -1,0 +1,18 @@
+apiVersion: kuttl.dev/v1beta1
+kind: TestAssert
+timeout: 600
+commands:
+  - script: |-
+      set -o errexit
+
+      source ../../functions
+
+      cluster=$(get_cluster_name)
+
+      wait_cluster_consistency_async "${cluster}" 3 3
+      check_replication_ssl "${cluster}"
+      wait_for_haproxy_primary "${cluster}"
+      run_mysql "INSERT myDB.myTable (id) VALUES (100540)" "-h $(get_haproxy_svc "${cluster}")"
+      check_gtids_match_primary "${cluster}"
+      check_orc_topology "${cluster}"
+    timeout: 600
