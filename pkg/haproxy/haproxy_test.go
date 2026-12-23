@@ -240,6 +240,7 @@ func TestStatefulset(t *testing.T) {
 			cluster.Spec.CRVersion = "1.3.0"
 			service, args := peerList(cluster)
 			assert.Equal(t, "cluster-mysql-proxy", service)
+			assert.Contains(t, args, "-on-change=/opt/percona/haproxy_add_mysql_nodes.sh")
 			assert.NotContains(t, args, "-remove-after=30")
 			assert.NotContains(t, args, "-known-peers=/etc/haproxy/mysql/peers")
 		})
@@ -249,6 +250,7 @@ func TestStatefulset(t *testing.T) {
 			cluster.Spec.CRVersion = "1.4.0"
 			service, args := peerList(cluster)
 			assert.Equal(t, "cluster-mysql", service)
+			assert.Contains(t, args, "-on-change=/opt/percona/haproxy_update_slots.sh")
 			assert.Contains(t, args, "-remove-after=30")
 			assert.Contains(t, args, "-known-peers=/etc/haproxy/mysql/peers")
 		})

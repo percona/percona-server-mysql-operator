@@ -11,7 +11,7 @@ MYSQL_ADMIN_PORT=33062
 MAX_SLOTS="${HA_MAX_SLOTS}"
 
 path_to_haproxy_cfg='/etc/haproxy/mysql'
-# ordinals of the current peers, written by haproxy_add_mysql_nodes.sh
+# ordinals of the current peers, written by haproxy_update_slots.sh
 path_to_slots="${path_to_haproxy_cfg}/slots"
 
 # haproxy resolvers don't use the resolv.conf search list, so servers need the full name
@@ -55,7 +55,7 @@ emit_resolvers() {
 	EOF
 }
 
-# haproxy_add_mysql_nodes.sh and haproxy_check_primary.sh need an admin socket,
+# haproxy_update_slots.sh and haproxy_check_primary.sh need an admin socket,
 # and a custom config may not have one
 emit_global() {
 	cat <<-EOF
@@ -120,7 +120,7 @@ emit_backend() {
 	fi
 
 	# one slot per pod ordinal; slots of pods that aren't peers start disabled
-	# (MAINT) until haproxy_add_mysql_nodes.sh flips them to ready
+	# (MAINT) until haproxy_update_slots.sh flips them to ready
 	for i in $(seq 0 $((MAX_SLOTS - 1))); do
 		server="${CLUSTER_NAME}-mysql-${i}"
 		disabled=' disabled'
@@ -131,20 +131,7 @@ emit_backend() {
 	done
 }
 
-# both come from the operator (crVersion >= 1.4.0); an older crVersion running these
-# scripts has neither and would get servers that never resolve
-if [ -z "${CLUSTER_NAME}" ] || ! [[ ${MAX_SLOTS} =~ ^[1-9][0-9]*$ ]]; then
-	log "ERROR: CLUSTER_NAME ('${CLUSTER_NAME}') and HA_MAX_SLOTS ('${HA_MAX_SLOTS}') must be set; are the operator and crVersion >= 1.4.0?"
-	exit 1
-fi
-
-echo "${CLUSTER_TYPE}" >/tmp/cluster_type
-
-if [ "$1" = 'haproxy' ]; then
-	if [ ! -f '/etc/haproxy/mysql/haproxy.cfg' ]; then
-		cp /opt/percona/haproxy.cfg /etc/haproxy/mysql
-	fi
-
+configure_slots() {
 	INIT_STATE=''
 	if supports_init_state; then
 		INIT_STATE='init-state down'
@@ -165,6 +152,17 @@ if [ "$1" = 'haproxy' ]; then
 	fi
 
 	haproxy -c -f /opt/percona/haproxy-global.cfg -f "$path_to_haproxy_cfg/haproxy.cfg"
+}
+
+echo "${CLUSTER_TYPE}" >/tmp/cluster_type
+
+if [ "$1" = 'haproxy' ]; then
+	# set for crVersion >= 1.4.0; without it haproxy_add_mysql_nodes.sh writes the config
+	if [ -n "${HA_MAX_SLOTS}" ]; then
+		configure_slots
+	elif [ ! -f '/etc/haproxy/mysql/haproxy.cfg' ]; then
+		cp /opt/percona/haproxy.cfg /etc/haproxy/mysql
+	fi
 
 	custom_conf='/etc/haproxy-custom/haproxy.cfg'
 	if [ -f "$custom_conf" ]; then

@@ -25,9 +25,12 @@ MYSQL_CMDLINE="/usr/bin/timeout $TIMEOUT /usr/bin/mysql -BnN --connect-timeout=$
 CLUSTER_TYPE=${CLUSTER_TYPE:-$(/bin/cat /tmp/cluster_type)}
 IS_CLUSTERSET_REPLICA="$(/bin/cat /etc/haproxy/internal-config/is_clusterset_replica 2>/dev/null || echo 0)"
 
+# exists only with slots (crVersion >= 1.4.0)
+SLOTS_SOCK='/etc/haproxy/mysql/slots.sock'
+
 # a slot keeps its last address, which may belong to another cluster's pod by now
 check_hostname() {
-	if [[ -n $1 ]] && [[ $1 != "${HAPROXY_SERVER_NAME}" ]]; then
+	if [[ -S ${SLOTS_SOCK} ]] && [[ -n $1 ]] && [[ $1 != "${HAPROXY_SERVER_NAME}" ]]; then
 		log ERROR "${MYSQL_SERVER_IP}:${MYSQL_SERVER_PORT} for backend ${HAPROXY_PROXY_NAME} is NOT OK: it is $1, not ${HAPROXY_SERVER_NAME}"
 		exit 1
 	fi
@@ -36,16 +39,17 @@ check_hostname() {
 # clients of the old primary must reconnect, but only once there is a new one:
 # a primary that was just slow keeps its sessions
 close_old_primary_sessions() {
-	local sock='/etc/haproxy/mysql/slots.sock'
 	local cmd
 
+	[[ -S ${SLOTS_SOCK} ]] || return 0
+
 	# show stat: 1 proxy, 2 server, 5 current sessions, 18 status
-	echo 'show stat' | /usr/bin/socat -t 2 stdio "$sock" \
+	echo 'show stat' | /usr/bin/socat -t 2 stdio "$SLOTS_SOCK" \
 		| /usr/bin/awk -F, -v self="${HAPROXY_SERVER_NAME}" \
 			'$1 ~ /^mysql-(primary|x|admin)$/ && $2 != self && $2 != "BACKEND" && $5 > 0 && $18 ~ /^DOWN/ { print "shutdown sessions server " $1 "/" $2 }' \
 		| while read -r cmd; do
 			log INFO "${HAPROXY_SERVER_NAME} is the primary: ${cmd}"
-			echo "$cmd" | /usr/bin/socat -t 2 stdio "$sock"
+			echo "$cmd" | /usr/bin/socat -t 2 stdio "$SLOTS_SOCK"
 		done
 }
 

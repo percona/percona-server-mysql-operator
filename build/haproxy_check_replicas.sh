@@ -25,9 +25,12 @@ MYSQL_CMDLINE="/usr/bin/timeout $TIMEOUT /usr/bin/mysql -BnN --connect-timeout=$
 CLUSTER_TYPE=${CLUSTER_TYPE:-$(/bin/cat /tmp/cluster_type)}
 IS_CLUSTERSET_REPLICA="$(/bin/cat /etc/haproxy/internal-config/is_clusterset_replica 2>/dev/null || echo 0)"
 
+# exists only with slots (crVersion >= 1.4.0)
+SLOTS_SOCK='/etc/haproxy/mysql/slots.sock'
+
 # a slot keeps its last address, which may belong to another cluster's pod by now
 check_hostname() {
-	if [[ -n $1 ]] && [[ $1 != "${HAPROXY_SERVER_NAME}" ]]; then
+	if [[ -S ${SLOTS_SOCK} ]] && [[ -n $1 ]] && [[ $1 != "${HAPROXY_SERVER_NAME}" ]]; then
 		log ERROR "${MYSQL_SERVER_IP}:${MYSQL_SERVER_PORT} for backend ${HAPROXY_PROXY_NAME} is NOT OK: it is $1, not ${HAPROXY_SERVER_NAME}"
 		exit 1
 	fi

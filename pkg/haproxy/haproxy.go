@@ -418,9 +418,13 @@ func mysqlMonitContainer(cr *apiv1.PerconaServerMySQL) corev1.Container {
 	// the headless service lists every pod by name, ready or not: slots follow
 	// pods existing, and health checks decide whether they take traffic
 	peerService := mysql.ProxyServiceName(cr)
+	onChange := "haproxy_add_mysql_nodes.sh"
+	if cr.CompareVersion("1.4.0") >= 0 {
+		onChange = "haproxy_update_slots.sh"
+	}
 	args := []string{
 		"/opt/percona/peer-list",
-		"-on-change=/opt/percona/haproxy_add_mysql_nodes.sh",
+		"-on-change=/opt/percona/" + onChange,
 		"-service=$(MYSQL_SERVICE)",
 	}
 	if cr.CompareVersion("1.4.0") >= 0 {
