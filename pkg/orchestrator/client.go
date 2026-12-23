@@ -18,6 +18,7 @@ import (
 
 	"github.com/pkg/errors"
 	corev1 "k8s.io/api/core/v1"
+	utilexec "k8s.io/client-go/util/exec"
 
 	apiv1 "github.com/percona/percona-server-mysql-operator/api/v1"
 	"github.com/percona/percona-server-mysql-operator/pkg/clientcmd"
@@ -167,12 +168,30 @@ func exec(ctx context.Context, cliCmd clientcmd.Client, pod *corev1.Pod, endpoin
 	return nil
 }
 
+// curlConnectFailed is curl's exit code when it could not connect
+const curlConnectFailed = 7
+
+// notSent reports whether an exec error means that the request never reached
+// orchestrator. Any other error, e.g. a dropped stream, leaves that unknown.
+func notSent(err error) bool {
+	if errors.Is(err, ErrContainerNotFound) || strings.Contains(err.Error(), "unable to upgrade connection") {
+		return true
+	}
+	var exitErr utilexec.ExitError
+	return errors.As(err, &exitErr) && exitErr.ExitStatus() == curlConnectFailed
+}
+
 const RaftStateLeader = "Leader"
 
 func RaftState(ctx context.Context, cliCmd clientcmd.Client, pod *corev1.Pod) (string, error) {
 	var res, errb bytes.Buffer
 	if err := exec(ctx, cliCmd, pod, "api/raft-state", &res, &errb); err != nil {
 		return "", err
+	}
+
+	// orchestrator turns bad credentials away in plain text, not JSON
+	if strings.TrimSpace(res.String()) == "Not Authorized" {
+		return "", ErrUnauthorized
 	}
 
 	var state string
@@ -336,6 +355,13 @@ func EnsureNodeIsPrimary(ctx context.Context, cliCmd clientcmd.Client, pod *core
 		return nil
 	}
 
+	// orchestrator doesn't stop a second takeover from racing one that went
+	// unanswered, and either's end would end the downtime for both. The first
+	// is over once the primary changes or the downtime expires
+	if primary.IsDowntimed && primary.DowntimeReason == DowntimeReasonSwitchover {
+		return errors.Errorf("an earlier switchover from %s may still be running", primary.Alias)
+	}
+
 	// Graceful takeover sets the primary read-only while the candidate catches
 	// up. With RecoverNonWriteableMaster enabled, orchestrator treats that as a
 	// problem and makes it writable again, so downtime the primary to keep
@@ -344,7 +370,15 @@ func EnsureNodeIsPrimary(ctx context.Context, cliCmd clientcmd.Client, pod *core
 		DowntimeOwner, DowntimeReasonSwitchover, SwitchoverDowntime(catchUp)); err != nil {
 		return errors.Wrapf(err, "begin downtime on %s", primary.Key.Hostname)
 	}
+	// Without orchestrator's answer the takeover may still be running, e.g.
+	// when a raft follower's proxy to the leader timed out. Ending the
+	// downtime then would let the frozen primary be made writable mid-takeover,
+	// so leave it to expire on its own.
+	mayBeRunning := true
 	defer func() {
+		if mayBeRunning {
+			return
+		}
 		endErr := EndDowntime(ctx, cliCmd, pod, primary.Key.Hostname, int(primary.Key.Port))
 		if endErr != nil && err == nil {
 			err = errors.Wrapf(endErr, "end downtime on %s", primary.Key.Hostname)
@@ -356,6 +390,7 @@ func EnsureNodeIsPrimary(ctx context.Context, cliCmd clientcmd.Client, pod *core
 	var res, errb bytes.Buffer
 	err = exec(ctx, cliCmd, pod, url, &res, &errb)
 	if err != nil {
+		mayBeRunning = !notSent(err)
 		return err
 	}
 
@@ -365,6 +400,7 @@ func EnsureNodeIsPrimary(ctx context.Context, cliCmd clientcmd.Client, pod *core
 	if err := unmarshalOrcResponse(body, orcResp); err != nil {
 		return err
 	}
+	mayBeRunning = false
 
 	return orcResp.Error()
 }
