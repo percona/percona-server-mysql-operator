@@ -1907,7 +1907,8 @@ var errNoBootstrappedMySQL = errors.New("no bootstrapped mysql pod")
 
 // discoverAnyInstance makes sure orchestrator knows at least one instance.
 // pods are discovered by their own address, not the service: orchestrator
-// pins the service name to the pod that answered first and fails while it's gone
+// caches the pod behind the service name for an hour and keeps dialing it,
+// even while that pod is down and others are up
 func (r *PerconaServerMySQLReconciler) discoverAnyInstance(
 	ctx context.Context,
 	cr *apiv1.PerconaServerMySQL,
