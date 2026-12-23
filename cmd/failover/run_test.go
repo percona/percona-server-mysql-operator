@@ -730,6 +730,63 @@ func TestRun(t *testing.T) {
 		assert.Equal(t, flushed, string(three))
 	})
 
+	t.Run("a retry with no record counts the dropped orphan in the recorded end", func(t *testing.T) {
+		j := newJobFixture(t)
+		b := realBinlogs[1]
+		content := b.read(t)[:b.stopAt]
+		gtidEnd := eventEnd(content, b.largeTxAt)
+		j.useRealBinlog(t, content, gtidEnd)
+
+		require.NoError(t, run(t.Context(), j.cfg))
+		require.NoError(t, os.Remove(j.statePath()))
+
+		writeFile(t, j.relay.dir, "relay-bin.000003", []byte(magic+relayRotate("relay-bin.000004")))
+		writeFile(t, j.relay.dir, "relay-bin.000004", []byte(magic))
+		writeIndex(t, j.relay.index, "./relay-bin.000001", "./relay-bin.000002", "./relay-bin.000003", "./relay-bin.000004")
+
+		require.NoError(t, run(t.Context(), j.cfg))
+
+		assert.Equal(t, sourceCoord{File: "binlog.000004", Pos: uint64(b.stopAt)}, j.state(t).End)
+	})
+
+	t.Run("a relay tail that cannot be read keeps an orphaned head out", func(t *testing.T) {
+		j := newJobFixture(t)
+		b := realBinlogs[1]
+		content := b.read(t)
+		gtidEnd := eventEnd(content, b.largeTxAt)
+		j.useRealBinlog(t, content, gtidEnd)
+		j.fake.positions.RelayLog = "relay-bin.000099"
+		before, err := os.ReadFile(j.relay.target)
+		require.NoError(t, err)
+
+		err = run(t.Context(), j.cfg)
+
+		require.ErrorIs(t, err, errOrphanTail)
+		after, err := os.ReadFile(j.relay.target)
+		require.NoError(t, err)
+		assert.Equal(t, before, after, "the rest of a transaction whose start may be lost must not be spliced alone")
+	})
+
+	t.Run("a retry waits for what the recorded splice relayed", func(t *testing.T) {
+		j := newJobFixture(t)
+		b := realBinlogs[1]
+		content := b.read(t)
+		gtidEnd := eventEnd(content, b.largeTxAt)
+		j.useRealBinlog(t, content, gtidEnd)
+		require.NoError(t, run(t.Context(), j.cfg))
+		recorded := j.state(t).GTIDs
+		require.NotEmpty(t, recorded)
+
+		j.fake.gtidAhead = recorded
+		ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+		defer cancel()
+
+		err := run(ctx, j.cfg)
+
+		require.ErrorIs(t, err, errRelayApplyTimeout, "the candidate has not executed the earlier splice yet")
+		assert.Contains(t, jobLog(t, j.cfg.logDir), "Resuming after the splice of an earlier attempt")
+	})
+
 	// the receiver stays in binlog.000004 while the relay logs end with a
 	// transaction from binlog.000005, so its position says nothing about that one
 	t.Run("a retry with no record after a splice into the next source log", func(t *testing.T) {

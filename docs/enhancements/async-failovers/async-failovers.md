@@ -168,7 +168,7 @@ Orchestrator performs the following during a graceful switchover:
 2. Wait for replica to catch up
 3. Promote
 
-Orchestrator's `ReasonableMaintenanceReplicationLagSeconds` controls both sides of step 2. Orchestrator refuses the takeover before step 1 if the candidate lags more than this, and it waits at most this long in step 2. So the value bounds how long a switchover can block writes, and nobody has to guess the catch-up time. A lagging candidate fails the takeover without freezing anything, and the operator retries it on the next reconcile. From `crVersion` 1.3.0 on, the operator sets it to twice `ReasonableReplicationLagSeconds` (default `60`, so `120`). That's the same ratio as orchestrator's own defaults. Users can override either key in `spec.orchestrator.configuration`, and the derived value follows a user's `ReasonableReplicationLagSeconds`. Older `crVersion`s keep the `300` baked into the image. Before starting a switchover, the operator downtimes the old primary in orchestrator for twice that bound and ends the downtime once the switchover returns. The downtime protects step 1. While the old primary is read-only, orchestrator's own analysis reports it as a read-only master, and with `RecoverNonWriteableMaster: true` it would set `read_only=false` again within a second. It can do that because the takeover doesn't register its recovery until after the wait. Orchestrator skips recovering a downtimed instance, and the takeover itself ignores the downtime. The downtime also expires on its own, so an operator that dies mid-switchover can't leave an instance that orchestrator refuses to recover.
+Orchestrator's `ReasonableMaintenanceReplicationLagSeconds` controls both sides of step 2. Orchestrator refuses the takeover before step 1 if the candidate lags more than this, and it waits at most this long in step 2. So the value bounds how long a switchover can block writes, and nobody has to guess the catch-up time. A lagging candidate fails the takeover without freezing anything, and the operator retries it on the next reconcile. From `crVersion` 1.3.0 on, the operator sets it to twice `ReasonableReplicationLagSeconds` (default `60`, so `120`). That's the same ratio as orchestrator's own defaults. Users can override either key in `spec.orchestrator.configuration`, and the derived value follows a user's `ReasonableReplicationLagSeconds`. Older `crVersion`s keep the `300` baked into the image. Before starting a switchover, the operator downtimes the old primary in orchestrator for twice that bound and ends the downtime once the switchover returns. The downtime protects step 1. While the old primary is read-only, orchestrator's own analysis reports it as a read-only master, and with `RecoverNonWriteableMaster: true` it would set `read_only=false` again within a second. It can do that because the takeover doesn't register its recovery until after the wait. Orchestrator skips recovering a downtimed instance, and the takeover itself ignores the downtime. The downtime also expires on its own, so an operator that dies mid-switchover can't leave an instance that orchestrator refuses to recover. If the takeover's answer is lost, it may still be running, so the operator keeps the downtime and doesn't send another takeover until the primary changes or the downtime expires.
 
 ## Overseeing the recovery via Operator
 
@@ -187,6 +187,7 @@ A failover that aborts leaves every pod read-only, and so does one that is still
 | `False` | `Recovering` | A failover is within its timeout, see `FailoverInProgress`. |
 | `False` | `FailoverAborted` | The hook timed the failover and its timeout, plus the time its last attempt may still take, has passed under the `Abort` policy. It stays until a primary is writable again or a new failover is timed. A reconcile that can't read the hook's timing or the primary keeps it, since the mark it was judged by may be gone, for example after a leader change. The message points at the cluster's events and at the `percona.com/force-promote-with-possible-data-loss` annotation. |
 | `False` | `NoWritablePrimary` | No writable primary and nothing timing a failover: orchestrator has yet to run the hook, or runs one that doesn't wait (no backups, a failure that promotes nothing). |
+| `False` | `AutoRecoveryDisabled` | No writable primary and `spec.mysql.autoRecovery` is off, so orchestrator doesn't try a failover at all. The operator doesn't read the hook's timing then: nothing starts the hook for a dead primary, and it skips planned takeovers. It replaces an earlier `FailoverAborted`. The message points at the `percona.com/force-promote-with-possible-data-loss` annotation. |
 | `False` | `FailoverUnknown` | No writable primary, and the operator can't read the hook's timing, see `FailoverInProgress`. An earlier `FailoverAborted` is kept instead. |
 | `Unknown` | `OrchestratorUnavailable` | No orchestrator pod is ready, or orchestrator can't resolve the cluster or its primary. |
 
@@ -261,7 +262,7 @@ The operator derives these orchestrator settings from the block, and it ignores 
 |---|---|
 | `PreFailoverProcesses` | `timeout`, `onTimeout` (passed to `orc-handler failover`) |
 | `RecoveryPeriodBlockSeconds` | `timeout` + 1h |
-| `UnseenInstanceForgetHours` | ceil(`timeout` + 1h) |
+| `UnseenInstanceForgetHours` | ceil(`timeout` + 1h), or a year with [`autoRecovery` off](#disabling-automated-failover-specmysqlautorecovery) |
 
 The post hooks and orchestrator's own promotion gates (`FailMasterPromotionOnLagMinutes`, `DelayMasterPromotionIfSQLThreadNotUpToDate`) are also closed to overrides from 1.3.0 on. See [forced orchestrator settings](#forced-orchestrator-settings).
 
@@ -287,11 +288,21 @@ The pre hook is the only thing that decides whether the candidate is safe to pro
 |---|---|---|
 | `FailMasterPromotionOnLagMinutes` | `0` | `ReplicationLagQuery` reads `sys_operator.heartbeat`, whose newest row came from the dead primary. The "lag" it measures is really the wall-clock time since the failure, and it grows with the hook's own runtime. Any non-zero value vetoes failovers. The orchestrator image sets it to `10`, so a hook running longer than 10 minutes would always be vetoed without this. |
 | `DelayMasterPromotionIfSQLThreadNotUpToDate` | `false` | Keeps orchestrator from adding its own apply gate on top of the hook, which has already waited for the applier to work through the spliced events. `FailMasterPromotionIfSQLThreadNotUpToDate` stays `false` for the same reason. It was already reserved before 1.3.0. |
-| `UnseenInstanceForgetHours` | ceil(`timeout` + 1h) | Orchestrator forgets an instance it hasn't seen for this long, and the dead primary is exactly such an instance. Once its row is gone, there's no `DeadMaster` analysis left to retry the hook for, and no primary for a forced takeover to demote. So it has to outlast the failover timeout. |
+| `UnseenInstanceForgetHours` | ceil(`timeout` + 1h), or `8760` with `autoRecovery` off | Orchestrator forgets an instance it hasn't seen for this long, and the dead primary is exactly such an instance. Once its row is gone, there's no `DeadMaster` analysis left to retry the hook for, and no primary for a forced takeover to demote. So it has to outlast the failover timeout. |
 | `RecoveryPeriodBlockSeconds` | `timeout` + 1h | Orchestrator measures this from the start of a recovery. A shorter value would let it register a second recovery of the same failure while the hook is still working on the first. `finish` acknowledges the recovery when it's over, which ends the block early, so a promoted cluster isn't left unrecoverable for this long. |
 | `PreFailoverProcesses`, `PostFailoverProcesses`, `PostUnsuccessfulFailoverProcesses` | the `orc-handler` hooks | The mechanism itself. |
 
-With the default `1h` timeout, the shipped `build/orchestrator.conf.json` already carries the derived values (`RecoveryPeriodBlockSeconds: 7200`, `UnseenInstanceForgetHours: 2`).
+With the default `1h` timeout and `autoRecovery` on, the shipped `build/orchestrator.conf.json` already carries the derived values (`RecoveryPeriodBlockSeconds: 7200`, `UnseenInstanceForgetHours: 2`).
+
+### Disabling automated failover (`spec.mysql.autoRecovery`)
+
+From `crVersion` 1.4.0 on, `spec.mysql.autoRecovery: false` (or leaving it out) stops orchestrator from failing over on its own. The operator renders `RecoverMasterClusterFilters` and `RecoverIntermediateMasterClusterFilters` as `[]` and ignores any user override of them while `autoRecovery` is off. With `autoRecovery: true` they aren't rendered, so the baked `[".*"]` applies and they stay user-tunable.
+
+Orchestrator checks the filters only for recoveries it starts itself. Graceful switchovers and forced takeovers bypass them, so the `percona.com/force-promote-with-possible-data-loss` annotation still promotes a replica. `RecoverNonWriteableMaster` isn't gated by the filters either, so a primary that restarts still gets its read-only cleared. When the primary is dead, `PrimaryWritable` is `False` with reason `AutoRecoveryDisabled`.
+
+A dead primary then waits for a manual takeover for as long as that takes, so the operator sets `UnseenInstanceForgetHours` to a year (`8760`). With the value derived from `timeout`, orchestrator would forget the primary after 2 hours by default, and the annotation would be refused because there's no known primary to demote.
+
+Failing the pre-failover hook would also stop a failover, but orchestrator then abandons the recovery and blocks retries for `RecoveryPeriodBlockSeconds`, leaving every pod read-only. The filters stop the recovery before it's registered.
 
 ### Hook deadline (`hookTimeout`)
 

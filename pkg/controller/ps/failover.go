@@ -36,6 +36,7 @@ const (
 	reasonRecovering              = "Recovering"
 	reasonFailoverAborted         = "FailoverAborted"
 	reasonFailoverUnknown         = "FailoverUnknown"
+	reasonAutoRecoveryDisabled    = "AutoRecoveryDisabled"
 )
 
 // reconcileAsyncFailover clears stale recoveries and serves the break-glass
@@ -113,7 +114,9 @@ func (r *PerconaServerMySQLReconciler) observeFailover(ctx context.Context, cr *
 	}
 
 	obs.primary = primary
-	if cr.CompareVersion("1.4.0") >= 0 && primary.Alias != "" && !hasWritablePrimary(primary) && !isSwitchover(primary) {
+	obs.autoRecoveryOff = orchestrator.AutoRecoveryOff(cr)
+	if cr.CompareVersion("1.4.0") >= 0 && !obs.autoRecoveryOff && primary.Alias != "" &&
+		!hasWritablePrimary(primary) && !isSwitchover(primary) {
 		obs.failover, obs.seenKnown = r.failoverOf(ctx, cr, primary.Key.Hostname)
 	}
 
@@ -123,6 +126,41 @@ func (r *PerconaServerMySQLReconciler) observeFailover(ctx context.Context, cr *
 // hasWritablePrimary reports whether the cluster can take writes right now.
 func hasWritablePrimary(primary *orchestrator.Instance) bool {
 	return !primary.ReadOnly && primary.IsLastCheckValid
+}
+
+// primaryNeedsWriteable reports whether the operator has to clear a live
+// primary's read-only itself. Orchestrator's RecoverNonWriteableMaster does it
+// for a primary with replicas, whatever the recovery filters say, but not for a
+// single pod. A primary downtimed for a takeover must stay read-only; other
+// downtimes, such as a backup's, don't matter.
+func primaryNeedsWriteable(cr *apiv1.PerconaServerMySQL, primary *orchestrator.Instance) bool {
+	if !primary.ReadOnly || !primary.IsLastCheckValid || inTakeover(primary) {
+		return false
+	}
+
+	return cr.MySQLSpec().Size == 1
+}
+
+func inTakeover(primary *orchestrator.Instance) bool {
+	if !primary.IsDowntimed {
+		return false
+	}
+
+	return primary.DowntimeReason == orchestrator.DowntimeReasonSwitchover ||
+		primary.DowntimeReason == orchestrator.DowntimeReasonForcePromote
+}
+
+// stillPrimary reports whether instances, read after primary, still have it as
+// the writable primary. A takeover that ran in between gives it a new source, or
+// leaves it out because the cluster was renamed. A failover can leave the dead
+// primary in place, but not writable.
+func stillPrimary(primary *orchestrator.Instance, instances []*orchestrator.Instance) bool {
+	for _, instance := range instances {
+		if instance.Key == primary.Key {
+			return instance.MasterKey == primary.MasterKey && hasWritablePrimary(instance) && !inTakeover(instance)
+		}
+	}
+	return false
 }
 
 func isSwitchover(primary *orchestrator.Instance) bool {
@@ -139,6 +177,9 @@ type failoverObservation struct {
 	failover orchestrator.Failover
 	// seenKnown is false when the hook's timing could not be read.
 	seenKnown bool
+	// autoRecoveryOff means orchestrator starts no failover, so the hook
+	// times none and is not asked
+	autoRecoveryOff bool
 }
 
 // failoverOf returns what the hook reports about the failover of source. Only
@@ -146,21 +187,9 @@ type failoverObservation struct {
 func (r *PerconaServerMySQLReconciler) failoverOf(ctx context.Context, cr *apiv1.PerconaServerMySQL, source string) (orchestrator.Failover, bool) {
 	log := logf.FromContext(ctx).WithName("failoverOf")
 
-	pods, err := k8s.PodsByLabels(ctx, r.Client, orchestrator.MatchLabels(cr), cr.Namespace)
+	leader, err := getOrcLeaderPod(ctx, r.Client, r.ClientCmd, cr)
 	if err != nil {
-		log.V(1).Info("Could not list the orchestrator pods", "error", err.Error())
-		return orchestrator.Failover{}, false
-	}
-
-	// a pod on a lost node stays Running for minutes, and each exec into it
-	// would wait for its timeout
-	pods = slices.DeleteFunc(pods, func(pod corev1.Pod) bool {
-		return !k8s.IsPodReady(pod) || pod.DeletionTimestamp != nil
-	})
-
-	leader, err := orchestratorRaftLeader(ctx, r.ClientCmd, pods)
-	if err != nil || leader == nil {
-		log.V(1).Info("Could not find the orchestrator raft leader", "error", err)
+		log.V(1).Info("Could not find the orchestrator raft leader", "error", err.Error())
 		return orchestrator.Failover{}, false
 	}
 
@@ -331,6 +360,16 @@ func setFailoverConditions(conds *[]metav1.Condition, generation int64, obs fail
 	}
 
 	writable.Status = metav1.ConditionFalse
+
+	if obs.autoRecoveryOff {
+		writable.Reason = reasonAutoRecoveryDisabled
+		writable.Message = "The cluster has no writable primary and spec.mysql.autoRecovery is off, so" +
+			" orchestrator does not fail over. Annotating the cluster with " +
+			naming.AnnotationForcePromote.String() + " promotes a replica."
+		meta.SetStatusCondition(conds, writable)
+		meta.RemoveStatusCondition(conds, apiv1.ConditionFailoverInProgress)
+		return
+	}
 
 	if !obs.seenKnown {
 		if aborted {
@@ -567,9 +606,19 @@ func forcePromoteCandidate(instances []*orchestrator.Instance, value string) (st
 		return "", errors.Errorf("%s is not an instance of this cluster, refusing to promote it", value)
 	}
 
-	candidate, ok := orchestrator.BestCandidate(instances)
-	if !ok {
+	replicas := make([]*orchestrator.Instance, 0, len(instances))
+	for _, instance := range instances {
+		if instance.MasterKey.Hostname != "" {
+			replicas = append(replicas, instance)
+		}
+	}
+	if len(replicas) == 0 {
 		return "", errors.New("the cluster has no replica to promote")
+	}
+
+	candidate, err := orchestrator.MostUpToDate(replicas)
+	if err != nil {
+		return "", errors.Wrap(err, "rank replicas")
 	}
 
 	return candidate.Hostname, nil

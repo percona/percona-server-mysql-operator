@@ -92,13 +92,17 @@ func (r *PerconaServerMySQLReconciler) smartUpdate(ctx context.Context, sts *app
 			log.Info("Can't start/continue 'SmartUpdate': no ready pod to identify the primary")
 			return nil
 		}
+		if errors.Is(err, orchestrator.ErrSplitTopology) {
+			log.Info("Can't start/continue 'SmartUpdate': waiting for split topology recovery")
+			return nil
+		}
 		if err != nil {
 			return errors.Wrap(err, "get primary pod")
 		}
 		log.Info("MySQL primary pod that will be updated last", "pod", last.Name)
 	case naming.ComponentOrchestrator:
 		last, err = orchestratorRaftLeader(ctx, r.ClientCmd, pods.Items)
-		if err != nil {
+		if err != nil && !errors.Is(err, orchestrator.ErrUnauthorized) {
 			return errors.Wrap(err, "get raft leader")
 		}
 		if last == nil {
@@ -162,9 +166,11 @@ func orchestratorRaftLeader(ctx context.Context, cliCmd clientcmd.Client, pods [
 	log := logf.FromContext(ctx).WithName("SmartUpdate").WithName("orchestratorRaftLeader")
 
 	var leader *corev1.Pod
+	unauthorized := false
 	for _, pod := range pods {
 		state, err := orchestrator.RaftState(ctx, cliCmd, &pod)
 		if err != nil {
+			unauthorized = unauthorized || errors.Is(err, orchestrator.ErrUnauthorized)
 			log.V(1).Info("Failed to get Raft state", "pod", pod.Name, "error", err.Error())
 			continue
 		}
@@ -175,6 +181,9 @@ func orchestratorRaftLeader(ctx context.Context, cliCmd clientcmd.Client, pods [
 			return nil, errors.Errorf("multiple pods report being the Raft leader: %s and %s", leader.Name, pod.Name)
 		}
 		leader = &pod
+	}
+	if leader == nil && unauthorized {
+		return nil, orchestrator.ErrUnauthorized
 	}
 
 	return leader, nil
@@ -347,9 +356,9 @@ func (r *PerconaServerMySQLReconciler) switchOverAsync(
 	cr *apiv1.PerconaServerMySQL,
 	target *corev1.Pod,
 ) error {
-	orcPod, err := getReadyOrcPod(ctx, r.Client, cr)
+	orcPod, err := getOrcLeaderPod(ctx, r.Client, r.ClientCmd, cr)
 	if err != nil {
-		return errors.Wrap(err, "get ready orchestrator pod")
+		return errors.Wrap(err, "get orchestrator raft leader")
 	}
 
 	cluster, err := orchestrator.ResolveCluster(ctx, r.ClientCmd, orcPod, cr.ClusterHint())
@@ -373,6 +382,9 @@ func (r *PerconaServerMySQLReconciler) switchOverAsync(
 		}
 	}()
 
+	// A recovery left active blocks the takeover. reconcileAsyncFailover
+	// would acknowledge it, but it runs after smartUpdate.
+	r.reconcileStaleRecoveries(ctx, cr, orcPod)
 	err = orchestrator.EnsureNodeIsPrimary(ctx, r.ClientCmd, orcPod, cluster, target.GetName(), mysql.DefaultPort, catchUp)
 	if err != nil {
 		return errors.Wrap(err, "ensure node is primary")

@@ -1951,6 +1951,19 @@ get_primary_from_label() {
 	kubectl -n "${NAMESPACE}" get pods -l mysql.percona.com/primary=true -ojsonpath="{.items[0].metadata.name}"
 }
 
+# check_primary_label fails unless the expected pod is the only one with the
+# primary label; get_primary_from_label can't see a second one
+check_primary_label() {
+	local expected=$1
+	local labeled
+
+	labeled=$(kubectl -n "${NAMESPACE}" get pods -l mysql.percona.com/primary=true -o jsonpath='{.items[*].metadata.name}')
+	if [[ ${labeled} != "${expected}" ]]; then
+		echo "primary label is on '${labeled}', expected only ${expected}"
+		return 1
+	fi
+}
+
 # wait_for_primary waits until the primary label sits on the expected pod, or on
 # any pod other than the one named when the expectation is "changed".
 wait_for_primary() {
@@ -3155,18 +3168,29 @@ run_s3_command() {
 		aws_args+=(--endpoint-url "$endpoint")
 	fi
 
-	local output=$(
-		kubectl run -n "${NAMESPACE}" -i --rm "aws-cli-$(date +%s%N)" \
-			--image=perconalab/awscli \
-			--restart=Never \
-			--env="AWS_ACCESS_KEY_ID=${accessKey}" \
-			--env="AWS_SECRET_ACCESS_KEY=${secretKey}" \
-			--env="AWS_DEFAULT_REGION=${region}" \
-			--env="PYTHONWARNINGS=ignore" \
-			-- \
-			aws --no-verify-ssl "${aws_args[@]}" "$@" \
-			2>/dev/null | grep -v '^pod '
-	)
+	# "kubectl run -i" loses the output when the command exits before kubectl
+	# attaches, so wait for the pod to finish and read its logs instead.
+	local pod="aws-cli-$(date +%s%N)"
+	kubectl run -n "${NAMESPACE}" "${pod}" \
+		--image=perconalab/awscli \
+		--restart=Never \
+		--env="AWS_ACCESS_KEY_ID=${accessKey}" \
+		--env="AWS_SECRET_ACCESS_KEY=${secretKey}" \
+		--env="AWS_DEFAULT_REGION=${region}" \
+		--env="PYTHONWARNINGS=ignore" \
+		--command -- \
+		sh -c '"$@" 2>/dev/null' sh aws --no-verify-ssl "${aws_args[@]}" "$@" \
+		>/dev/null
+
+	local phase i
+	for i in $(seq 1 120); do
+		phase=$(kubectl -n "${NAMESPACE}" get pod "${pod}" -o jsonpath='{.status.phase}' 2>/dev/null)
+		[[ ${phase} == "Succeeded" || ${phase} == "Failed" ]] && break
+		sleep 1
+	done
+
+	local output=$(kubectl -n "${NAMESPACE}" logs "${pod}" 2>/dev/null)
+	kubectl -n "${NAMESPACE}" delete pod "${pod}" --wait=false >/dev/null 2>&1
 	set -x
 
 	echo "$output"
@@ -3196,9 +3220,7 @@ binlog_server_s3_url() {
 }
 
 # Prints binary log names from the binlog server index, one per line.
-# Binary log names in the index are unique, so duplicates are dropped:
-# "kubectl run -i" may print the output twice when it can't attach to the pod
-# and falls back to streaming its logs.
+# Binary log names in the index are unique, so duplicates are dropped.
 get_binlog_server_index() {
 	local cluster=$1
 

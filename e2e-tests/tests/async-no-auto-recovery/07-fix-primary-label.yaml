@@ -1,0 +1,31 @@
+apiVersion: kuttl.dev/v1beta1
+kind: TestStep
+timeout: 300
+commands:
+  - script: |-
+      set -o errexit
+      set -o xtrace
+
+      source ../../functions
+
+      cluster=$(get_cluster_name)
+      wait_cluster_consistency_async "${cluster}" 3 3
+
+      primary=$(get_primary_from_label)
+      replica=$(get_mysql_pods | grep -vx "${primary}" | head -n1)
+
+      # a post-failover hook that fails half-way leaves the label on the old
+      # primary, or on no pod at all; the operator moves it back to the
+      # writable primary on its own
+      kubectl -n "${NAMESPACE}" label pod "${replica}" mysql.percona.com/primary=true --overwrite
+      kubectl -n "${NAMESPACE}" label pod "${primary}" mysql.percona.com/primary-
+
+      retry=0
+      until check_primary_label "${primary}"; do
+          if [[ ${retry} -ge 24 ]]; then
+              exit 1
+          fi
+          sleep 5
+          retry=$((retry + 1))
+      done
+    timeout: 300
