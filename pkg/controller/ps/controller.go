@@ -1311,7 +1311,19 @@ func (r *PerconaServerMySQLReconciler) reconcileDatabase(ctx context.Context, cr
 		return errors.Wrap(err, "reconcile MySQL auto-config")
 	}
 
-	component := mysql.Component(*cr)
+	stsCR := cr
+	if cr.AppliedIsAsync() && cr.OrchestratorEnabled() {
+		replicas, err := r.safeMySQLReplicas(ctx, cr, mysql.Name(cr))
+		if err != nil {
+			return errors.Wrap(err, "mysql replicas")
+		}
+		if replicas != cr.MySQLSpec().Size {
+			stsCR = cr.DeepCopy()
+			stsCR.Spec.MySQL.Size = replicas
+		}
+	}
+	component := mysql.Component(*stsCR)
+
 	ensured, err := k8s.EnsureComponent(ctx, r.Client, &component)
 	if err != nil {
 		return errors.Wrap(err, "ensure component")

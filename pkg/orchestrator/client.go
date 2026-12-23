@@ -105,6 +105,24 @@ type Instance struct {
 	// ServerUUID tells a replica's errant transactions from those it replicated
 	ServerUUID            string        `json:"ServerUUID"`
 	ReplicationLagSeconds sql.NullInt64 `json:"ReplicationLagSeconds"`
+
+	// orchestrator's own spelling
+	ReplicationIOThreadRunning  bool `json:"ReplicationIOThreadRuning"`
+	ReplicationSQLThreadRunning bool `json:"ReplicationSQLThreadRuning"`
+}
+
+func (i *Instance) SwitchoverUnfitReason(maxLag time.Duration) string {
+	switch {
+	case !i.IsLastCheckValid:
+		return "orchestrator cannot reach it"
+	case !i.ReplicationIOThreadRunning || !i.ReplicationSQLThreadRunning:
+		return "replication is not running"
+	case !i.ReplicationLagSeconds.Valid:
+		return "replication lag is unknown"
+	case time.Duration(i.ReplicationLagSeconds.Int64)*time.Second > maxLag:
+		return fmt.Sprintf("replication lag %ds exceeds %s", i.ReplicationLagSeconds.Int64, maxLag)
+	}
+	return ""
 }
 
 const (
@@ -132,6 +150,7 @@ func IsPlannedTakeover(command string) bool {
 
 var (
 	ErrEmptyResponse          = errors.New("empty response")
+	ErrSwitchoverInProgress   = errors.New("an earlier switchover is unresolved")
 	ErrUnableToGetClusterName = errors.New("unable to determine cluster name")
 	ErrUnauthorized           = errors.New("unauthorized")
 	ErrBadConn                = errors.New("bad connection")
@@ -354,12 +373,10 @@ func EnsureNodeIsPrimary(ctx context.Context, cliCmd clientcmd.Client, pod *core
 	if primary.Alias == host {
 		return nil
 	}
-
-	// orchestrator doesn't stop a second takeover from racing one that went
-	// unanswered, and either's end would end the downtime for both. The first
-	// is over once the primary changes or the downtime expires
+	// An unanswered takeover may still be promoting. Its downtime is the only
+	// sign of it, so we neither start another takeover nor touch read_only.
 	if primary.IsDowntimed && primary.DowntimeReason == DowntimeReasonSwitchover {
-		return errors.Errorf("an earlier switchover from %s may still be running", primary.Alias)
+		return errors.Wrapf(ErrSwitchoverInProgress, "%s is downtimed for a switchover", primary.Alias)
 	}
 
 	// Graceful takeover sets the primary read-only while the candidate catches
@@ -394,15 +411,13 @@ func EnsureNodeIsPrimary(ctx context.Context, cliCmd clientcmd.Client, pod *core
 		return err
 	}
 
-	body := res.Bytes()
-
 	orcResp := new(orcResponse)
-	if err := unmarshalOrcResponse(body, orcResp); err != nil {
+	if err := unmarshalOrcResponse(res.Bytes(), orcResp); err != nil {
 		return err
 	}
 	mayBeRunning = false
 
-	return orcResp.Error()
+	return errors.Wrap(orcResp.Error(), "graceful takeover")
 }
 
 func Discover(ctx context.Context, cliCmd clientcmd.Client, pod *corev1.Pod, host string, port int) error {
