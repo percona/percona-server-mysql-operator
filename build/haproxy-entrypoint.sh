@@ -124,7 +124,7 @@ emit_backend() {
 	for i in $(seq 0 $((MAX_SLOTS - 1))); do
 		server="${CLUSTER_NAME}-mysql-${i}"
 		disabled=' disabled'
-		if [ -f "$path_to_slots" ] && grep -qx "$i" "$path_to_slots"; then
+		if [ -n "$INIT_STATE" ] && [ -f "$path_to_slots" ] && grep -qx "$i" "$path_to_slots"; then
 			disabled=''
 		fi
 		echo "  server ${server} ${server}.${fqdn_suffix}:${port}${disabled}${tcp_ut}${tracked:+ track ${tracked}/${server}}"
@@ -152,6 +152,11 @@ configure_slots() {
 	fi
 
 	haproxy -c -f /opt/percona/haproxy-global.cfg -f "$path_to_haproxy_cfg/haproxy.cfg"
+
+	# without init-state the slots start disabled even after a restart, so enable them again
+	if [ -z "$INIT_STATE" ] && [ -f "$path_to_slots" ]; then
+		sed "s/^/${CLUSTER_NAME}-mysql-/" "$path_to_slots" | /opt/percona/haproxy_update_slots.sh &
+	fi
 }
 
 echo "${CLUSTER_TYPE}" >/tmp/cluster_type

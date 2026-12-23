@@ -129,7 +129,7 @@ main() {
 	update_haproxy_cfg
 
 	# try every slot, then fail so peer-list restarts and retries the whole set
-	local be server state failed=0
+	local be server state cmd failed=0
 	for be in $BACKENDS; do
 		for i in $(seq 0 $((MAX_SLOTS - 1))); do
 			server="${be}/${CLUSTER_NAME}-mysql-${i}"
@@ -137,8 +137,13 @@ main() {
 
 			if [ -n "${present[$i]}" ]; then
 				[ "$state" != ready ] || continue
-				# init-state down keeps it out of rotation until a check passes
-				haproxy_socket_cmd "set server ${server} state ready" || failed=1
+				cmd="set server ${server} state ready"
+				# haproxy < 3.1 has no init-state, so keep it out of rotation until a check passes.
+				# the other backends track mysql-primary
+				if [[ $be == mysql-primary || $be == mysql-replicas ]]; then
+					cmd+="; set server ${server} health down"
+				fi
+				haproxy_socket_cmd "$cmd" || failed=1
 			elif [ "$state" != maint ]; then
 				haproxy_socket_cmd "set server ${server} state maint" || failed=1
 				haproxy_socket_cmd "shutdown sessions server ${server}" || failed=1
