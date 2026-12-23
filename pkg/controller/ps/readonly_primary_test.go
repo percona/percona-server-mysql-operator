@@ -94,6 +94,38 @@ func TestPrimaryWriteableWithDeadReplicas(t *testing.T) {
 			},
 			err: "primary cluster1-mysql-0 replicates from " + replica,
 		},
+		"primary downtimed for a switchover": {
+			size: 2,
+			primary: func(p *orchestrator.Instance) {
+				p.IsDowntimed = true
+				p.DowntimeReason = orchestrator.DowntimeReasonSwitchover
+			},
+			instances: func(p *orchestrator.Instance) []*orchestrator.Instance {
+				return []*orchestrator.Instance{p, deadReplica("cluster1-mysql-1", replica)}
+			},
+			err: "primary cluster1-mysql-0 is downtimed for a takeover: graceful-switchover",
+		},
+		"primary downtimed for a force promote": {
+			size: 2,
+			primary: func(p *orchestrator.Instance) {
+				p.IsDowntimed = true
+				p.DowntimeReason = orchestrator.DowntimeReasonForcePromote
+			},
+			instances: func(p *orchestrator.Instance) []*orchestrator.Instance {
+				return []*orchestrator.Instance{p, deadReplica("cluster1-mysql-1", replica)}
+			},
+			err: "primary cluster1-mysql-0 is downtimed for a takeover: force-promote",
+		},
+		"primary downtimed for something else": {
+			size: 2,
+			primary: func(p *orchestrator.Instance) {
+				p.IsDowntimed = true
+				p.DowntimeReason = "backup"
+			},
+			instances: func(p *orchestrator.Instance) []*orchestrator.Instance {
+				return []*orchestrator.Instance{p, deadReplica("cluster1-mysql-1", replica)}
+			},
+		},
 		"active recovery": {
 			size: 2,
 			instances: func(p *orchestrator.Instance) []*orchestrator.Instance {

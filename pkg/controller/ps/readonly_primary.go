@@ -35,6 +35,9 @@ func primaryWriteableWithDeadReplicas(
 	if primary.MasterKey.Hostname != "" {
 		return errors.Errorf("primary %s replicates from %s", primary.Alias, primary.MasterKey.Hostname)
 	}
+	if inTakeover(primary) {
+		return errors.Errorf("primary %s is downtimed for a takeover: %s", primary.Alias, primary.DowntimeReason)
+	}
 
 	for _, rec := range recs {
 		if rec.IsActive {
