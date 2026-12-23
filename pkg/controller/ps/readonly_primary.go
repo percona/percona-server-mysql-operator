@@ -87,6 +87,36 @@ func primaryWriteableWithDeadReplicas(
 	return nil
 }
 
+// readOnlyReason tells why the operator leaves a read-only primary as it is.
+// it is empty when the operator makes it writable, or when it can't tell
+func (r *PerconaServerMySQLReconciler) readOnlyReason(
+	ctx context.Context,
+	cr *apiv1.PerconaServerMySQL,
+	orcPod *corev1.Pod,
+	cluster string,
+	primary *orchestrator.Instance,
+) string {
+	log := logf.FromContext(ctx).WithName("readOnlyReason")
+
+	instances, err := orchestrator.Cluster(ctx, r.ClientCmd, orcPod, cluster)
+	if err != nil {
+		log.V(1).Info("Could not get the cluster's instances", "error", err.Error())
+		return ""
+	}
+
+	recs, err := orchestrator.UnacknowledgedRecoveries(ctx, r.ClientCmd, orcPod, cr.ClusterHint())
+	if err != nil {
+		log.V(1).Info("Could not get the unacknowledged recoveries", "error", err.Error())
+		return ""
+	}
+
+	if err := primaryWriteableWithDeadReplicas(cr, primary, instances, recs); err != nil {
+		return err.Error()
+	}
+
+	return ""
+}
+
 func (r *PerconaServerMySQLReconciler) reconcileReadOnlyPrimary(
 	ctx context.Context,
 	cr *apiv1.PerconaServerMySQL,

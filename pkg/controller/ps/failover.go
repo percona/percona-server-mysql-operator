@@ -118,6 +118,9 @@ func (r *PerconaServerMySQLReconciler) observeFailover(ctx context.Context, cr *
 	if cr.CompareVersion("1.4.0") >= 0 && !obs.autoRecoveryOff && primary.Alias != "" &&
 		!hasWritablePrimary(primary) && !isSwitchover(primary) {
 		obs.failover, obs.seenKnown = r.failoverOf(ctx, cr, primary.Key.Hostname)
+		if primary.ReadOnly {
+			obs.readOnlyReason = r.readOnlyReason(ctx, cr, orcPod, cluster, primary)
+		}
 	}
 
 	return obs
@@ -180,6 +183,9 @@ type failoverObservation struct {
 	// autoRecoveryOff means orchestrator starts no failover, so the hook
 	// times none and is not asked
 	autoRecoveryOff bool
+	// readOnlyReason is why the operator does not make a read-only primary
+	// writable; empty when it does, or when it could not tell.
+	readOnlyReason string
 }
 
 // failoverOf returns what the hook reports about the failover of source. Only
@@ -338,7 +344,7 @@ func setFailoverConditions(conds *[]metav1.Condition, generation int64, obs fail
 	case primary == nil || primary.Alias == "":
 		if aborted {
 			writable.Status = metav1.ConditionFalse
-			setFailoverAborted(conds, writable)
+			setFailoverAborted(conds, writable, obs)
 			return
 		}
 		writable.Status = metav1.ConditionUnknown
@@ -373,7 +379,7 @@ func setFailoverConditions(conds *[]metav1.Condition, generation int64, obs fail
 
 	if !obs.seenKnown {
 		if aborted {
-			setFailoverAborted(conds, writable)
+			setFailoverAborted(conds, writable, obs)
 			return
 		}
 		writable.Reason = reasonFailoverUnknown
@@ -394,13 +400,13 @@ func setFailoverConditions(conds *[]metav1.Condition, generation int64, obs fail
 	if obs.failover.FirstSeen.IsZero() {
 		// orchestrator has yet to run the hook, or runs no hook that waits
 		if aborted {
-			setFailoverAborted(conds, writable)
+			setFailoverAborted(conds, writable, obs)
 			return
 		}
 
 		writable.Reason = reasonNoWritablePrimary
 		writable.Message = "The cluster has no writable primary and no failover is waiting to recover the" +
-			" old primary's transactions; see the cluster's events"
+			" old primary's transactions; see the cluster's events." + readOnlyDetail(obs)
 		meta.SetStatusCondition(conds, writable)
 		meta.RemoveStatusCondition(conds, apiv1.ConditionFailoverInProgress)
 		return
@@ -417,7 +423,7 @@ func setFailoverConditions(conds *[]metav1.Condition, generation int64, obs fail
 		now.Before(deadline.Add(orchestrator.FailoverOverrun))
 
 	if !recovering {
-		setFailoverAborted(conds, writable)
+		setFailoverAborted(conds, writable, obs)
 		return
 	}
 
@@ -447,11 +453,21 @@ func promotedReplica(f orchestrator.Failover) string {
 	return f.Candidate
 }
 
-func setFailoverAborted(conds *[]metav1.Condition, writable metav1.Condition) {
+// readOnlyDetail is the sentence about a read-only primary that ends the
+// condition's message.
+func readOnlyDetail(obs failoverObservation) string {
+	if obs.readOnlyReason == "" {
+		return ""
+	}
+
+	return " The operator does not make the primary writable: " + obs.readOnlyReason
+}
+
+func setFailoverAborted(conds *[]metav1.Condition, writable metav1.Condition, obs failoverObservation) {
 	writable.Reason = reasonFailoverAborted
 	writable.Message = "The cluster has no writable primary: the failover aborted because the transactions" +
 		" stranded on the old primary could not be recovered within the timeout; see the cluster's events." +
-		" Annotating the cluster with " + naming.AnnotationForcePromote.String() + " promotes a replica anyway."
+		" Annotating the cluster with " + naming.AnnotationForcePromote.String() + " promotes a replica anyway." + readOnlyDetail(obs)
 	meta.SetStatusCondition(conds, writable)
 	meta.RemoveStatusCondition(conds, apiv1.ConditionFailoverInProgress)
 }

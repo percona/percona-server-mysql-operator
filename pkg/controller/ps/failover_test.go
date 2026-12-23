@@ -324,6 +324,38 @@ func TestSetFailoverConditions(t *testing.T) {
 	}
 }
 
+func TestSetFailoverConditionsTellsWhyPrimaryStaysReadOnly(t *testing.T) {
+	const reason = "cluster1-mysql-1 has transactions the primary lacks: 3e11fa47-71ca-11e1-9e33-c80aa9429562:6"
+	const detail = " The operator does not make the primary writable: " + reason
+
+	readOnly := &orchestrator.Instance{Alias: "cluster1-mysql-0", IsLastCheckValid: true, ReadOnly: true}
+	aborted := metav1.Condition{Type: apiv1.ConditionPrimaryWritable, Status: metav1.ConditionFalse, Reason: reasonFailoverAborted}
+
+	tests := map[string]struct {
+		existing []metav1.Condition
+		reason   string
+	}{
+		"no failover":    {reason: reasonNoWritablePrimary},
+		"after an abort": {existing: []metav1.Condition{aborted}, reason: reasonFailoverAborted},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			message := func(obs failoverObservation) string {
+				conds := append([]metav1.Condition(nil), tt.existing...)
+				setFailoverConditions(&conds, 1, obs, time.Now())
+				pw := meta.FindStatusCondition(conds, apiv1.ConditionPrimaryWritable)
+				require.NotNil(t, pw)
+				assert.Equal(t, tt.reason, pw.Reason)
+				return pw.Message
+			}
+
+			without := message(failoverObservation{primary: readOnly, seenKnown: true})
+			assert.NotContains(t, without, "does not make the primary writable")
+			assert.Equal(t, without+detail, message(failoverObservation{primary: readOnly, seenKnown: true, readOnlyReason: reason}))
+		})
+	}
+}
+
 func TestSetFailoverConditionsNamesTheDeadline(t *testing.T) {
 	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
 	spec := &apiv1.FailoverSpec{}
@@ -1449,6 +1481,62 @@ func TestObserveFailoverSkipsSwitchover(t *testing.T) {
 	assert.Zero(t, obs.failover)
 	assert.False(t, obs.seenKnown)
 	assert.Len(t, cmd.pods, len(fc.scripts), "the hook's timing must not be read during a switchover")
+}
+
+func TestObserveFailoverTellsWhyPrimaryStaysReadOnly(t *testing.T) {
+	const uuid = "3e11fa47-71ca-11e1-9e33-c80aa9429562"
+
+	cr, err := readDefaultCR("cluster1", "ns")
+	require.NoError(t, err)
+	cr.Spec.CRVersion = "1.4.0"
+	cr.Spec.MySQL.Size = 2
+
+	primaryKey := orchestrator.InstanceKey{Hostname: "cluster1-mysql-0.cluster1-mysql.ns", Port: 3306}
+
+	tests := map[string]struct {
+		replicaGTIDs string
+		want         string
+	}{
+		"replica has more than the primary": {
+			replicaGTIDs: uuid + ":1-6",
+			want:         "cluster1-mysql-1 has transactions the primary lacks: " + uuid + ":6",
+		},
+		"operator is about to make it writable": {replicaGTIDs: uuid + ":1-5"},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			toJSON := func(v any) string {
+				b, err := json.Marshal(v)
+				require.NoError(t, err)
+				return string(b)
+			}
+			primary := &orchestrator.Instance{
+				Key: primaryKey, Alias: "cluster1-mysql-0", ClusterName: "cluster1-mysql-0.cluster1-mysql.ns:3306",
+				ReadOnly: true, IsLastCheckValid: true, ExecutedGtidSet: uuid + ":1-5",
+			}
+			instances := toJSON([]*orchestrator.Instance{primary, {
+				Key:   orchestrator.InstanceKey{Hostname: "cluster1-mysql-1.cluster1-mysql.ns", Port: 3306},
+				Alias: "cluster1-mysql-1", ClusterName: primary.ClusterName, MasterKey: primaryKey,
+				ReadOnly: true, ExecutedGtidSet: tt.replicaGTIDs,
+			}})
+
+			r := &PerconaServerMySQLReconciler{
+				Client: fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(readyOrcPod(cr, 0)).Build(),
+				ClientCmd: &fakeDiscoverClientCmd{stdoutByHost: map[string]string{
+					"api/all-instances":  instances,
+					"api/cluster/":       instances,
+					"api/master/":        toJSON(primary),
+					"api/audit-recovery": `[]`,
+				}},
+			}
+
+			obs := r.observeFailover(t.Context(), cr)
+
+			require.NotNil(t, obs.primary)
+			assert.Equal(t, tt.want, obs.readOnlyReason)
+		})
+	}
 }
 
 func TestReconcileForcePromoteNamesTheCurrentPrimary(t *testing.T) {
