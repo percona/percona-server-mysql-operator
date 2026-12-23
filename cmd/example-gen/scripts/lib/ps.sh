@@ -17,7 +17,7 @@ sort_yaml() {
 	PMM_ORDER='"enabled","image","imagePullPolicy","serverHost","customClusterName","mysqlParams","haproxyParams","containerSecurityContext", "resources", "readinessProbes", "livenessProbes"'
 	BINLOG_SERVER_ORDER='"enabled","binlogServer"'
 	BINLOG_SERVER_SPEC_ORDER='"size","image","imagePullPolicy","imagePullSecrets","serverId","storage","keyringSecret","connectTimeout","readTimeout","writeTimeout","idleTime"'
-	BACKUP_ORDER='"enabled","pitr","sourcePod","image","imagePullPolicy","imagePullSecrets","schedule","backoffLimit", "serviceAccountName", "initContainer", "containerSecurityContext", "resources","storages", "encryptionKeySecret", "startingDeadlineSeconds", "suspendedDeadlineSeconds"'
+	BACKUP_ORDER='"enabled","pitr","sourcePod","sourceRole","image","imagePullPolicy","imagePullSecrets","schedule","backoffLimit", "serviceAccountName", "initContainer", "containerSecurityContext", "resources","storages", "encryptionKeySecret", "startingDeadlineSeconds", "suspendedDeadlineSeconds"'
 	LOGCOLLECTOR_ORDER='"enabled","image","imagePullPolicy","configuration","env","envFrom","containerSecurityContext","resources","readinessProbe","livenessProbe","volumeMounts","volumes","logRotate"'
 	LOGROTATE_ORDER='"schedule","configuration","extraConfig","readinessProbe","livenessProbe"'
 
@@ -240,6 +240,7 @@ del_fields_to_comment() {
 		| yq "del(.spec.backup.suspendedDeadlineSeconds)" \
 		| yq "del(.spec.backup.pitr.binlogServer)" \
 		| yq "del(.spec.backup.sourcePod)" \
+		| yq "del(.spec.backup.sourceRole)" \
 		| yq "del(.spec.backup.schedule)" \
 		| yq "del(.spec.backup.backoffLimit)" \
 		| yq "del(.spec.backup.imagePullSecrets)" \

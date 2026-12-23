@@ -39,6 +39,8 @@ spec:
     size: 3
 
   backup:
+    # The test kills the backup source pod; keep it a replica to avoid a failover.
+    sourceRole: replica
     backoffLimit: 5
     storages:
       spaces:

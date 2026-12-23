@@ -574,8 +574,16 @@ type CABundleSecretSelector struct {
 }
 
 type BackupSpec struct {
-	Enabled                  bool                          `json:"enabled,omitempty"`
-	SourcePod                string                        `json:"sourcePod,omitempty"`
+	Enabled   bool   `json:"enabled,omitempty"`
+	SourcePod string `json:"sourcePod,omitempty"`
+	// SourceRole selects the role of the MySQL instance to take backups from
+	// when sourcePod is not set. Applies to both on-demand and scheduled backups
+	// and can be overridden by spec.sourceRole in PerconaServerMySQLBackup.
+	// Defaults to primary for async clusters (replica for crVersion < 1.4.0)
+	// and to replica for group replication clusters.
+	// Incremental backups always use the instance of the previous backup in their chain.
+	// +kubebuilder:validation:Enum=primary;replica
+	SourceRole               BackupSourceRole              `json:"sourceRole,omitempty"`
 	Image                    string                        `json:"image,omitempty"`
 	ImagePullSecrets         []corev1.LocalObjectReference `json:"imagePullSecrets,omitempty"`
 	ImagePullPolicy          corev1.PullPolicy             `json:"imagePullPolicy,omitempty"`
@@ -621,6 +629,10 @@ type BackupSchedule struct {
 	// +kubebuilder:validation:Enum=full;incremental
 	// +kubebuilder:default:=full
 	Type BackupType `json:"type,omitempty"`
+	// SourceRole selects the role of the MySQL instance to take scheduled backups from.
+	// Overrides spec.backup.sourceRole and spec.backup.sourcePod for this schedule.
+	// +kubebuilder:validation:Enum=primary;replica
+	SourceRole BackupSourceRole `json:"sourceRole,omitempty"`
 }
 
 func (s *BackupSpec) GetInitSpec(cr *PerconaServerMySQL) InitContainerSpec {

@@ -73,8 +73,13 @@ commands:
   - script: |-
       set -e
 
-      # Use orchestrator-client to check that source backup pod is in downtimed state during backup
+      source ../../functions
+
+      # The backup requests sourceRole: replica, so it must not run on the primary
       backup_name="demand-backup-fail"
+      check_backup_source_role "$backup_name" replica
+
+      # Use orchestrator-client to check that source backup pod is in downtimed state during backup
       backup_source_pod=$(kubectl get ps-backup -n ${NAMESPACE} $backup_name -o jsonpath='{.status.backupSource}' | awk -F'.' '{print $1}')
 
       source_downtimed=$(kubectl exec demand-backup-orc-0 -n ${NAMESPACE} -c orchestrator -- bash -c 'export ORCHESTRATOR_AUTH_USER=readonly ORCHESTRATOR_AUTH_PASSWORD=readonly; orchestrator-client -c topology -i $(orchestrator-client -c clusters)' | grep $backup_source_pod | grep -c 'downtimed')
