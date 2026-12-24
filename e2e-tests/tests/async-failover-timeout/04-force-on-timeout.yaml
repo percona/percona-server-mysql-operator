@@ -11,12 +11,12 @@ commands:
 
       generation=$(kubectl -n "${NAMESPACE}" get sts "${cluster}-orc" -o jsonpath='{.metadata.generation}')
 
-      # Same budget as step 06, but this time running out of it promotes a
+      # Same budget as step 03, but this time running out of it promotes a
       # replica instead of leaving the cluster without a primary.
       kubectl -n "${NAMESPACE}" patch ps "${cluster}" --type merge \
           -p '{"spec":{"orchestrator":{"failover":{"timeout":"1m","onTimeout":"ForceWithPossibleDataLoss"}}}}'
 
-      # The restart also wipes the hook's marks, so the budget step 06 spent
+      # The restart also wipes the hook's marks, so the budget step 03 spent
       # does not carry over to a primary with the same name.
       retry=0
       until [[ $(kubectl -n "${NAMESPACE}" get sts "${cluster}-orc" -o jsonpath='{.metadata.generation}') -gt ${generation} ]]; do
@@ -49,7 +49,9 @@ commands:
       primary_before=$(get_primary_from_label)
       echo "${primary_before}" > "${TEMP_DIR}/timed-out-primary"
 
-      # As in step 06, the primary is lost with its volume.
+      # A quota of zero pods leaves the running ones alone and refuses every new
+      # one, so the StatefulSet cannot bring the primary back: this is a node
+      # that is gone with the volume on it, not a pod being rescheduled.
       kubectl -n "${NAMESPACE}" apply -f - <<-QUOTA
       	apiVersion: v1
       	kind: ResourceQuota
@@ -88,8 +90,7 @@ commands:
       echo "rows after the timed out failover: ${rows}"
 
       echo "${rows}" | grep -q 100500
-      echo "${rows}" | grep -q 100501
-      echo "${rows}" | grep -q 100600
+      echo "${rows}" | grep -q 101400
 
       if echo "${rows}" | grep -q 100503; then
           echo "row 100503 survived a promotion that was supposed to lose it"

@@ -1,0 +1,26 @@
+apiVersion: kuttl.dev/v1beta1
+kind: TestStep
+commands:
+  - script: |-
+      set -o errexit
+      set -o xtrace
+
+      source ../../functions
+
+      cluster=$(get_cluster_name)
+
+      run_mysql \
+          "CREATE DATABASE IF NOT EXISTS myDB; CREATE TABLE IF NOT EXISTS myDB.myTable (id int PRIMARY KEY)" \
+          "-h $(get_haproxy_svc "${cluster}")"
+      run_mysql "INSERT myDB.myTable (id) VALUES (100500)" "-h $(get_haproxy_svc "${cluster}")"
+
+      check_gtids_match_primary "${cluster}"
+
+      # the next steps restart the primary as pod 0: an OrderedReady StatefulSet
+      # doesn't recreate a higher ordinal while pod 0 is not ready
+      primary=$(get_primary_from_label)
+      if [[ ${primary} != "${cluster}-mysql-0" ]]; then
+          echo "the primary is ${primary}, expected ${cluster}-mysql-0"
+          exit 1
+      fi
+    timeout: 180

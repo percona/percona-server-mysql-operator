@@ -1787,8 +1787,17 @@ func (r *PerconaServerMySQLReconciler) reconcileReplication(ctx context.Context,
 		return nil
 	}
 
-	if err := orchestrator.Discover(ctx, r.ClientCmd, pod, mysql.ServiceName(cr), mysql.DefaultPort); err != nil {
+	mysqlPods, err := k8s.PodsByLabels(ctx, r.Client, mysql.MatchLabels(cr), cr.Namespace)
+	if err != nil {
+		return errors.Wrap(err, "get mysql pods")
+	}
+
+	err = r.discoverAnyInstance(ctx, cr, pod, mysqlPods)
+	if err != nil && (!mysqlUnreachable(err) || !r.readOnlyPrimaryReachable(ctx, cr, pod)) {
 		switch {
+		case errors.Is(err, errNoBootstrappedMySQL):
+			log.Info("mysql is not ready, no bootstrapped pod. skip")
+			return nil
 		case errors.Is(err, orchestrator.ErrUnauthorized):
 			log.Info("mysql is not ready, unauthorized orchestrator discover response. skip")
 			return nil
@@ -1804,11 +1813,18 @@ func (r *PerconaServerMySQLReconciler) reconcileReplication(ctx context.Context,
 		case errors.Is(err, orchestrator.ErrTimeout):
 			log.Info("mysql is not ready, connection timeout. skip")
 			return nil
+		case errors.Is(err, orchestrator.ErrConnectionRefused):
+			log.Info("mysql is not ready, connection refused. skip")
+			return nil
+		case errors.Is(err, orchestrator.ErrServerShutdown):
+			log.Info("mysql is not ready, shutting down. skip")
+			return nil
 		case errors.Is(err, orchestrator.ErrContainerNotFound):
 			log.Info("orchestrator is not ready, container not found. skip")
 			return nil
+		default:
+			return errors.Wrap(err, "failed to discover cluster")
 		}
-		return errors.Wrap(err, "failed to discover cluster")
 	}
 
 	cluster, err := orchestrator.ResolveCluster(ctx, r.ClientCmd, pod, cr.ClusterHint())
@@ -1831,8 +1847,8 @@ func (r *PerconaServerMySQLReconciler) reconcileReplication(ctx context.Context,
 
 	if primaryNeedsWriteable(cr, primary) {
 		log.Info("Making primary writable", "primary", primary.Key.Hostname)
-		if err := orchestrator.SetWriteable(ctx, r.ClientCmd, pod, primary.Key.Hostname, int(primary.Key.Port)); err != nil {
-			return errors.Wrapf(err, "set %s writeable", primary.Key.Hostname)
+		if err := r.makePrimaryWriteable(ctx, pod, primary, mysqlPods); err != nil {
+			return err
 		}
 	}
 
@@ -1841,16 +1857,24 @@ func (r *PerconaServerMySQLReconciler) reconcileReplication(ctx context.Context,
 		return errors.Wrap(err, "get cluster instances")
 	}
 
-	mysqlPods, err := k8s.PodsByLabels(ctx, r.Client, mysql.MatchLabels(cr), cr.Namespace)
-	if err != nil {
-		return errors.Wrap(err, "get mysql pods")
-	}
-
 	// orchestrator's post hook labels the primary after each recovery, but a
 	// single pod has none, and a label that failed once is never retried
 	if stillPrimary(primary, clusterInstances) {
 		if err := r.ensurePrimaryLabel(ctx, mysqlPods, primary.Alias); err != nil {
 			return errors.Wrap(err, "ensure primary label")
+		}
+	}
+
+	// a takeover may have replaced the primary since it was read
+	if current := findInstance(primary.Key, clusterInstances); current != nil {
+		if err := r.reconcileStoppedReceivers(ctx, cr, pod, current, clusterInstances); err != nil {
+			return errors.Wrap(err, "reconcile stopped receivers")
+		}
+
+		if cr.MySQLSpec().Size > 1 && current.ReadOnly {
+			if err := r.reconcileReadOnlyPrimary(ctx, cr, pod, current, clusterInstances, mysqlPods); err != nil {
+				return errors.Wrap(err, "reconcile read-only primary")
+			}
 		}
 	}
 
@@ -1878,6 +1902,47 @@ func (r *PerconaServerMySQLReconciler) reconcileReplication(ctx context.Context,
 	}
 
 	return nil
+}
+
+var errNoBootstrappedMySQL = errors.New("no bootstrapped mysql pod")
+
+// mysqlUnreachable tells whether discovery failed because no mysql was up to
+// answer, not because orchestrator was turned away or failed itself
+func mysqlUnreachable(err error) bool {
+	return errors.Is(err, errNoBootstrappedMySQL) ||
+		errors.Is(err, orchestrator.ErrBadConn) ||
+		errors.Is(err, orchestrator.ErrNoSuchHost) ||
+		errors.Is(err, orchestrator.ErrTimeout) ||
+		errors.Is(err, orchestrator.ErrConnectionRefused) ||
+		errors.Is(err, orchestrator.ErrServerShutdown)
+}
+
+// discoverAnyInstance makes sure orchestrator knows at least one instance.
+// pods are discovered by their own address, not the service: orchestrator
+// caches the pod behind the service name for an hour and keeps dialing it,
+// even while that pod is down and others are up
+func (r *PerconaServerMySQLReconciler) discoverAnyInstance(
+	ctx context.Context,
+	cr *apiv1.PerconaServerMySQL,
+	orcPod *corev1.Pod,
+	pods []corev1.Pod,
+) error {
+	log := logf.FromContext(ctx).WithName("discoverAnyInstance")
+
+	err := errNoBootstrappedMySQL
+	for i := range pods {
+		if !bootstrapped(pods[i]) {
+			continue
+		}
+
+		err = orchestrator.Discover(ctx, r.ClientCmd, orcPod, mysql.PodFQDN(cr, &pods[i]), mysql.DefaultPort)
+		if err == nil {
+			return nil
+		}
+		log.Info("Failed to discover instance, trying the next one", "instance", pods[i].Name, "error", err.Error())
+	}
+
+	return err
 }
 
 // discoverMissingInstances registers the pods orchestrator does not know about.

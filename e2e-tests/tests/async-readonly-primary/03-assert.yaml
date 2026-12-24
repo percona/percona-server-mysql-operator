@@ -1,0 +1,31 @@
+apiVersion: kuttl.dev/v1beta1
+kind: TestAssert
+timeout: 300
+collectors:
+  - type: command
+    command: bash -c "source ../../functions && dump_async_failover_state async-readonly-primary"
+commands:
+  - script: |-
+      set -o errexit
+
+      source ../../functions
+
+      cluster=$(get_cluster_name)
+      primary=${cluster}-mysql-0
+      replica=${cluster}-mysql-1
+
+      # a replica that came back would let orchestrator do it instead
+      started=$(kubectl -n "${NAMESPACE}" get pod "${replica}" \
+          -o jsonpath='{.status.containerStatuses[?(@.name=="mysql")].started}')
+      if [[ ${started} != "false" ]]; then
+          echo "${replica} is up, expected it to crash-loop"
+          exit 1
+      fi
+
+      [[ $(get_primary_from_label) == "${primary}" ]]
+      [[ $(run_mysql "SELECT @@read_only" "-h ${primary}.${cluster}-mysql") == "0" ]]
+      [[ $(get_cluster_condition "${cluster}" PrimaryWritable) == "True" ]]
+
+      # the primary service finds the primary by its label
+      run_mysql "INSERT IGNORE myDB.myTable (id) VALUES (100501)" "-h ${cluster}-mysql-primary"
+      run_mysql "INSERT IGNORE myDB.myTable (id) VALUES (100502)" "-h $(get_haproxy_svc "${cluster}")"

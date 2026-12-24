@@ -9,8 +9,6 @@ commands:
 
       cluster=$(get_cluster_name)
 
-      kubectl -n "${NAMESPACE}" delete resourcequota no-new-pods --ignore-not-found
-
       generation=$(kubectl -n "${NAMESPACE}" get sts "${cluster}-orc" -o jsonpath='{.metadata.generation}')
 
       # Long enough for the pod to come back inside one attempt.
@@ -63,7 +61,7 @@ commands:
               > "${TEMP_DIR}/log-size-before-${pod}"
       done
 
-      # Events from steps 05 and 08 persist, and an identical repeat only bumps
+      # Events from step 05 persist, and an identical repeat only bumps
       # an Event's count, so the occurrences are summed.
       count_events "${cluster}" FailoverForced > "${TEMP_DIR}/forced-events-before"
 

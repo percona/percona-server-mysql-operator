@@ -8,31 +8,24 @@ commands:
       source ../../functions
 
       cluster=$(get_cluster_name)
-      dead=$(cat "${TEMP_DIR}/timed-out-primary")
-      candidate=$(cat "${TEMP_DIR}/timed-out-candidate")
+      primary=$(cat "${TEMP_DIR}/forced-primary")
 
       annotation=$(kubectl -n "${NAMESPACE}" get ps "${cluster}" \
           -o jsonpath='{.metadata.annotations.percona\.com/force-promote-with-possible-data-loss}')
       if [[ -n ${annotation} ]]; then
-          echo "the cluster carries a force-promote annotation nobody set: ${annotation}"
+          echo "the force-promote annotation was not removed: ${annotation}"
           exit 1
       fi
 
-      # Step 06 made sure no such event came before this failover, so this one
-      # is the hook's.
-      forced=$(kubectl -n "${NAMESPACE}" get events \
+      kubectl -n "${NAMESPACE}" get events \
           --field-selector "reason=FailoverForced,involvedObject.name=${cluster}" \
-          -o jsonpath='{.items[*].message}')
-      if ! echo "${forced}" | grep -q "stranded on ${dead}\..* promoting ${candidate}\..* anyway"; then
-          echo "no event says the hook promoted ${candidate} once the budget ran out: ${forced}"
-          exit 1
-      fi
+          -o jsonpath='{.items[*].message}' | grep -q "Forced the promotion of ${primary}\..* on request"
 
       writable=$(get_cluster_condition "${cluster}" PrimaryWritable)
       in_progress=$(get_cluster_condition "${cluster}" FailoverInProgress)
       if [[ ${writable} != "True" || -n ${in_progress} ]]; then
           kubectl -n "${NAMESPACE}" get ps "${cluster}" -o jsonpath='{.status.conditions}'
-          echo "PrimaryWritable is '${writable}' and FailoverInProgress '${in_progress}' after the timed out failover, expected True and none"
+          echo "PrimaryWritable is '${writable}' and FailoverInProgress '${in_progress}' after the forced promotion, expected True and none"
           exit 1
       fi
   - script: |-

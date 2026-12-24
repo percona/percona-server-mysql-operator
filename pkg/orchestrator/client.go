@@ -49,6 +49,12 @@ func (r *orcResponse) Error() error {
 	if strings.Contains(r.Message, "i/o timeout") {
 		return ErrTimeout
 	}
+	if strings.Contains(r.Message, "connection refused") {
+		return ErrConnectionRefused
+	}
+	if strings.Contains(r.Message, "Server shutdown in progress") {
+		return ErrServerShutdown
+	}
 	if strings.Contains(r.Message, "recovery not attempted") {
 		return ErrRecoveryNotAttempted
 	}
@@ -59,6 +65,17 @@ type InstanceKey struct {
 	Hostname string `json:"Hostname"`
 	Port     int32  `json:"Port"`
 }
+
+// ReplicationThreadState is orchestrator's view of a replication thread
+type ReplicationThreadState int
+
+const (
+	ReplicationThreadNone    ReplicationThreadState = -1
+	ReplicationThreadStopped ReplicationThreadState = 0
+	ReplicationThreadRunning ReplicationThreadState = 1
+	// ReplicationThreadOther covers a receiver that is still connecting
+	ReplicationThreadOther ReplicationThreadState = 2
+)
 
 type BinlogCoordinates struct {
 	LogFile string `json:"LogFile"`
@@ -103,8 +120,11 @@ type Instance struct {
 	ExecBinlogCoordinates BinlogCoordinates `json:"ExecBinlogCoordinates"`
 	ExecutedGtidSet       string            `json:"ExecutedGtidSet"`
 	// ServerUUID tells a replica's errant transactions from those it replicated
-	ServerUUID            string        `json:"ServerUUID"`
-	ReplicationLagSeconds sql.NullInt64 `json:"ReplicationLagSeconds"`
+	ServerUUID                  string                 `json:"ServerUUID"`
+	ReplicationIOThreadState    ReplicationThreadState `json:"ReplicationIOThreadState"`
+	ReplicationSQLThreadRunning bool                   `json:"ReplicationSQLThreadRuning"` // sic
+	LastIOError                 string                 `json:"LastIOError"`
+	ReplicationLagSeconds       sql.NullInt64          `json:"ReplicationLagSeconds"`
 }
 
 const (
@@ -137,6 +157,8 @@ var (
 	ErrBadConn                = errors.New("bad connection")
 	ErrNoSuchHost             = errors.New("mysql host not found")
 	ErrTimeout                = errors.New("timeout")
+	ErrConnectionRefused      = errors.New("mysql connection refused")
+	ErrServerShutdown         = errors.New("mysql is shutting down")
 	ErrContainerNotFound      = errors.New("orchestrator container not found")
 
 	// ErrRecoveryNotAttempted is orchestrator turning a takeover away because
