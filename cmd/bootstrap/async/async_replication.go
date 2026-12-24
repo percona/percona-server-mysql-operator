@@ -17,6 +17,7 @@ import (
 	database "github.com/percona/percona-server-mysql-operator/cmd/internal/db"
 	mysqldb "github.com/percona/percona-server-mysql-operator/pkg/db"
 	"github.com/percona/percona-server-mysql-operator/pkg/mysql"
+	"github.com/percona/percona-server-mysql-operator/pkg/naming"
 )
 
 func Bootstrap(ctx context.Context) error {
@@ -40,6 +41,14 @@ func Bootstrap(ctx context.Context) error {
 	}
 	log.Printf("FQDN: %s", fqdn)
 
+	awaited, err := utils.ReadFileIfExists(naming.AwaitedSourceFile)
+	if err != nil {
+		return err
+	}
+	if awaited != "" {
+		log.Printf("Waiting for %s, the source of this pod before it stood alone", awaited)
+	}
+
 	lookup := func() (sets.Set[string], error) {
 		peers, err := utils.Lookup(svc)
 		if err != nil {
@@ -49,7 +58,7 @@ func Bootstrap(ctx context.Context) error {
 		return peers, nil
 	}
 	topology := func(ctx context.Context, peers sets.Set[string]) (string, []string, error) {
-		return getTopology(ctx, fqdn, peers)
+		return getTopology(ctx, fqdn, peers, awaited)
 	}
 
 	primary, replicas, err := waitForTopology(ctx, lookup, topology, topologyRetryInterval, topologyWaitTimeout)
@@ -150,28 +159,52 @@ func Bootstrap(ctx context.Context) error {
 		return err
 	}
 
+	// Resetting replication drops the channel, which is how the next boot of
+	// any pod would see that this one waits for a source that is not back.
+	// Keep that source in a marker first.
+	standAlone := func() error {
+		_, source, err := db.ReplicationStatus(ctx)
+		if err != nil {
+			return errors.Wrap(err, "get replication source")
+		}
+		if source = sourceToRemember(fqdn, source); source != "" {
+			if err := os.WriteFile(naming.AwaitedSourceFile, []byte(source+"\n"), 0o644); err != nil {
+				return errors.Wrapf(err, "write %s", naming.AwaitedSourceFile)
+			}
+			log.Printf("Recorded %s as the source to wait for", source)
+		}
+
+		return db.ResetReplication(ctx)
+	}
+
 	switch {
 	case donor == "":
-		if err := db.ResetReplication(ctx); err != nil {
+		if err := standAlone(); err != nil {
 			return err
 		}
 
 		log.Printf("Can't find a donor, we're on our own.")
 		return nil
 	case donor == fqdn:
-		if err := db.ResetReplication(ctx); err != nil {
+		if err := standAlone(); err != nil {
 			return err
 		}
 
 		log.Printf("I'm the donor and therefore the primary.")
 		return nil
 	case primary == fqdn || primaryIp == podIp:
-		if err := db.ResetReplication(ctx); err != nil {
+		if err := standAlone(); err != nil {
 			return err
 		}
 
 		log.Printf("I'm the primary.")
 		return nil
+	}
+
+	// This pod follows a primary from here on, so the source it waited for no
+	// longer decides anything.
+	if err := utils.RemoveFileIfExists(naming.AwaitedSourceFile); err != nil {
+		return err
 	}
 
 	cloneLock := filepath.Join(mysql.DataMountPath, "clone.lock")
@@ -246,7 +279,7 @@ func Bootstrap(ctx context.Context) error {
 	}
 
 	if !requireClone {
-		if err := deleteCloneLock(cloneLock); err != nil {
+		if err := utils.RemoveFileIfExists(cloneLock); err != nil {
 			return errors.Wrap(err, "delete clone lock")
 		}
 	}
@@ -319,7 +352,7 @@ func waitForTopology(
 	}
 }
 
-func getTopology(ctx context.Context, fqdn string, peers sets.Set[string]) (string, []string, error) {
+func getTopology(ctx context.Context, fqdn string, peers sets.Set[string], awaited string) (string, []string, error) {
 	operatorPass, err := utils.GetSecret(apiv1.UserOperator)
 	if err != nil {
 		return "", nil, errors.Wrapf(err, "get %s password", apiv1.UserOperator)
@@ -338,7 +371,7 @@ func getTopology(ctx context.Context, fqdn string, peers sets.Set[string]) (stri
 		return db, nil
 	}
 
-	return readTopology(ctx, fqdn, peers, connect)
+	return readTopology(ctx, fqdn, peers, awaited, connect)
 }
 
 type topologyPeer interface {
@@ -354,6 +387,7 @@ func readTopology(
 	ctx context.Context,
 	fqdn string,
 	peers sets.Set[string],
+	awaited string,
 	connect func(ctx context.Context, host string) (topologyPeer, error),
 ) (string, []string, error) {
 	replicas := sets.New[string]()     // report_host of each reachable peer that has one set
@@ -420,6 +454,13 @@ func readTopology(
 		if ok {
 			writable = replicaHost
 		}
+	}
+
+	// Standing alone resets the channel, so a pod booting again before its
+	// source is back knows that source only from the marker it left.
+	if _, ok := sources[fqdn]; !ok && awaited != "" {
+		sources[fqdn] = awaited
+		log.Printf("Peer %s replicated from %s before it stood alone", fqdn, awaited)
 	}
 
 	if len(unreachable) > 0 && primary == "" && writable == "" {
@@ -574,19 +615,33 @@ func choosePrimary(
 // missingSource returns a pod of this cluster that a peer is configured to
 // replicate from but that is not among the peers, or "" if there is none.
 func missingSource(fqdn string, gtids, sources map[string]string) string {
-	_, domain, _ := strings.Cut(fqdn, ".")
-
 	for _, peer := range sets.List(sets.KeySet(sources)) {
 		source := sources[peer]
 		if _, ok := gtids[source]; ok {
 			continue
 		}
-		if strings.HasSuffix(source, "."+domain) {
+		if inCluster(fqdn, source) {
 			return source
 		}
 	}
 
 	return ""
+}
+
+// inCluster reports whether host is a pod of the cluster fqdn belongs to.
+func inCluster(fqdn, host string) bool {
+	_, domain, _ := strings.Cut(fqdn, ".")
+	return domain != "" && strings.HasSuffix(host, "."+domain)
+}
+
+// sourceToRemember returns the source worth recording before the local channel
+// is reset: another pod of this cluster, or "" if the channel names none.
+func sourceToRemember(fqdn, source string) string {
+	if source == "" || source == fqdn || !inCluster(fqdn, source) {
+		return ""
+	}
+
+	return source
 }
 
 // electPrimary picks the peer whose executed GTID set holds every other peer's.
@@ -740,13 +795,4 @@ func gtidSets(ctx context.Context, host, operatorPass string, readTimeout uint32
 func createCloneLock(file string) error {
 	_, err := os.Create(file)
 	return errors.Wrapf(err, "create %s", file)
-}
-
-func deleteCloneLock(file string) error {
-	err := os.Remove(file)
-	if os.IsNotExist(err) {
-		return nil
-	}
-
-	return errors.Wrapf(err, "remove %s", file)
 }

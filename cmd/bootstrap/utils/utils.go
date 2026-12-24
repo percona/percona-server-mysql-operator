@@ -218,7 +218,7 @@ func checkClustersetRecovery(clusterSetRecoveryFile string, recoveryFiles []stri
 	}
 
 	for _, f := range recoveryFiles {
-		if err := removeFile(f); err != nil {
+		if err := RemoveFileIfExists(f); err != nil {
 			return errors.Wrap(err, "remove file")
 		}
 	}
@@ -240,14 +240,27 @@ func LockExists(lockName string) (bool, error) {
 	return fileExists(fmt.Sprintf("/var/lib/mysql/%s.lock", lockName))
 }
 
-func removeFile(name string) error {
-	if err := os.Remove(name); err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return errors.Wrap(err, "remove file")
+// RemoveFileIfExists removes file, and does nothing if it does not exist.
+func RemoveFileIfExists(file string) error {
+	err := os.Remove(file)
+	if os.IsNotExist(err) {
+		return nil
 	}
-	return nil
+
+	return errors.Wrapf(err, "remove %s", file)
+}
+
+// ReadFileIfExists returns the trimmed contents of file, or "" if it does not exist.
+func ReadFileIfExists(file string) (string, error) {
+	b, err := os.ReadFile(file)
+	if os.IsNotExist(err) {
+		return "", nil
+	}
+	if err != nil {
+		return "", errors.Wrapf(err, "read %s", file)
+	}
+
+	return strings.TrimSpace(string(b)), nil
 }
 
 func fileExists(name string) (bool, error) {

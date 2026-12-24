@@ -380,3 +380,21 @@ func TestWaitForMySQLReadyState(t *testing.T) {
 		require.ErrorContains(t, err, "read mysql state")
 	})
 }
+
+func TestFileIfExists(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "marker")
+
+	got, err := ReadFileIfExists(file)
+	require.NoError(t, err)
+	assert.Empty(t, got, "missing file")
+	require.NoError(t, RemoveFileIfExists(file), "removing a missing file")
+
+	require.NoError(t, os.WriteFile(file, []byte("cluster1-mysql-2.cluster1-mysql.ns\n"), 0o644))
+	got, err = ReadFileIfExists(file)
+	require.NoError(t, err)
+	assert.Equal(t, "cluster1-mysql-2.cluster1-mysql.ns", got, "contents are trimmed")
+
+	require.NoError(t, RemoveFileIfExists(file))
+	_, err = os.Stat(file)
+	assert.True(t, os.IsNotExist(err), "file removed")
+}
