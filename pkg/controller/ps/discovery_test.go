@@ -156,8 +156,7 @@ func TestDiscoverAnyInstance(t *testing.T) {
 	})
 
 	t.Run("a pod that has not bootstrapped is not tried", func(t *testing.T) {
-		pending := corev1.Pod{}
-		pending.Name = "cluster1-mysql-0"
+		pending := corev1.Pod{Name: "cluster1-mysql-0"}
 		cliCmd := &fakeDiscoverClientCmd{}
 		r := &PerconaServerMySQLReconciler{ClientCmd: cliCmd}
 
