@@ -75,6 +75,7 @@ func TestStoppedReceivers(t *testing.T) {
 	tests := map[string]struct {
 		primary func(*orchestrator.Instance)
 		replica func(*orchestrator.Instance)
+		other   func(*orchestrator.Instance)
 		want    []string
 	}{
 		"receiver gave up while the source was gone": {
@@ -121,6 +122,26 @@ func TestStoppedReceivers(t *testing.T) {
 		"unparsable replica gtid set": {
 			replica: func(r *orchestrator.Instance) { r.ExecutedGtidSet = "garbage" },
 		},
+		"primary downtimed for a switchover": {
+			primary: func(p *orchestrator.Instance) {
+				p.IsDowntimed = true
+				p.DowntimeReason = orchestrator.DowntimeReasonSwitchover
+			},
+		},
+		"another replica has transactions the read-only primary lacks": {
+			other: func(o *orchestrator.Instance) { o.ExecutedGtidSet = uuid + ":1-200" },
+		},
+		"a dead replica has transactions the read-only primary lacks": {
+			other: func(o *orchestrator.Instance) {
+				o.IsLastCheckValid = false
+				o.ExecutedGtidSet = uuid + ":1-200"
+			},
+		},
+		"another replica has transactions the writable primary lacks": {
+			primary: func(p *orchestrator.Instance) { p.ReadOnly = false },
+			other:   func(o *orchestrator.Instance) { o.ExecutedGtidSet = uuid + ":1-200" },
+			want:    []string{"cluster1-mysql-1"},
+		},
 	}
 
 	for name, tt := range tests {
@@ -134,8 +155,15 @@ func TestStoppedReceivers(t *testing.T) {
 				tt.replica(r)
 			}
 
+			instances := []*orchestrator.Instance{p, r}
+			if tt.other != nil {
+				o := stopped("cluster1-mysql-2")
+				tt.other(o)
+				instances = append(instances, o)
+			}
+
 			var got []string
-			for _, instance := range stoppedReceivers(p, []*orchestrator.Instance{p, r}) {
+			for _, instance := range stoppedReceivers(p, instances) {
 				got = append(got, instance.Alias)
 			}
 

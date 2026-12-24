@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -358,6 +359,14 @@ func TestSetFailoverConditionsTellsWhyPrimaryStaysReadOnly(t *testing.T) {
 			assert.Equal(t, without+detail, message(obs))
 		})
 	}
+}
+
+func TestReadOnlyDetailIsBounded(t *testing.T) {
+	detail := readOnlyDetail(failoverObservation{readOnlyReason: strings.Repeat("x", 40000)})
+
+	assert.Equal(t, " The operator does not make the primary writable: "+
+		strings.Repeat("x", maxReadOnlyReason)+"... (cut, see the operator's log)", detail)
+	assert.Less(t, len(detail), 2048, "a condition's message can't be longer than 32768 characters")
 }
 
 func TestSetFailoverConditionsNamesTheDeadline(t *testing.T) {
@@ -1500,6 +1509,7 @@ func TestObserveFailoverTellsWhyPrimaryStaysReadOnly(t *testing.T) {
 	tests := map[string]struct {
 		replicaGTIDs    string
 		autoRecoveryOff bool
+		notInCluster    bool
 		want            string
 	}{
 		"replica has more than the primary": {
@@ -1512,6 +1522,7 @@ func TestObserveFailoverTellsWhyPrimaryStaysReadOnly(t *testing.T) {
 			want:            "cluster1-mysql-1 has transactions the primary lacks: " + uuid + ":6",
 		},
 		"operator is about to make it writable": {replicaGTIDs: uuid + ":1-5"},
+		"primary left the cluster meanwhile":    {replicaGTIDs: uuid + ":1-6", notInCluster: true},
 	}
 
 	for name, tt := range tests {
@@ -1528,17 +1539,21 @@ func TestObserveFailoverTellsWhyPrimaryStaysReadOnly(t *testing.T) {
 				Key: primaryKey, Alias: "cluster1-mysql-0", ClusterName: "cluster1-mysql-0.cluster1-mysql.ns:3306",
 				ReadOnly: true, IsLastCheckValid: true, ExecutedGtidSet: uuid + ":1-5",
 			}
-			instances := toJSON([]*orchestrator.Instance{primary, {
+			instances := []*orchestrator.Instance{primary, {
 				Key:   orchestrator.InstanceKey{Hostname: "cluster1-mysql-1.cluster1-mysql.ns", Port: 3306},
 				Alias: "cluster1-mysql-1", ClusterName: primary.ClusterName, MasterKey: primaryKey,
 				ReadOnly: true, ExecutedGtidSet: tt.replicaGTIDs,
-			}})
+			}}
+			clusterInstances := instances
+			if tt.notInCluster {
+				clusterInstances = instances[1:]
+			}
 
 			r := &PerconaServerMySQLReconciler{
 				Client: fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(readyOrcPod(cr, 0)).Build(),
 				ClientCmd: &fakeDiscoverClientCmd{stdoutByHost: map[string]string{
-					"api/all-instances":  instances,
-					"api/cluster/":       instances,
+					"api/all-instances":  toJSON(instances),
+					"api/cluster/":       toJSON(clusterInstances),
 					"api/master/":        toJSON(primary),
 					"api/audit-recovery": `[]`,
 				}},

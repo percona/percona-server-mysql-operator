@@ -184,6 +184,44 @@ func TestPrimaryWriteableWithDeadReplicas(t *testing.T) {
 			},
 			err: "cluster1-mysql-1 has transactions the primary lacks: " + uuid + ":188-200",
 		},
+		"reachable replica has transactions the primary lacks": {
+			size: 2,
+			instances: func(p *orchestrator.Instance) []*orchestrator.Instance {
+				r := deadReplica("cluster1-mysql-1", replica)
+				r.IsLastCheckValid = true
+				r.ExecutedGtidSet = uuid + ":1-200"
+				return []*orchestrator.Instance{p, r}
+			},
+			err: "cluster1-mysql-1 has transactions the primary lacks: " + uuid + ":188-200",
+		},
+		"downscaled replica is still reachable": {
+			size: 2,
+			instances: func(p *orchestrator.Instance) []*orchestrator.Instance {
+				r := deadReplica("cluster1-mysql-2", "cluster1-mysql-2.cluster1-mysql.ns")
+				r.IsLastCheckValid = true
+				return []*orchestrator.Instance{p, deadReplica("cluster1-mysql-1", replica), r}
+			},
+			err: "cluster1-mysql-2 is reachable, leaving it to orchestrator",
+		},
+		"downscaled replica has transactions the primary lacks": {
+			size: 2,
+			instances: func(p *orchestrator.Instance) []*orchestrator.Instance {
+				r := deadReplica("cluster1-mysql-2", "cluster1-mysql-2.cluster1-mysql.ns")
+				r.ExecutedGtidSet = uuid + ":1-200"
+				return []*orchestrator.Instance{p, deadReplica("cluster1-mysql-1", replica), r}
+			},
+			err: "cluster1-mysql-2 has transactions the primary lacks: " + uuid + ":188-200",
+		},
+		"downscaled replica is down": {
+			size: 2,
+			instances: func(p *orchestrator.Instance) []*orchestrator.Instance {
+				return []*orchestrator.Instance{
+					p,
+					deadReplica("cluster1-mysql-1", replica),
+					deadReplica("cluster1-mysql-2", "cluster1-mysql-2.cluster1-mysql.ns"),
+				}
+			},
+		},
 		"unparsable replica gtid set": {
 			size: 2,
 			instances: func(p *orchestrator.Instance) []*orchestrator.Instance {

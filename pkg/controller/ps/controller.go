@@ -1792,12 +1792,10 @@ func (r *PerconaServerMySQLReconciler) reconcileReplication(ctx context.Context,
 		return errors.Wrap(err, "get mysql pods")
 	}
 
-	if err := r.discoverAnyInstance(ctx, cr, pod, mysqlPods); err != nil {
+	err = r.discoverAnyInstance(ctx, cr, pod, mysqlPods)
+	if err != nil && (!mysqlUnreachable(err) || !r.readOnlyPrimaryReachable(ctx, cr, pod)) {
 		switch {
 		case errors.Is(err, errNoBootstrappedMySQL):
-			if r.readOnlyPrimaryReachable(ctx, cr, pod) {
-				break
-			}
 			log.Info("mysql is not ready, no bootstrapped pod. skip")
 			return nil
 		case errors.Is(err, orchestrator.ErrUnauthorized):
@@ -1867,13 +1865,16 @@ func (r *PerconaServerMySQLReconciler) reconcileReplication(ctx context.Context,
 		}
 	}
 
-	if err := r.reconcileStoppedReceivers(ctx, cr, pod, primary, clusterInstances); err != nil {
-		return errors.Wrap(err, "reconcile stopped receivers")
-	}
+	// a takeover may have replaced the primary since it was read
+	if current := findInstance(primary.Key, clusterInstances); current != nil {
+		if err := r.reconcileStoppedReceivers(ctx, cr, pod, current, clusterInstances); err != nil {
+			return errors.Wrap(err, "reconcile stopped receivers")
+		}
 
-	if cr.MySQLSpec().Size > 1 && primary.ReadOnly {
-		if err := r.reconcileReadOnlyPrimary(ctx, cr, pod, primary, clusterInstances, mysqlPods); err != nil {
-			return errors.Wrap(err, "reconcile read-only primary")
+		if cr.MySQLSpec().Size > 1 && current.ReadOnly {
+			if err := r.reconcileReadOnlyPrimary(ctx, cr, pod, current, clusterInstances, mysqlPods); err != nil {
+				return errors.Wrap(err, "reconcile read-only primary")
+			}
 		}
 	}
 
@@ -1904,6 +1905,17 @@ func (r *PerconaServerMySQLReconciler) reconcileReplication(ctx context.Context,
 }
 
 var errNoBootstrappedMySQL = errors.New("no bootstrapped mysql pod")
+
+// mysqlUnreachable tells whether discovery failed because no mysql was up to
+// answer, not because orchestrator was turned away or failed itself
+func mysqlUnreachable(err error) bool {
+	return errors.Is(err, errNoBootstrappedMySQL) ||
+		errors.Is(err, orchestrator.ErrBadConn) ||
+		errors.Is(err, orchestrator.ErrNoSuchHost) ||
+		errors.Is(err, orchestrator.ErrTimeout) ||
+		errors.Is(err, orchestrator.ErrConnectionRefused) ||
+		errors.Is(err, orchestrator.ErrServerShutdown)
+}
 
 // discoverAnyInstance makes sure orchestrator knows at least one instance.
 // pods are discovered by their own address, not the service: orchestrator

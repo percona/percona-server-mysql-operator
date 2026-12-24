@@ -159,12 +159,17 @@ func inTakeover(primary *orchestrator.Instance) bool {
 // leaves it out because the cluster was renamed. A failover can leave the dead
 // primary in place, but not writable.
 func stillPrimary(primary *orchestrator.Instance, instances []*orchestrator.Instance) bool {
+	current := findInstance(primary.Key, instances)
+	return current != nil && current.MasterKey == primary.MasterKey && hasWritablePrimary(current) && !inTakeover(current)
+}
+
+func findInstance(key orchestrator.InstanceKey, instances []*orchestrator.Instance) *orchestrator.Instance {
 	for _, instance := range instances {
-		if instance.Key == primary.Key {
-			return instance.MasterKey == primary.MasterKey && hasWritablePrimary(instance) && !inTakeover(instance)
+		if instance.Key == key {
+			return instance
 		}
 	}
-	return false
+	return nil
 }
 
 func isSwitchover(primary *orchestrator.Instance) bool {
@@ -454,6 +459,10 @@ func promotedReplica(f orchestrator.Failover) string {
 	return f.Candidate
 }
 
+// maxReadOnlyReason bounds the reason in a condition's message, which the api
+// limits to 32768 characters: a fragmented gtid set can be longer
+const maxReadOnlyReason = 1024
+
 // readOnlyDetail is the sentence about a read-only primary that ends the
 // condition's message.
 func readOnlyDetail(obs failoverObservation) string {
@@ -461,7 +470,12 @@ func readOnlyDetail(obs failoverObservation) string {
 		return ""
 	}
 
-	return " The operator does not make the primary writable: " + obs.readOnlyReason
+	reason := obs.readOnlyReason
+	if len(reason) > maxReadOnlyReason {
+		reason = reason[:maxReadOnlyReason] + "... (cut, see the operator's log)"
+	}
+
+	return " The operator does not make the primary writable: " + reason
 }
 
 func setFailoverAborted(conds *[]metav1.Condition, writable metav1.Condition, obs failoverObservation) {

@@ -30,6 +30,12 @@ func TestReconcileReplicationReadOnlyPrimary(t *testing.T) {
 		bootstrapped bool
 		unknown      bool
 		primary      func(*orchestrator.Instance)
+		// inCluster changes the primary in the cluster list, read after api/master
+		inCluster func(*orchestrator.Instance)
+		// notInCluster leaves the primary out of the cluster list
+		notInCluster bool
+		// peerDiscover is orchestrator's answer to discovering a bootstrapped peer
+		peerDiscover string
 		writable     bool
 	}{
 		"primary bootstrapped":                   {size: 2, bootstrapped: true, writable: true},
@@ -37,6 +43,29 @@ func TestReconcileReplicationReadOnlyPrimary(t *testing.T) {
 		"primary is not up yet": {
 			size:    2,
 			primary: func(p *orchestrator.Instance) { p.IsLastCheckValid = false },
+		},
+		"primary marked for a takeover meanwhile": {
+			size: 2, bootstrapped: true,
+			inCluster: func(p *orchestrator.Instance) {
+				p.IsDowntimed = true
+				p.DowntimeReason = orchestrator.DowntimeReasonSwitchover
+			},
+		},
+		"primary demoted meanwhile": {
+			size: 2, bootstrapped: true,
+			inCluster: func(p *orchestrator.Instance) {
+				p.MasterKey = orchestrator.InstanceKey{Hostname: "cluster1-mysql-1.cluster1-mysql.ns", Port: 3306}
+			},
+		},
+		"primary left the cluster meanwhile": {size: 2, bootstrapped: true, notInCluster: true},
+		"bootstrapped peer refuses connections": {
+			size:         2,
+			peerDiscover: `{"Code":"ERROR","Message":"dial tcp 10.0.0.1:33062: connect: connection refused"}`,
+			writable:     true,
+		},
+		"bootstrapped peer turns orchestrator away": {
+			size:         2,
+			peerDiscover: `{"Code":"ERROR","Message":"Unauthorized"}`,
 		},
 		"orchestrator does not know the cluster": {size: 2, unknown: true},
 		"single node bootstrapped":               {size: 1, bootstrapped: true, writable: true},
@@ -85,7 +114,7 @@ func TestReconcileReplicationReadOnlyPrimary(t *testing.T) {
 				mysql1 := bootstrappedPod("cluster1-mysql-1")
 				mysql1.Labels = mysql.MatchLabels(cr)
 				mysql1.Labels[naming.LabelMySQLPrimary] = "true"
-				mysql1.Status.ContainerStatuses[0].Started = new(false)
+				mysql1.Status.ContainerStatuses[0].Started = new(tt.peerDiscover != "")
 				objs = append(objs, &mysql1)
 				instances = append(instances, &orchestrator.Instance{
 					Key:             orchestrator.InstanceKey{Hostname: "cluster1-mysql-1.cluster1-mysql.ns", Port: 3306},
@@ -102,9 +131,19 @@ func TestReconcileReplicationReadOnlyPrimary(t *testing.T) {
 				require.NoError(t, err)
 				return string(b)
 			}
+			later := *primary
+			if tt.inCluster != nil {
+				tt.inCluster(&later)
+			}
+			clusterInstances := append([]*orchestrator.Instance{&later}, instances[1:]...)
+			if tt.notInCluster {
+				clusterInstances = instances[1:]
+			}
+
 			cliCmd := &fakeDiscoverClientCmd{stdoutByHost: map[string]string{
+				"api/discover/":      tt.peerDiscover,
 				"api/all-instances":  toJSON(instances),
-				"api/cluster/":       toJSON(instances),
+				"api/cluster/":       toJSON(clusterInstances),
 				"api/master/":        toJSON(primary),
 				"api/audit-recovery": `[]`,
 			}}

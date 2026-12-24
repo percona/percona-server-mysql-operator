@@ -28,14 +28,20 @@ func lostSource(lastIOError string) bool {
 // primary writable only once a replica replicates, so they have to be started
 // again. a replica holding transactions the primary lacks is left alone: its
 // source was replaced, not restarted. so is every replica of a primary that has
-// a source itself: starting one could close a replication ring
+// a source itself: starting one could close a replication ring. a read-only
+// primary must have the transactions of every instance, not only of the one
+// that is started: a single replicating replica makes it writable
 func stoppedReceivers(primary *orchestrator.Instance, instances []*orchestrator.Instance) []*orchestrator.Instance {
-	if !primary.IsLastCheckValid || primary.MasterKey.Hostname != "" {
+	if !primary.IsLastCheckValid || primary.MasterKey.Hostname != "" || inTakeover(primary) {
 		return nil
 	}
 
 	primaryGTIDs, err := gtid.Parse(primary.ExecutedGtidSet)
 	if err != nil {
+		return nil
+	}
+
+	if primary.ReadOnly && primaryHasEveryTransaction(primary, instances) != nil {
 		return nil
 	}
 

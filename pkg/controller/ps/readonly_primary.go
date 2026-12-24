@@ -45,45 +45,61 @@ func primaryWriteableWithDeadReplicas(
 		}
 	}
 
-	byAlias := make(map[string]*orchestrator.Instance, len(instances))
+	known := map[string]struct{}{primary.Alias: {}}
 	for _, instance := range instances {
-		if instance.Alias == primary.Alias {
-			continue
-		}
-		if !instance.ReadOnly {
+		if instance.Alias != primary.Alias && !instance.ReadOnly {
 			return errors.Errorf("%s is writable", instance.Alias)
 		}
-		byAlias[instance.Alias] = instance
+		known[instance.Alias] = struct{}{}
 	}
 
+	if err := primaryHasEveryTransaction(primary, instances); err != nil {
+		return err
+	}
+
+	// not only the pods within the size: a downscale may not have removed the
+	// others yet
+	for _, replica := range instances {
+		if replica.Alias == primary.Alias {
+			continue
+		}
+		if replica.IsLastCheckValid {
+			return errors.Errorf("%s is reachable, leaving it to orchestrator", replica.Alias)
+		}
+		if replica.MasterKey.Hostname != primary.Key.Hostname {
+			return errors.Errorf("%s replicated from %s, not the primary", replica.Alias, replica.MasterKey.Hostname)
+		}
+	}
+
+	for i := range int(cr.MySQLSpec().Size) {
+		name := mysql.PodName(cr, i)
+		if _, ok := known[name]; !ok {
+			return errors.Errorf("orchestrator does not know %s", name)
+		}
+	}
+
+	return nil
+}
+
+// primaryHasEveryTransaction returns an error naming the first instance that
+// was last seen with transactions the primary lacks.
+func primaryHasEveryTransaction(primary *orchestrator.Instance, instances []*orchestrator.Instance) error {
 	primaryGTIDs, err := gtid.Parse(primary.ExecutedGtidSet)
 	if err != nil {
 		return errors.Wrap(err, "parse primary gtid set")
 	}
 
-	for i := range int(cr.MySQLSpec().Size) {
-		name := mysql.PodName(cr, i)
-		if name == primary.Alias {
+	for _, instance := range instances {
+		if instance.Alias == primary.Alias {
 			continue
 		}
 
-		replica, ok := byAlias[name]
-		if !ok {
-			return errors.Errorf("orchestrator does not know %s", name)
-		}
-		if replica.IsLastCheckValid {
-			return errors.Errorf("%s is reachable, leaving it to orchestrator", name)
-		}
-		if replica.MasterKey.Hostname != primary.Key.Hostname {
-			return errors.Errorf("%s replicated from %s, not the primary", name, replica.MasterKey.Hostname)
-		}
-
-		replicaGTIDs, err := gtid.Parse(replica.ExecutedGtidSet)
+		gtids, err := gtid.Parse(instance.ExecutedGtidSet)
 		if err != nil {
-			return errors.Wrapf(err, "parse %s gtid set", name)
+			return errors.Wrapf(err, "parse %s gtid set", instance.Alias)
 		}
-		if !replicaGTIDs.IsSubsetOf(primaryGTIDs) {
-			return errors.Errorf("%s has transactions the primary lacks: %s", name, replicaGTIDs.Subtract(primaryGTIDs))
+		if !gtids.IsSubsetOf(primaryGTIDs) {
+			return errors.Errorf("%s has transactions the primary lacks: %s", instance.Alias, gtids.Subtract(primaryGTIDs))
 		}
 	}
 
@@ -107,13 +123,19 @@ func (r *PerconaServerMySQLReconciler) readOnlyReason(
 		return ""
 	}
 
+	current := findInstance(primary.Key, instances)
+	if current == nil {
+		log.V(1).Info("The primary is no longer in the cluster", "primary", primary.Alias)
+		return ""
+	}
+
 	recs, err := orchestrator.UnacknowledgedRecoveries(ctx, r.ClientCmd, orcPod, cr.ClusterHint())
 	if err != nil {
 		log.V(1).Info("Could not get the unacknowledged recoveries", "error", err.Error())
 		return ""
 	}
 
-	if err := primaryWriteableWithDeadReplicas(cr, primary, instances, recs); err != nil {
+	if err := primaryWriteableWithDeadReplicas(cr, current, instances, recs); err != nil {
 		return err.Error()
 	}
 
@@ -165,8 +187,8 @@ func (r *PerconaServerMySQLReconciler) makePrimaryWriteable(
 }
 
 // readOnlyPrimaryReachable tells whether orchestrator reaches a read-only
-// primary although no pod has bootstrapped. the primary's bootstrap waits for
-// its unreachable peers until some peer, itself included, is writable
+// primary although no pod could be discovered. the primary's bootstrap waits
+// for its unreachable peers until some peer, itself included, is writable
 func (r *PerconaServerMySQLReconciler) readOnlyPrimaryReachable(
 	ctx context.Context,
 	cr *apiv1.PerconaServerMySQL,
