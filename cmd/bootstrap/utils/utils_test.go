@@ -380,3 +380,42 @@ func TestWaitForMySQLReadyState(t *testing.T) {
 		require.ErrorContains(t, err, "read mysql state")
 	})
 }
+
+func TestFileIfExists(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "marker")
+
+	got, err := ReadFileIfExists(file)
+	require.NoError(t, err)
+	assert.Empty(t, got, "missing file")
+	require.NoError(t, RemoveFileIfExists(file), "removing a missing file")
+
+	require.NoError(t, os.WriteFile(file, []byte("cluster1-mysql-2.cluster1-mysql.ns\n"), 0o644))
+	got, err = ReadFileIfExists(file)
+	require.NoError(t, err)
+	assert.Equal(t, "cluster1-mysql-2.cluster1-mysql.ns", got, "contents are trimmed")
+
+	require.NoError(t, RemoveFileIfExists(file))
+	_, err = os.Stat(file)
+	assert.True(t, os.IsNotExist(err), "file removed")
+}
+
+func TestWriteFileDurably(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "marker")
+
+	require.NoError(t, WriteFileDurably(file, []byte("first\n"), 0o644))
+	got, err := ReadFileIfExists(file)
+	require.NoError(t, err)
+	assert.Equal(t, "first", got)
+
+	info, err := os.Stat(file)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o644), info.Mode().Perm(), "mode")
+
+	require.NoError(t, WriteFileDurably(file, []byte("second\n"), 0o644))
+	got, err = ReadFileIfExists(file)
+	require.NoError(t, err)
+	assert.Equal(t, "second", got, "overwritten")
+
+	assert.Error(t, WriteFileDurably(filepath.Join(dir, "missing", "marker"), []byte("x"), 0o644), "missing directory")
+}

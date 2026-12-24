@@ -87,6 +87,11 @@ const (
 
 const ClusterSetRecoveryFile = "/var/lib/mysql/clusterset-recovery"
 
+// AwaitedSourceFile names the source an async pod replicated from before
+// bootstrap reset its channel to stand alone, while that source had not come
+// back. Async split recovery removes it from the pods it restarts.
+const AwaitedSourceFile = "/var/lib/mysql/awaited-source"
+
 func InternalHAProxyConfigMapName(clusterName string) string {
 	return "internal-haproxy-config-" + clusterName
 }

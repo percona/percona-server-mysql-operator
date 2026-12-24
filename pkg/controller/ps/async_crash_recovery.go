@@ -135,6 +135,17 @@ func (r *PerconaServerMySQLReconciler) recoverAsyncSplitTopology(ctx context.Con
 		}
 	}
 
+	// Bootstrap leaves a marker naming the source a pod waited for when it
+	// stood alone, and a pod with that marker stands alone again for as long
+	// as the source is missing. Every pod is up and the kept one holds every
+	// transaction, so a source still missing is not part of the cluster any
+	// more: remove the markers, or the restarted pods would never rejoin.
+	for _, i := range sources {
+		if err := r.removeAwaitedSource(ctx, &pods[i]); err != nil {
+			return err
+		}
+	}
+
 	for _, i := range sources {
 		if i == keep {
 			continue
@@ -145,6 +156,16 @@ func (r *PerconaServerMySQLReconciler) recoverAsyncSplitTopology(ctx context.Con
 		}
 		r.Recorder.Eventf(cr, corev1.EventTypeNormal, "AsyncReplicaRestart", "Restarting %s to rejoin %s", pod.Name, pods[keep].Name)
 	}
+	return nil
+}
+
+func (r *PerconaServerMySQLReconciler) removeAwaitedSource(ctx context.Context, pod *corev1.Pod) error {
+	var stdout, stderr bytes.Buffer
+	cmd := []string{"rm", "-f", naming.AwaitedSourceFile}
+	if err := r.ClientCmd.Exec(ctx, pod, mysql.AppName, cmd, nil, &stdout, &stderr, false); err != nil {
+		return errors.Wrapf(err, "remove awaited source marker on %s: %s", pod.Name, stderr.String())
+	}
+
 	return nil
 }
 

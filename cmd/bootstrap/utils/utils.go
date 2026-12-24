@@ -218,7 +218,7 @@ func checkClustersetRecovery(clusterSetRecoveryFile string, recoveryFiles []stri
 	}
 
 	for _, f := range recoveryFiles {
-		if err := removeFile(f); err != nil {
+		if err := RemoveFileIfExists(f); err != nil {
 			return errors.Wrap(err, "remove file")
 		}
 	}
@@ -240,14 +240,58 @@ func LockExists(lockName string) (bool, error) {
 	return fileExists(fmt.Sprintf("/var/lib/mysql/%s.lock", lockName))
 }
 
-func removeFile(name string) error {
-	if err := os.Remove(name); err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return errors.Wrap(err, "remove file")
+// RemoveFileIfExists removes file, and does nothing if it does not exist.
+func RemoveFileIfExists(file string) error {
+	err := os.Remove(file)
+	if os.IsNotExist(err) {
+		return nil
 	}
-	return nil
+
+	return errors.Wrapf(err, "remove %s", file)
+}
+
+// ReadFileIfExists returns the trimmed contents of file, or "" if it does not exist.
+func ReadFileIfExists(file string) (string, error) {
+	b, err := os.ReadFile(file)
+	if os.IsNotExist(err) {
+		return "", nil
+	}
+	if err != nil {
+		return "", errors.Wrapf(err, "read %s", file)
+	}
+
+	return strings.TrimSpace(string(b)), nil
+}
+
+// WriteFileDurably writes data to file and returns once the contents and the
+// directory entry are on disk. It is not atomic: a crash before it returns can
+// leave the file empty or partially written.
+func WriteFileDurably(file string, data []byte, perm os.FileMode) error {
+	f, err := os.OpenFile(file, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, perm)
+	if err != nil {
+		return errors.Wrapf(err, "open %s", file)
+	}
+	if _, err := f.Write(data); err != nil {
+		f.Close() //nolint:errcheck
+		return errors.Wrapf(err, "write %s", file)
+	}
+	if err := f.Sync(); err != nil {
+		f.Close() //nolint:errcheck
+		return errors.Wrapf(err, "sync %s", file)
+	}
+	if err := f.Close(); err != nil {
+		return errors.Wrapf(err, "close %s", file)
+	}
+
+	// Syncing the file does not persist its name in a newly created entry.
+	dir := filepath.Dir(file)
+	d, err := os.Open(dir)
+	if err != nil {
+		return errors.Wrapf(err, "open %s", dir)
+	}
+	defer d.Close() //nolint:errcheck
+
+	return errors.Wrapf(d.Sync(), "sync %s", dir)
 }
 
 func fileExists(name string) (bool, error) {

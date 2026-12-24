@@ -358,6 +358,60 @@ func TestChoosePrimary(t *testing.T) {
 	}
 }
 
+func TestChoosePrimaryWhileASourceIsMissing(t *testing.T) {
+	const (
+		behind = selfUUID + ":1-100"
+		ahead  = selfUUID + ":1-200"
+	)
+
+	// host2 was the primary. Under OrderedReady it is recreated last, so it
+	// is not in DNS yet while host0 and host1 boot.
+	peers := sets.New(host0, host1)
+	gtids := map[string]string{host0: ahead, host1: behind}
+	results := map[[2]string]string{
+		{behind, ahead}:  "",
+		{ahead, behind}:  selfUUID + ":101-200",
+		{ahead, ahead}:   "",
+		{behind, behind}: "",
+	}
+
+	tests := map[string]struct {
+		sources map[string]string
+		want    string
+	}{
+		"our channel names a pod that has not come back": {
+			sources: map[string]string{host1: host2},
+			want:    host1,
+		},
+		"a peer's channel names a pod that has not come back": {
+			sources: map[string]string{host0: host2},
+			want:    host1,
+		},
+		"a channel naming a reachable peer still elects": {
+			sources: map[string]string{host1: host0},
+			want:    host0,
+		},
+		"a channel naming a host outside the cluster still elects": {
+			sources: map[string]string{host1: "db.example.com"},
+			want:    host0,
+		},
+		"no channels elect the complete peer": {
+			want: host0,
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			s := &fakeSubtractor{t: t, results: results}
+
+			got, err := choosePrimary(t.Context(), s, host1, peers, "", "", gtids, tt.sources)
+
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
 func TestOrderDonors(t *testing.T) {
 	const (
 		behind = selfUUID + ":1-10"
@@ -568,7 +622,7 @@ func TestReadTopology(t *testing.T) {
 				return p, nil
 			}
 
-			primary, donors, err := readTopology(t.Context(), tt.fqdn, peers, connect)
+			primary, donors, err := readTopology(t.Context(), tt.fqdn, peers, "", connect)
 
 			for _, p := range opened {
 				assert.True(t, p.closed, "connection to %s left open", p.host)
@@ -582,6 +636,175 @@ func TestReadTopology(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, tt.wantPrimary, primary)
 			assert.Equal(t, tt.wantDonors, donors)
+		})
+	}
+}
+
+// TestReadTopologyFullRestart replays a full restart under OrderedReady where
+// host2 was the primary and host0 is ahead of host1. The pods come back in
+// ordinal order, so host2 is not in DNS until the last step. Each earlier pod
+// has to stand alone: if host1 followed host0, Orchestrator would make host0
+// writable without host2's transactions and host2 could never rejoin.
+// Standing alone resets the channel, so a pod that boots again before host2
+// is back only knows its source from the marker bootstrap left behind.
+func TestReadTopologyFullRestart(t *testing.T) {
+	const (
+		gtid100 = selfUUID + ":1-100"
+		gtid200 = selfUUID + ":1-200"
+		gtid300 = selfUUID + ":1-300"
+	)
+
+	subtract := map[[2]string]string{
+		{gtid100, gtid100}: "",
+		{gtid100, gtid200}: "",
+		{gtid100, gtid300}: "",
+		{gtid200, gtid100}: selfUUID + ":101-200",
+		{gtid200, gtid200}: "",
+		{gtid200, gtid300}: "",
+		{gtid300, gtid100}: selfUUID + ":101-300",
+		{gtid300, gtid200}: selfUUID + ":201-300",
+		{gtid300, gtid300}: "",
+	}
+
+	steps := []struct {
+		name        string
+		fqdn        string
+		awaited     string
+		peers       map[string]*fakePeer
+		wantPrimary string
+		wantDonors  []string
+	}{
+		{
+			name: "host0 boots alone and stands alone",
+			fqdn: host0,
+			peers: map[string]*fakePeer{
+				host0: {status: mysqldb.ReplicationStatusStopped, source: host2, host: host0, gtid: gtid200},
+			},
+			wantPrimary: host0,
+			wantDonors:  []string{},
+		},
+		{
+			name: "host1 does not follow host0 while its own source is missing",
+			fqdn: host1,
+			peers: map[string]*fakePeer{
+				host0: {status: mysqldb.ReplicationStatusNotInitiated, host: host0, gtid: gtid200},
+				host1: {status: mysqldb.ReplicationStatusStopped, source: host2, host: host1, gtid: gtid100},
+			},
+			wantPrimary: host1,
+			wantDonors:  []string{host0},
+		},
+		{
+			name:    "host1 boots again and still does not follow host0",
+			fqdn:    host1,
+			awaited: host2,
+			peers: map[string]*fakePeer{
+				host0: {status: mysqldb.ReplicationStatusNotInitiated, host: host0, gtid: gtid200},
+				host1: {status: mysqldb.ReplicationStatusNotInitiated, host: host1, gtid: gtid100},
+			},
+			wantPrimary: host1,
+			wantDonors:  []string{host0},
+		},
+		{
+			name: "host2 comes back holding every transaction",
+			fqdn: host2,
+			peers: map[string]*fakePeer{
+				host0: {status: mysqldb.ReplicationStatusNotInitiated, host: host0, gtid: gtid200},
+				host1: {status: mysqldb.ReplicationStatusNotInitiated, host: host1, gtid: gtid100},
+				host2: {status: mysqldb.ReplicationStatusNotInitiated, host: host2, gtid: gtid300},
+			},
+			wantPrimary: host2,
+			wantDonors:  []string{},
+		},
+	}
+
+	for _, step := range steps {
+		t.Run(step.name, func(t *testing.T) {
+			s := &fakeSubtractor{t: t, results: subtract}
+			peers := sets.New[string]()
+			for host, p := range step.peers {
+				p.fakeSubtractor = s
+				peers.Insert(host)
+			}
+			connect := func(_ context.Context, host string) (topologyPeer, error) {
+				return step.peers[host], nil
+			}
+
+			primary, donors, err := readTopology(t.Context(), step.fqdn, peers, step.awaited, connect)
+
+			require.NoError(t, err)
+			assert.Equal(t, step.wantPrimary, primary)
+			assert.Equal(t, step.wantDonors, donors)
+		})
+	}
+}
+
+func TestReadTopologyAwaitedSource(t *testing.T) {
+	executed := donorUUID + ":1-8411"
+	subtract := map[[2]string]string{{executed, executed}: ""}
+
+	tests := map[string]struct {
+		awaited     string
+		source      string
+		wantPrimary string
+	}{
+		// The reported case: host0 and host1 hold the same transactions, and
+		// host1 boots a second time after standing alone.
+		"a marker naming a pod that has not come back keeps us alone": {
+			awaited:     host2,
+			wantPrimary: host1,
+		},
+		"a marker naming a reachable peer does not stop the election": {
+			awaited:     host0,
+			wantPrimary: host0,
+		},
+		"our channel outranks the marker": {
+			awaited:     host2,
+			source:      host0,
+			wantPrimary: host0,
+		},
+		"without a marker or channel the election runs": {
+			wantPrimary: host0,
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			s := &fakeSubtractor{t: t, results: subtract}
+			reachable := map[string]*fakePeer{
+				host0: {fakeSubtractor: s, status: mysqldb.ReplicationStatusNotInitiated, host: host0, gtid: executed},
+				host1: {fakeSubtractor: s, status: mysqldb.ReplicationStatusNotInitiated, host: host1, gtid: executed},
+			}
+			if tt.source != "" {
+				reachable[host1].status = mysqldb.ReplicationStatusStopped
+				reachable[host1].source = tt.source
+			}
+			connect := func(_ context.Context, host string) (topologyPeer, error) {
+				return reachable[host], nil
+			}
+
+			primary, _, err := readTopology(t.Context(), host1, sets.New(host0, host1), tt.awaited, connect)
+
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantPrimary, primary)
+		})
+	}
+}
+
+func TestSourceToRemember(t *testing.T) {
+	tests := map[string]struct {
+		source string
+		want   string
+	}{
+		"another pod of the cluster":  {source: host2, want: host2},
+		"no channel":                  {source: "", want: ""},
+		"a channel naming ourselves":  {source: host1, want: ""},
+		"a host outside the cluster":  {source: "db.example.com", want: ""},
+		"a pod of a different domain": {source: "cluster1-mysql-2.cluster1-mysql.other-ns", want: ""},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, tt.want, sourceToRemember(host1, tt.source))
 		})
 	}
 }
