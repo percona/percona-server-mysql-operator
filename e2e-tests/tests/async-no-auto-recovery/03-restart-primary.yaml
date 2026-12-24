@@ -1,0 +1,55 @@
+apiVersion: kuttl.dev/v1beta1
+kind: TestStep
+timeout: 900
+commands:
+  - script: |-
+      set -o errexit
+      set -o xtrace
+
+      source ../../functions
+
+      cluster=$(get_cluster_name)
+      wait_cluster_consistency_async "${cluster}" 3 3
+
+      primary=$(get_primary_from_label)
+
+      # A restarted primary comes back read-only. Orchestrator's
+      # RecoverNonWriteableMaster isn't gated by the recovery filters, so it
+      # still clears that with autoRecovery off; otherwise every restart of the
+      # primary would be an outage.
+      kubectl -n "${NAMESPACE}" delete pod "${primary}"
+
+      wait_cluster_consistency_async "${cluster}" 3 3
+
+      retry=0
+      until [[ $(run_mysql "SELECT @@read_only" "-h ${primary}.${cluster}-mysql") == "0" ]]; do
+          if [[ ${retry} -ge 60 ]]; then
+              echo "${primary} stayed read-only after its restart"
+              exit 1
+          fi
+          sleep 5
+          retry=$((retry + 1))
+      done
+
+      retry=0
+      until [[ $(get_cluster_condition "${cluster}" PrimaryWritable) == "True" ]]; do
+          if [[ ${retry} -ge 24 ]]; then
+              echo "PrimaryWritable never went back to True"
+              kubectl -n "${NAMESPACE}" get ps "${cluster}" -o jsonpath='{.status.conditions}'
+              exit 1
+          fi
+          sleep 5
+          retry=$((retry + 1))
+      done
+
+      # the recreated pod starts without the label, it comes back once the
+      # primary is writable
+      retry=0
+      until check_primary_label "${primary}"; do
+          if [[ ${retry} -ge 12 ]]; then
+              exit 1
+          fi
+          sleep 5
+          retry=$((retry + 1))
+      done
+    timeout: 900
