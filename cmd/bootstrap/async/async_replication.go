@@ -168,8 +168,10 @@ func Bootstrap(ctx context.Context) error {
 			return errors.Wrap(err, "get replication source")
 		}
 		if source = sourceToRemember(fqdn, source); source != "" {
-			if err := os.WriteFile(naming.AwaitedSourceFile, []byte(source+"\n"), 0o644); err != nil {
-				return errors.Wrapf(err, "write %s", naming.AwaitedSourceFile)
+			// RESET REPLICA ALL is durable once it commits, so the marker
+			// must be on disk before it runs.
+			if err := utils.WriteFileDurably(naming.AwaitedSourceFile, []byte(source+"\n"), 0o644); err != nil {
+				return errors.Wrap(err, "record awaited source")
 			}
 			log.Printf("Recorded %s as the source to wait for", source)
 		}

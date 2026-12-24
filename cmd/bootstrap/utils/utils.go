@@ -263,6 +263,37 @@ func ReadFileIfExists(file string) (string, error) {
 	return strings.TrimSpace(string(b)), nil
 }
 
+// WriteFileDurably writes data to file and returns once the contents and the
+// directory entry are on disk. It is not atomic: a crash before it returns can
+// leave the file empty or partially written.
+func WriteFileDurably(file string, data []byte, perm os.FileMode) error {
+	f, err := os.OpenFile(file, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, perm)
+	if err != nil {
+		return errors.Wrapf(err, "open %s", file)
+	}
+	if _, err := f.Write(data); err != nil {
+		f.Close() //nolint:errcheck
+		return errors.Wrapf(err, "write %s", file)
+	}
+	if err := f.Sync(); err != nil {
+		f.Close() //nolint:errcheck
+		return errors.Wrapf(err, "sync %s", file)
+	}
+	if err := f.Close(); err != nil {
+		return errors.Wrapf(err, "close %s", file)
+	}
+
+	// Syncing the file does not persist its name in a newly created entry.
+	dir := filepath.Dir(file)
+	d, err := os.Open(dir)
+	if err != nil {
+		return errors.Wrapf(err, "open %s", dir)
+	}
+	defer d.Close() //nolint:errcheck
+
+	return errors.Wrapf(d.Sync(), "sync %s", dir)
+}
+
 func fileExists(name string) (bool, error) {
 	_, err := os.Stat(name)
 	if err != nil {

@@ -398,3 +398,24 @@ func TestFileIfExists(t *testing.T) {
 	_, err = os.Stat(file)
 	assert.True(t, os.IsNotExist(err), "file removed")
 }
+
+func TestWriteFileDurably(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "marker")
+
+	require.NoError(t, WriteFileDurably(file, []byte("first\n"), 0o644))
+	got, err := ReadFileIfExists(file)
+	require.NoError(t, err)
+	assert.Equal(t, "first", got)
+
+	info, err := os.Stat(file)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o644), info.Mode().Perm(), "mode")
+
+	require.NoError(t, WriteFileDurably(file, []byte("second\n"), 0o644))
+	got, err = ReadFileIfExists(file)
+	require.NoError(t, err)
+	assert.Equal(t, "second", got, "overwritten")
+
+	assert.Error(t, WriteFileDurably(filepath.Join(dir, "missing", "marker"), []byte("x"), 0o644), "missing directory")
+}
