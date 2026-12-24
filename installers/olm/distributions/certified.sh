@@ -4,6 +4,8 @@ set -euo pipefail
 
 # Certified bundles resolve their images through the Red Hat catalog.
 redhat_release="${CSV_VERSION:-${VERSION}}"
+# The first version in the certified catalog; v0.x tech-preview tags are older.
+redhat_skips_min_version="${REDHAT_SKIPS_MIN_VERSION:-1.0.0}"
 redhat_registry="${REDHAT_REGISTRY:-registry.connect.redhat.com}"
 redhat_catalog_api="${REDHAT_CATALOG_API:-https://catalog.redhat.com/api/containers/v1}"
 redhat_catalog_curl_timeout="${REDHAT_CATALOG_CURL_TIMEOUT:-20}"
@@ -317,18 +319,65 @@ build_redhat_related_images() {
 		}'
 }
 
+# The certified catalog builds the upgrade graph in replaces mode: only the
+# bundles named in replaces or spec.skips stay in the channel. olm.skipRange
+# without replaces drops every older bundle, so certified bundles list every older
+# version in spec.skips: each vX.Y.Z git tag from REDHAT_SKIPS_MIN_VERSION up
+# to, but not including, the bundle version.
+build_redhat_skips() {
+	local min_version="v${redhat_skips_min_version#v}"
+	local current_version="v${redhat_release#v}"
+	local skips
+
+	log "Building Red Hat skips from ${min_version} up to ${current_version}"
+
+	skips="$(
+		git -C "${repo_root}" tag --list 'v*' \
+			| jq -Rsc \
+				--arg min_version "${min_version}" \
+				--arg current_version "${current_version}" \
+				--arg package_name "${component_name}-certified" \
+				'
+				def version_parts: ltrimstr("v") | split(".") | map(tonumber);
+
+				($min_version | version_parts) as $min
+				| ($current_version | version_parts) as $current
+				| split("\n")
+				| map(select(test("^v[0-9]+\\.[0-9]+\\.[0-9]+$")))
+				| map({tag: ., version: version_parts})
+				| map(select(.version >= $min and .version < $current))
+				| sort_by(.version)
+				| map($package_name + "." + .tag)
+				'
+	)" || abort "unable to build spec.skips from the git tags of ${repo_root}"
+
+	# Only the first certified version has nothing to skip. An empty list for
+	# a later one means the tags are missing (shallow clone): fetch them.
+	if [[ ${skips} == "[]" && ${current_version} != "${min_version}" ]]; then
+		abort "no release tags from ${min_version} below ${current_version} in ${repo_root}; run 'git fetch --tags' or set REDHAT_SKIPS_MIN_VERSION"
+	fi
+
+	echo -n "${skips}"
+}
+
 distribution_package_name() {
 	echo -n "${component_name}-certified"
 }
 
 customize_csv() {
-	# Rendered as block YAML so each related image sits on its own lines.
+	# Rendered as block YAML so each related image (and skipped version) sits
+	# on its own lines.
 	local related_images_yaml
+	local skips_yaml
 	related_images_yaml="$(yq -P -p=json -o=yaml '.' <<<"${relatedImages}")"
+	skips_yaml="$(yq -P -p=json -o=yaml '.' <<<"${skips}")"
 	export related_images_yaml
+	export skips_yaml
 
 	yq eval --inplace '
 		.spec.relatedImages = env(related_images_yaml) |
+		.spec.skips = env(skips_yaml) |
+		del(.metadata.annotations["olm.skipRange"]) |
 		.metadata.annotations.certified = "true" |
 		.metadata.annotations["features.operators.openshift.io/disconnected"] = "true" |
 		.metadata.name = strenv(name_certified)
@@ -337,6 +386,7 @@ customize_csv() {
 
 build_distribution_data() {
 	local redhat_data
+	local skips
 
 	redhat_data="$(build_redhat_related_images)" || return
 
@@ -346,5 +396,7 @@ build_distribution_data() {
 		<<<"${redhat_data}" \
 		|| abort "Invalid Red Hat image data"
 
-	echo -n "${redhat_data}"
+	skips="$(build_redhat_skips)" || exit $?
+
+	jq -c --argjson skips "${skips}" '. + {skips: $skips}' <<<"${redhat_data}"
 }

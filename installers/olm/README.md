@@ -11,8 +11,20 @@ Two bundle types are supported:
 
 Both bundle types support every install mode and declare both
 `clusterPermissions` (from `deploy/cw-rbac.yaml`) and `permissions` (from
-`deploy/rbac.yaml`). Every bundle sets `olm.skipRange: <x.y.z`, as the
-published community and certified bundles do.
+`deploy/rbac.yaml`). Each bundle lets OLM upgrade every older version straight
+to it, but the two catalog types need different fields:
+
+- community bundles set `olm.skipRange: <x.y.z`. Community catalogs build the
+  upgrade graph in semver mode, so the range only adds shortcuts.
+- certified bundles set `spec.skips` with every older version
+  (`percona-server-mysql-operator-certified.vX.Y.Z`) and no `olm.skipRange`.
+  The certified catalog builds the graph in replaces mode, where only the
+  bundles named in `replaces` or `spec.skips` stay in the channel.
+
+`spec.skips` lists every `vX.Y.Z` git tag from `REDHAT_SKIPS_MIN_VERSION`
+(default `1.0.0`, the first certified version) up to, but not including, the
+bundle version. The tags must be present locally (`git fetch --tags`):
+generation fails when a version after the first finds none.
 
 ## Requirements
 
@@ -199,8 +211,8 @@ docker.io/perconalab/percona-server-mysql-operator:1.2.0-certified-bundle-dev-ca
 
 All bundles are rendered into one channel, as in the published catalogs.
 `BUNDLE_PACKAGE_CHANNEL` sets its name (`stable` by default). Each version
-skips every older one through `olm.skipRange`, so OLM upgrades any older
-version straight to the newest.
+skips every older one (`olm.skipRange` in community catalogs, `spec.skips` in
+certified ones), so OLM upgrades any older version straight to the newest.
 
 ```bash
 make catalog-build-push/community VERSION=1.3.1
