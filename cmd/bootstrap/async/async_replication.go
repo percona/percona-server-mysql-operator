@@ -201,12 +201,6 @@ func Bootstrap(ctx context.Context) error {
 		return nil
 	}
 
-	// This pod follows a primary from here on, so the source it waited for no
-	// longer decides anything.
-	if err := utils.RemoveFileIfExists(naming.AwaitedSourceFile); err != nil {
-		return err
-	}
-
 	cloneLock := filepath.Join(mysql.DataMountPath, "clone.lock")
 
 	// Replication is started from the primary, so it is the primary's binary
@@ -304,6 +298,13 @@ func Bootstrap(ctx context.Context) error {
 		if err := db.StartReplication(ctx, primary, replicaPass, mysql.DefaultPort, params.SourceRetryCount, params.SourceConnectRetry); err != nil {
 			return errors.Wrap(err, "start replication")
 		}
+	}
+
+	// The channel now names the source, so the marker is no longer needed.
+	// Removing it any earlier would leave a failed bootstrap with neither, and
+	// the retry could follow a lagging peer.
+	if err := utils.RemoveFileIfExists(naming.AwaitedSourceFile); err != nil {
+		return err
 	}
 
 	if err := db.EnableSuperReadonly(ctx); err != nil {
