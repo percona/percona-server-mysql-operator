@@ -2210,41 +2210,29 @@ stop_writable_sampler() {
 	fi
 }
 
-# Replaces dynamic server names and addresses so the generated configuration
-# can be compared with a readable haproxy.cfg template.
+# Replaces the cluster name and namespace so the generated configuration can be
+# compared with a readable haproxy.cfg template. 'disabled' is dropped: whether a
+# slot starts disabled depends on haproxy having restarted, not on the config.
 normalize_haproxy_config() {
-	local primary_server=$1
+	local cluster=$1
 
-	awk -v primary="${primary_server}" '
-		$1 == "backend" {
-			if (has_backend) print ""
-			print "backend " $2
-			has_backend = 1
-			next
-		}
-		$1 == "server" {
-			server = $2
-			role = server == primary ? "PRIMARY" : "REPLICA"
-			split($3, address, ":")
-			line = "server " role " " role ":" address[2]
-
-			for (i = 4; i <= NF; i++) {
-				if ($i == "track" && i < NF) {
-					split($(i + 1), target, "/")
-					tracked = target[2] == server ? target[1] "/SELF" : $(i + 1)
-					line = line " track " tracked
-					i++
-					continue
-				}
-				line = line " " $i
-			}
-			print line
+	awk -v cluster="${cluster}-mysql" -v ns=".${NAMESPACE}.svc." '
+		$1 == "global" || $1 == "backend" || $1 == "resolvers" {
+			if (has_section) print ""
+			print $1 ($2 == "" ? "" : " " $2)
+			has_section = 1
 			next
 		}
 		NF {
-			line = "  " $1
-			for (i = 2; i <= NF; i++) line = line " " $i
-			print line
+			line = ""
+			for (i = 1; i <= NF; i++) {
+				if ($i == "disabled") continue
+				field = $i
+				gsub(cluster, "CLUSTER-mysql", field)
+				gsub(ns, ".NAMESPACE.svc.", field)
+				line = line (line == "" ? "" : " ") field
+			}
+			print "  " line
 		}
 	'
 }
@@ -2300,7 +2288,7 @@ check_haproxy_backends() (
 		fi
 
 		if [ "${config_check}" != "--skip-config-check" ]; then
-			normalize_haproxy_config "${primary_server}" <"${config_file}" >"${normalized_config}"
+			normalize_haproxy_config "${cluster}" <"${config_file}" >"${normalized_config}"
 			if ! diff -u "${expected_config}" "${normalized_config}"; then
 				echo "${pod}: generated HAProxy configuration does not match ${expected_config}"
 				return 1

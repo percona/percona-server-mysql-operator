@@ -99,6 +99,7 @@ RUN mkdir -p /opt/percona-server-mysql-operator \
         build/prepare-s3-certs.sh \
         build/haproxy-entrypoint.sh \
         build/haproxy_add_mysql_nodes.sh \
+        build/haproxy_update_slots.sh \
         build/haproxy_check_primary.sh \
         build/haproxy_check_replicas.sh \
         build/haproxy_liveness_check.sh \

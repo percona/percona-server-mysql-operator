@@ -61,8 +61,10 @@ spec:
           privileged: true
       - args:
         - /opt/percona/peer-list
-        - -on-change=/opt/percona/haproxy_add_mysql_nodes.sh
+        - -on-change=/opt/percona/haproxy_update_slots.sh
         - -service=$(MYSQL_SERVICE)
+        - -remove-after=30
+        - -known-peers=/etc/haproxy/mysql/peers
         name: mysql-monit
         securityContext:
           privileged: true

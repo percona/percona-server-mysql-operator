@@ -17,19 +17,34 @@ MONITOR_USER='monitor'
 MONITOR_PASSWORD=$(/bin/cat /etc/mysql/mysql-users-secret/monitor)
 
 TIMEOUT=${HA_CONNECTION_TIMEOUT:-10}
-MYSQL_CMDLINE="/usr/bin/timeout $TIMEOUT /usr/bin/mysql -BnN -u${MONITOR_USER} -h ${MYSQL_SERVER_IP} -P ${MYSQL_SERVER_PORT}"
+# covers the server greeting too, which is slow on a loaded server;
+# keep it below the check budget (inter in haproxy-entrypoint.sh)
+CONNECT_TIMEOUT=${HA_CHECK_CONNECT_TIMEOUT:-4}
+MYSQL_CMDLINE="/usr/bin/timeout $TIMEOUT /usr/bin/mysql -BnN --connect-timeout=${CONNECT_TIMEOUT} -u${MONITOR_USER} -h ${MYSQL_SERVER_IP} -P ${MYSQL_SERVER_PORT}"
 
 CLUSTER_TYPE=${CLUSTER_TYPE:-$(/bin/cat /tmp/cluster_type)}
 IS_CLUSTERSET_REPLICA="$(/bin/cat /etc/haproxy/internal-config/is_clusterset_replica 2>/dev/null || echo 0)"
 
+# exists only with slots (crVersion >= 1.4.0)
+SLOTS_SOCK='/etc/haproxy/mysql/slots.sock'
+
+# a slot keeps its last address, which may belong to another cluster's pod by now
+check_hostname() {
+	if [[ -S ${SLOTS_SOCK} ]] && [[ -n $1 ]] && [[ $1 != "${HAPROXY_SERVER_NAME}" ]]; then
+		log ERROR "${MYSQL_SERVER_IP}:${MYSQL_SERVER_PORT} for backend ${HAPROXY_PROXY_NAME} is NOT OK: it is $1, not ${HAPROXY_SERVER_NAME}"
+		exit 1
+	fi
+}
+
 check_async() {
-	local VALUES=$(MYSQL_PWD="${MONITOR_PASSWORD}" ${MYSQL_CMDLINE} -e "select concat(concat(@@global.read_only,',', @@global.super_read_only));select service_state from performance_schema.replication_connection_status where channel_name='';select service_state from performance_schema.replication_applier_status where channel_name='';")
+	local VALUES=$(MYSQL_PWD="${MONITOR_PASSWORD}" ${MYSQL_CMDLINE} -e "select @@hostname;select concat(concat(@@global.read_only,',', @@global.super_read_only));select service_state from performance_schema.replication_connection_status where channel_name='';select service_state from performance_schema.replication_applier_status where channel_name='';")
 
 	local REPLICATION_STATUS=($(echo $VALUES | /bin/tr "," "\n"))
-	local READ_ONLY=${REPLICATION_STATUS[0]}
-	local SUPER_RO=${REPLICATION_STATUS[1]}
-	local REP_IO_STATUS=${REPLICATION_STATUS[2]}
-	local REP_SQL_STATUS=${REPLICATION_STATUS[3]}
+	check_hostname "${REPLICATION_STATUS[0]}"
+	local READ_ONLY=${REPLICATION_STATUS[1]}
+	local SUPER_RO=${REPLICATION_STATUS[2]}
+	local REP_IO_STATUS=${REPLICATION_STATUS[3]}
+	local REP_SQL_STATUS=${REPLICATION_STATUS[4]}
 
 	log INFO "${MYSQL_SERVER_IP}:${MYSQL_SERVER_PORT} Super_Read_Only: ${SUPER_RO} Read_Only: ${READ_ONLY} Replica_IO_Running: ${REP_IO_STATUS} Replica_SQL_Running: ${REP_SQL_STATUS}"
 
@@ -43,14 +58,15 @@ check_async() {
 }
 
 check_gr() {
-	local VALUES=$(MYSQL_PWD="${MONITOR_PASSWORD}" ${MYSQL_CMDLINE} -e "select concat(@@global.read_only,',',@@global.super_read_only,',',m.MEMBER_STATE,',',m.MEMBER_ROLE,',',ifnull(s.COUNT_TRANSACTIONS_REMOTE_IN_APPLIER_QUEUE,0)) from performance_schema.replication_group_members m left join performance_schema.replication_group_member_stats s using (MEMBER_ID) where m.MEMBER_ID = @@global.server_uuid;")
+	local VALUES=$(MYSQL_PWD="${MONITOR_PASSWORD}" ${MYSQL_CMDLINE} -e "select @@hostname;select concat(@@global.read_only,',',@@global.super_read_only,',',m.MEMBER_STATE,',',m.MEMBER_ROLE,',',ifnull(s.COUNT_TRANSACTIONS_REMOTE_IN_APPLIER_QUEUE,0)) from performance_schema.replication_group_members m left join performance_schema.replication_group_member_stats s using (MEMBER_ID) where m.MEMBER_ID = @@global.server_uuid;")
 
 	local REPLICATION_STATUS=($(echo $VALUES | /bin/tr "," "\n"))
-	local READ_ONLY=${REPLICATION_STATUS[0]}
-	local SUPER_RO=${REPLICATION_STATUS[1]}
-	local NODE_STATUS=${REPLICATION_STATUS[2]}
-	local MEMBER_ROLE=${REPLICATION_STATUS[3]}
-	local APPLIER_QUEUE=${REPLICATION_STATUS[4]}
+	check_hostname "${REPLICATION_STATUS[0]}"
+	local READ_ONLY=${REPLICATION_STATUS[1]}
+	local SUPER_RO=${REPLICATION_STATUS[2]}
+	local NODE_STATUS=${REPLICATION_STATUS[3]}
+	local MEMBER_ROLE=${REPLICATION_STATUS[4]}
+	local APPLIER_QUEUE=${REPLICATION_STATUS[5]}
 
 	log INFO "${MYSQL_SERVER_IP}:${MYSQL_SERVER_PORT} Super_Read_Only: ${SUPER_RO} Read_Only: ${READ_ONLY} Node_Status: ${NODE_STATUS} Member_Role: ${MEMBER_ROLE} Applier_Queue: ${APPLIER_QUEUE} Is_Clusterset_Replica: ${IS_CLUSTERSET_REPLICA}"
 

@@ -40,11 +40,13 @@ const (
 )
 
 var (
-	onChange  = flag.String("on-change", "", "Script to run on change, must accept a new line separated list of peers via stdin.")
-	onStart   = flag.String("on-start", "", "Script to run on start, must accept a new line separated list of peers via stdin.")
-	svc       = flag.String("service", "", "Governing service responsible for the DNS records of the domain this pod is in.")
-	namespace = flag.String("ns", "", "The namespace this pod is running in. If unspecified, the POD_NAMESPACE env var is used.")
-	domain    = flag.String("domain", "", "The Cluster Domain which is used by the Cluster, if not set it tries to determine it from /etc/resolv.conf file.")
+	onChange    = flag.String("on-change", "", "Script to run on change, must accept a new line separated list of peers via stdin.")
+	onStart     = flag.String("on-start", "", "Script to run on start, must accept a new line separated list of peers via stdin.")
+	svc         = flag.String("service", "", "Governing service responsible for the DNS records of the domain this pod is in.")
+	namespace   = flag.String("ns", "", "The namespace this pod is running in. If unspecified, the POD_NAMESPACE env var is used.")
+	removeAfter = flag.Int("remove-after", 0, "Report a peer as removed only after it has been missing from this many lookups in a row.")
+	knownPeers  = flag.String("known-peers", "", "File to keep the known peers in, so -remove-after also covers peers known before a restart.")
+	domain      = flag.String("domain", "", "The Cluster Domain which is used by the Cluster, if not set it tries to determine it from /etc/resolv.conf file.")
 )
 
 func lookup(ctx context.Context, svcName string) (sets.Set[string], error) {
@@ -59,6 +61,43 @@ func lookup(ctx context.Context, svcName string) (sets.Set[string], error) {
 		endpoints.Insert(ep)
 	}
 	return endpoints, nil
+}
+
+// keepMissing adds the known peers missing from found back to it, until they have been
+// missing from more than limit lookups in a row. missed holds the count of each peer.
+func keepMissing(known, found sets.Set[string], missed map[string]int, limit int) sets.Set[string] {
+	for peer := range missed {
+		if found.Has(peer) {
+			delete(missed, peer)
+		}
+	}
+
+	peers := found.Clone()
+	for peer := range known.Difference(found) {
+		missed[peer]++
+		if missed[peer] > limit {
+			delete(missed, peer)
+			continue
+		}
+		peers.Insert(peer)
+	}
+	return peers
+}
+
+func readKnownPeers(path string) (sets.Set[string], error) {
+	data, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		return nil, err
+	}
+	return sets.New(strings.Fields(string(data))...), nil
+}
+
+func writeKnownPeers(path string, peers sets.Set[string]) error {
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, []byte(strings.Join(sets.List(peers), "\n")+"\n"), 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
 }
 
 func shellOut(ctx context.Context, sendStdin, script string) {
@@ -142,6 +181,16 @@ func main() {
 	defer ticker.Stop()
 
 	peers := sets.New[string]()
+	missed := make(map[string]int)
+
+	// starts with the peers from before a restart; peers stays empty, so the script still runs
+	known := sets.New[string]()
+	if *knownPeers != "" {
+		var err error
+		if known, err = readKnownPeers(*knownPeers); err != nil {
+			log.Fatalf("Failed to read known peers: %v", err)
+		}
+	}
 
 	for script != "" {
 		select {
@@ -153,12 +202,25 @@ func main() {
 			if err != nil {
 				log.Printf("%v", err)
 
+				// a failed lookup doesn't say which peers are gone
+				if *removeAfter > 0 {
+					continue
+				}
+
 				if lerr, ok := err.(*net.DNSError); ok && lerr.IsNotFound {
 					// Service not resolved - no endpoints, so reset peers list
 					peers = sets.New[string]()
 					continue
 				}
 			}
+
+			newPeers = keepMissing(known, newPeers, missed, *removeAfter)
+			if *knownPeers != "" && !newPeers.Equal(known) {
+				if err := writeKnownPeers(*knownPeers, newPeers); err != nil {
+					log.Printf("Failed to write known peers: %v", err)
+				}
+			}
+			known = newPeers
 
 			if strings.Join(sets.List(peers), ":") != strings.Join(sets.List(newPeers), ":") {
 				log.Printf("Peer list updated\nwas %v\nnow %v", sets.List(peers), sets.List(newPeers))
