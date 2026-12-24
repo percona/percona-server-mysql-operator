@@ -49,6 +49,120 @@ func TestHasWritablePrimary(t *testing.T) {
 	}
 }
 
+// Orchestrator clears a read-only primary with replicas, whatever the recovery
+// filters say, so the operator only has to for a single pod.
+func TestPrimaryNeedsWriteable(t *testing.T) {
+	readOnly := orchestrator.Instance{Alias: "cluster1-mysql-0", IsLastCheckValid: true, ReadOnly: true}
+	downtimed := func(reason string) orchestrator.Instance {
+		i := readOnly
+		i.IsDowntimed = true
+		i.DowntimeReason = reason
+		return i
+	}
+
+	tests := map[string]struct {
+		size     int32
+		primary  orchestrator.Instance
+		expected bool
+	}{
+		"read only single pod": {
+			size:     1,
+			primary:  readOnly,
+			expected: true,
+		},
+		"read only with replicas": {
+			size: 3,
+			primary: orchestrator.Instance{
+				Alias: "cluster1-mysql-0", IsLastCheckValid: true, ReadOnly: true,
+				Replicas: []orchestrator.InstanceKey{{Hostname: "cluster1-mysql-1", Port: 3306}},
+			},
+		},
+		"writable single pod": {
+			size:    1,
+			primary: orchestrator.Instance{Alias: "cluster1-mysql-0", IsLastCheckValid: true},
+		},
+		"dead single pod remembered as read only": {
+			size:    1,
+			primary: orchestrator.Instance{Alias: "cluster1-mysql-0", ReadOnly: true},
+		},
+		"single pod downtimed for a switchover": {
+			size:    1,
+			primary: downtimed(orchestrator.DowntimeReasonSwitchover),
+		},
+		"single pod downtimed for a forced promotion": {
+			size:    1,
+			primary: downtimed(orchestrator.DowntimeReasonForcePromote),
+		},
+		"single pod downtimed for a backup": {
+			size:     1,
+			primary:  downtimed("ps-backup-backup1"),
+			expected: true,
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			cr := &apiv1.PerconaServerMySQL{}
+			cr.Spec.MySQL.Size = tt.size
+
+			assert.Equal(t, tt.expected, primaryNeedsWriteable(cr, &tt.primary))
+		})
+	}
+}
+
+func TestStillPrimary(t *testing.T) {
+	key := func(host string) orchestrator.InstanceKey {
+		return orchestrator.InstanceKey{Hostname: host, Port: 3306}
+	}
+	primary := &orchestrator.Instance{Key: key("mysql-0")}
+
+	tests := map[string]struct {
+		primary   *orchestrator.Instance
+		instances []*orchestrator.Instance
+		want      bool
+	}{
+		"unchanged": {
+			primary:   primary,
+			instances: []*orchestrator.Instance{{Key: key("mysql-1"), MasterKey: key("mysql-0")}, {Key: key("mysql-0"), IsLastCheckValid: true}},
+			want:      true,
+		},
+		"replicates from outside the cluster": {
+			primary:   &orchestrator.Instance{Key: key("mysql-0"), MasterKey: key("external")},
+			instances: []*orchestrator.Instance{{Key: key("mysql-0"), MasterKey: key("external"), IsLastCheckValid: true}},
+			want:      true,
+		},
+		"demoted to a replica": {
+			primary:   primary,
+			instances: []*orchestrator.Instance{{Key: key("mysql-0"), MasterKey: key("mysql-1"), IsLastCheckValid: true}, {Key: key("mysql-1")}},
+		},
+		"takeover started": {
+			primary: primary,
+			instances: []*orchestrator.Instance{
+				{Key: key("mysql-0"), IsLastCheckValid: true, IsDowntimed: true, DowntimeReason: orchestrator.DowntimeReasonSwitchover},
+			},
+		},
+		"went read-only": {
+			primary:   primary,
+			instances: []*orchestrator.Instance{{Key: key("mysql-0"), IsLastCheckValid: true, ReadOnly: true}},
+		},
+		"died": {
+			primary:   primary,
+			instances: []*orchestrator.Instance{{Key: key("mysql-0")}},
+		},
+		"not in the cluster anymore": {
+			primary:   primary,
+			instances: []*orchestrator.Instance{{Key: key("mysql-1")}},
+		},
+		"no instances": {primary: primary},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, tt.want, stillPrimary(tt.primary, tt.instances))
+		})
+	}
+}
+
 func TestSetFailoverConditions(t *testing.T) {
 	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
 	writable := &orchestrator.Instance{Alias: "cluster1-mysql-0", IsLastCheckValid: true}
@@ -148,6 +262,23 @@ func TestSetFailoverConditions(t *testing.T) {
 			existing: []metav1.Condition{aborted},
 			obs:      failoverObservation{primary: writable},
 			want:     want{writable: metav1.ConditionTrue, reason: reasonPrimaryWritable},
+		},
+		"autoRecovery off": {
+			obs:  failoverObservation{primary: dead, autoRecoveryOff: true},
+			want: want{writable: metav1.ConditionFalse, reason: reasonAutoRecoveryDisabled},
+		},
+		"autoRecovery off replaces an abort": {
+			existing: []metav1.Condition{aborted},
+			obs:      failoverObservation{primary: dead, autoRecoveryOff: true},
+			want:     want{writable: metav1.ConditionFalse, reason: reasonAutoRecoveryDisabled},
+		},
+		"autoRecovery off with a writable primary": {
+			obs:  failoverObservation{primary: writable, autoRecoveryOff: true},
+			want: want{writable: metav1.ConditionTrue, reason: reasonPrimaryWritable},
+		},
+		"autoRecovery off during a switchover": {
+			obs:  failoverObservation{primary: switchover, autoRecoveryOff: true},
+			want: want{writable: metav1.ConditionFalse, reason: reasonSwitchover},
 		},
 		"readable timing replaces unknown": {
 			existing: []metav1.Condition{unknown},
@@ -646,7 +777,8 @@ func TestReconcileForcePromoteRetriesFailedRefreshOfReachablePrimary(t *testing.
 	primary.ReadOnly = true
 	primary.IsLastCheckValid = true
 
-	require.Error(t, r.reconcileForcePromote(t.Context(), cr, &corev1.Pod{}, forcePromoteCluster, primary))
+	err := r.reconcileForcePromote(t.Context(), cr, &corev1.Pod{}, forcePromoteCluster, primary)
+	require.ErrorIs(t, err, orchestrator.ErrInstanceUnreachable, "orchestrator just read it, so a failed refresh is no proof it is down")
 	assert.Equal(t, len(fc.scripts), fc.execCount)
 
 	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(cr), cr))
@@ -1243,4 +1375,207 @@ func TestObserveFailoverIsBounded(t *testing.T) {
 	assert.Nil(t, obs.primary)
 	require.Len(t, cmd.deadlines, 1)
 	assert.WithinDuration(t, start.Add(observeFailoverTimeout), cmd.deadlines[0], 5*time.Second)
+}
+
+func TestIsSwitchover(t *testing.T) {
+	tests := map[string]struct {
+		primary orchestrator.Instance
+		want    bool
+	}{
+		"downtimed for a switchover": {
+			primary: orchestrator.Instance{IsDowntimed: true, DowntimeReason: orchestrator.DowntimeReasonSwitchover},
+			want:    true,
+		},
+		"downtimed for something else": {
+			primary: orchestrator.Instance{IsDowntimed: true, DowntimeReason: orchestrator.DowntimeReasonForcePromote},
+		},
+		"a switchover downtime that has ended": {
+			primary: orchestrator.Instance{DowntimeReason: orchestrator.DowntimeReasonSwitchover},
+		},
+		"not downtimed": {},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, tt.want, isSwitchover(&tt.primary))
+		})
+	}
+}
+
+func readyOrcPod(cr *apiv1.PerconaServerMySQL, i int) *corev1.Pod {
+	return &corev1.Pod{
+		Name:      orchestrator.PodName(cr, i),
+		Namespace: cr.Namespace,
+		Labels:    orchestrator.MatchLabels(cr),
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning,
+			Conditions: []corev1.PodCondition{
+				{Type: corev1.ContainersReady, Status: corev1.ConditionTrue},
+				{Type: corev1.PodReady, Status: corev1.ConditionTrue},
+			},
+		},
+	}
+}
+
+// A switchover leaves the primary read-only while it runs, which is no failover
+// for the hook to be timing.
+func TestObserveFailoverSkipsSwitchover(t *testing.T) {
+	cr, err := readDefaultCR("async-failover", "switchover")
+	require.NoError(t, err)
+
+	primary, err := json.Marshal(orchestrator.Instance{
+		Key:            orchestrator.InstanceKey{Hostname: "async-failover-mysql-0", Port: 3306},
+		Alias:          "async-failover-mysql-0",
+		ReadOnly:       true,
+		IsDowntimed:    true,
+		DowntimeReason: orchestrator.DowntimeReasonSwitchover,
+	})
+	require.NoError(t, err)
+
+	fc := &fakeClient{scripts: []fakeClientScript{
+		allInstancesScriptWith([]byte("[]")),
+		{cmd: orcURL("api/master/" + cr.ClusterHint()), stdout: primary},
+	}}
+	cmd := &podRecordingClient{fakeClient: fc}
+	r := &PerconaServerMySQLReconciler{
+		Client:    fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(readyOrcPod(cr, 0)).Build(),
+		ClientCmd: cmd,
+	}
+
+	obs := r.observeFailover(t.Context(), cr)
+
+	require.NotNil(t, obs.primary)
+	assert.Equal(t, "async-failover-mysql-0", obs.primary.Alias)
+	assert.Zero(t, obs.failover)
+	assert.False(t, obs.seenKnown)
+	assert.Len(t, cmd.pods, len(fc.scripts), "the hook's timing must not be read during a switchover")
+}
+
+func TestReconcileForcePromoteNamesTheCurrentPrimary(t *testing.T) {
+	fc := &fakeClient{scripts: forcePromoteScripts(t, nil)[:1]}
+	r, cr, recorder := forcePromoteReconciler(t, fc)
+	cr.Annotations[naming.AnnotationForcePromote.String()] = forcePromoteOldPrimary
+	require.NoError(t, r.Update(t.Context(), cr))
+
+	require.NoError(t, r.reconcileForcePromote(t.Context(), cr, &corev1.Pod{}, forcePromoteCluster, deadPrimary()))
+	assert.Equal(t, 1, fc.execCount, "no downtime and no takeover for the primary itself")
+
+	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(cr), cr))
+	assert.NotContains(t, cr.Annotations, naming.AnnotationForcePromote.String())
+	assert.Empty(t, recorder.Events)
+}
+
+func TestReconcileForcePromoteRefusesForeignInstance(t *testing.T) {
+	fc := &fakeClient{scripts: forcePromoteScripts(t, nil)[:1]}
+	r, cr, recorder := forcePromoteReconciler(t, fc)
+	cr.Annotations[naming.AnnotationForcePromote.String()] = "other-mysql-1"
+	require.NoError(t, r.Update(t.Context(), cr))
+
+	require.NoError(t, r.reconcileForcePromote(t.Context(), cr, &corev1.Pod{}, forcePromoteCluster, deadPrimary()))
+	assert.Equal(t, 1, fc.execCount)
+
+	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(cr), cr))
+	assert.NotContains(t, cr.Annotations, naming.AnnotationForcePromote.String())
+	require.Len(t, recorder.Events, 1)
+	assert.Contains(t, <-recorder.Events, "other-mysql-1 is not an instance of this cluster")
+}
+
+// A single-pod cluster has no failover to watch, but a promotion asked for by
+// hand is still answered.
+func TestReconcileAsyncFailoverServesForcePromoteOnSinglePod(t *testing.T) {
+	cr, err := readDefaultCR("async-failover", "single")
+	require.NoError(t, err)
+	cr.Spec.MySQL.ClusterType = apiv1.ClusterTypeAsync
+	cr.Spec.MySQL.Size = 1
+	cr.Spec.Orchestrator.Enabled = true
+	cr.Spec.Orchestrator.Size = 1
+	cr.Annotations = map[string]string{naming.AnnotationForcePromote.String(): forcePromoteAny}
+
+	failed, err := json.Marshal(map[string]string{"Code": "ERROR", "Message": "unable to determine cluster name"})
+	require.NoError(t, err)
+
+	fc := &fakeClient{scripts: []fakeClientScript{allInstancesScriptWith(failed)}}
+	recorder := record.NewFakeRecorder(10)
+	r := &PerconaServerMySQLReconciler{
+		Client:    fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(cr, readyOrcPod(cr, 0)).Build(),
+		ClientCmd: fc,
+		Recorder:  recorder,
+	}
+
+	require.NoError(t, r.reconcileAsyncFailover(t.Context(), cr))
+
+	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(cr), cr))
+	assert.NotContains(t, cr.Annotations, naming.AnnotationForcePromote.String())
+	require.Len(t, recorder.Events, 1)
+	assert.Contains(t, <-recorder.Events, "Could not force a promotion")
+}
+
+func TestLiveRecoveryClaims(t *testing.T) {
+	cr, err := readDefaultCR("async-failover", "claims")
+	require.NoError(t, err)
+
+	active := []orchestrator.Recovery{{UID: "1765000000000000000:mysql-0", IsActive: true}}
+	claims := func(out string) fakeClientScript {
+		return fakeClientScript{cmd: []string{"/opt/percona/orc-handler", "claims"}, stdout: []byte(out)}
+	}
+	pending := readyOrcPod(cr, 1)
+	pending.Status.Phase = corev1.PodPending
+
+	tests := map[string]struct {
+		recs      []orchestrator.Recovery
+		pods      []client.Object
+		scripts   []fakeClientScript
+		want      map[string]bool
+		wantKnown bool
+		wantPods  []string
+	}{
+		"claims from every running orchestrator": {
+			recs:      active,
+			pods:      []client.Object{readyOrcPod(cr, 0), readyOrcPod(cr, 2)},
+			scripts:   []fakeClientScript{claims("uid-a\n"), claims("uid-b\nuid-c\n")},
+			want:      map[string]bool{"uid-a": true, "uid-b": true, "uid-c": true},
+			wantKnown: true,
+			wantPods:  []string{orchestrator.PodName(cr, 0), orchestrator.PodName(cr, 2)},
+		},
+		"a pod that is not running holds no claim": {
+			recs:      active,
+			pods:      []client.Object{readyOrcPod(cr, 0), pending},
+			scripts:   []fakeClientScript{claims("uid-a\n")},
+			want:      map[string]bool{"uid-a": true},
+			wantKnown: true,
+			wantPods:  []string{orchestrator.PodName(cr, 0)},
+		},
+		"a claim that cannot be read leaves the claims unknown": {
+			recs: active,
+			pods: []client.Object{readyOrcPod(cr, 0), readyOrcPod(cr, 2)},
+			scripts: []fakeClientScript{
+				{cmd: []string{"/opt/percona/orc-handler", "claims"}, err: errors.New("container not found")},
+				claims("uid-b\n"),
+			},
+			want:     map[string]bool{},
+			wantPods: []string{orchestrator.PodName(cr, 0)},
+		},
+		"nothing active needs no claims": {
+			recs:     []orchestrator.Recovery{{UID: "1765000000000000000:mysql-0"}},
+			pods:     []client.Object{readyOrcPod(cr, 0)},
+			want:     map[string]bool{},
+			wantPods: nil,
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			cmd := &podRecordingClient{fakeClient: &fakeClient{scripts: tt.scripts}}
+			r := &PerconaServerMySQLReconciler{
+				Client:    fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(tt.pods...).Build(),
+				ClientCmd: cmd,
+			}
+
+			live, known := r.liveRecoveryClaims(t.Context(), cr, tt.recs)
+
+			assert.Equal(t, tt.wantKnown, known)
+			assert.Equal(t, tt.want, live)
+			assert.Equal(t, tt.wantPods, cmd.pods)
+		})
+	}
 }

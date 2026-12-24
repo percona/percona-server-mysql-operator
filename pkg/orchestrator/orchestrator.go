@@ -572,6 +572,31 @@ var failoverConfigKeys = map[string]bool{
 	"UnseenInstanceForgetHours": true,
 }
 
+// autoRecoveryConfigKeys hold the clusters orchestrator recovers on its own.
+// With spec.mysql.autoRecovery off they are pinned empty, which stops the
+// automated failover but leaves forced and graceful takeovers working.
+var autoRecoveryConfigKeys = map[string]bool{
+	"RecoverMasterClusterFilters":             true,
+	"RecoverIntermediateMasterClusterFilters": true,
+}
+
+// hasConfigKey matches k against keys ignoring case, as orchestrator's
+// encoding/json decoding of its config does
+func hasConfigKey(keys map[string]bool, k string) bool {
+	for key := range keys {
+		if strings.EqualFold(key, k) {
+			return true
+		}
+	}
+	return false
+}
+
+// AutoRecoveryOff reports whether orchestrator is kept from recovering the
+// cluster on its own.
+func AutoRecoveryOff(cr *apiv1.PerconaServerMySQL) bool {
+	return cr.CompareVersion("1.4.0") >= 0 && !cr.Spec.MySQL.AutoRecovery
+}
+
 const handlerBinary = "/opt/percona/orc-handler"
 
 // reasonableReplicationLagSeconds is the lag past which orchestrator reports a replica with replication_lag
@@ -639,13 +664,22 @@ func recoveryPeriodBlockSeconds(failover *apiv1.FailoverSpec) int {
 	return int((failover.TimeoutDuration() + time.Hour).Seconds())
 }
 
+// manualTakeoverForgetHours is a year, as long as orchestrator's own downtime
+// of a primary lost in recovery
+const manualTakeoverForgetHours = 365 * 24
+
 // unseenInstanceForgetHours is how long orchestrator keeps an instance it
 // cannot reach. The dead primary is unreachable from the moment the failure
 // is detected, and forgetting it ends the recovery attempts and disables the
 // forced promotion alike, so it has to outlast the failover timeout the same
 // way the recovery block does. Orchestrator only takes whole hours.
-func unseenInstanceForgetHours(failover *apiv1.FailoverSpec) int {
-	return int(math.Ceil((failover.TimeoutDuration() + time.Hour).Hours()))
+// Without auto recovery the dead primary waits for a manual takeover, which no
+// timeout bounds.
+func unseenInstanceForgetHours(cr *apiv1.PerconaServerMySQL) int {
+	if AutoRecoveryOff(cr) {
+		return manualTakeoverForgetHours
+	}
+	return int(math.Ceil((cr.FailoverSpec().TimeoutDuration() + time.Hour).Hours()))
 }
 
 func ConfigMapData(cr *apiv1.PerconaServerMySQL) (string, error) {
@@ -726,13 +760,18 @@ func configuration(cr *apiv1.PerconaServerMySQL) (map[string]any, error) {
 	}
 
 	post130 := cr.CompareVersion("1.3.0") >= 0
+	autoRecoveryOff := AutoRecoveryOff(cr)
+	if autoRecoveryOff {
+		config["RecoverMasterClusterFilters"] = []string{}
+		config["RecoverIntermediateMasterClusterFilters"] = []string{}
+	}
 	if post130 {
 		failover := cr.FailoverSpec()
 		config["PreFailoverProcesses"] = preFailoverProcesses(failover)
 		config["PostFailoverProcesses"] = postFailoverProcesses()
 		config["PostUnsuccessfulFailoverProcesses"] = postUnsuccessfulFailoverProcesses()
 		config["RecoveryPeriodBlockSeconds"] = recoveryPeriodBlockSeconds(failover)
-		config["UnseenInstanceForgetHours"] = unseenInstanceForgetHours(failover)
+		config["UnseenInstanceForgetHours"] = unseenInstanceForgetHours(cr)
 		config["ReasonableReplicationLagSeconds"] = reasonableReplicationLagSeconds
 	}
 
@@ -745,7 +784,9 @@ func configuration(cr *apiv1.PerconaServerMySQL) (map[string]any, error) {
 			return nil, errors.New("spec.orchestrator.configuration: must be a JSON object")
 		}
 		for k, v := range userConfig {
-			if reservedOrchestratorConfigKeys[k] || (post130 && failoverConfigKeys[k]) {
+			if hasConfigKey(reservedOrchestratorConfigKeys, k) ||
+				(post130 && hasConfigKey(failoverConfigKeys, k)) ||
+				(autoRecoveryOff && hasConfigKey(autoRecoveryConfigKeys, k)) {
 				continue
 			}
 			config[k] = v

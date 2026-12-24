@@ -101,6 +101,38 @@ func (m *ReplicationDBManager) ChangeReplicationSource(ctx context.Context, host
 	return nil
 }
 
+// ExecutedGTIDSet returns the GTIDs executed on this instance.
+func (m *ReplicationDBManager) ExecutedGTIDSet(ctx context.Context) (string, error) {
+	var out, stderr bytes.Buffer
+	const query = "SELECT @@GLOBAL.gtid_executed"
+	// --raw preserves newlines between UUIDs instead of escaping them as \n.
+	if err := m.db.execWithArgs(ctx, query, &out, &stderr, "--skip-column-names", "--raw"); err != nil {
+		return "", err
+	}
+	if out.Len() == 0 {
+		return "", sql.ErrNoRows
+	}
+	return strings.TrimSpace(out.String()), nil
+}
+
+// ExecutedGTIDSetEquals compares sets without waiting for replication or
+// depending on UUID order. A hex literal safely carries the other pod's GTIDs.
+func (m *ReplicationDBManager) ExecutedGTIDSetEquals(ctx context.Context, set string) (bool, error) {
+	var out, stderr bytes.Buffer
+	query := fmt.Sprintf("SET @ref = X'%x'; SELECT GTID_SUBSET(@ref, @@GLOBAL.gtid_executed) AND GTID_SUBSET(@@GLOBAL.gtid_executed, @ref)", set)
+	if err := m.db.execValues(ctx, query, &out, &stderr); err != nil {
+		return false, err
+	}
+	switch strings.TrimSpace(out.String()) {
+	case "1":
+		return true, nil
+	case "0":
+		return false, nil
+	default:
+		return false, errors.Errorf("unexpected GTID comparison result: %q", out.String())
+	}
+}
+
 func (m *ReplicationDBManager) ReplicationStatus(ctx context.Context) (ReplicationStatus, string, error) {
 	rows := []*struct {
 		IoState  string `csv:"conn_state"`
@@ -131,7 +163,7 @@ func (m *ReplicationDBManager) ReplicationStatus(ctx context.Context) (Replicati
 	if rows[0].IoState == "ON" && rows[0].SqlState == "ON" {
 		return ReplicationStatusActive, rows[0].Host, nil
 	}
-	return ReplicationStatusStopped, "", nil
+	return ReplicationStatusStopped, rows[0].Host, nil
 }
 
 func (m *ReplicationDBManager) GetGroupReplicationPrimary(ctx context.Context) (string, error) {
