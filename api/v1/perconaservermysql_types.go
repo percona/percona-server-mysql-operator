@@ -255,6 +255,7 @@ func (t ClusterType) isValid() bool {
 // +kubebuilder:validation:XValidation:rule="!(self.?autoConfig.?enabled.orValue(false)) || sign(quantity(string(has(self.resources.limits) && 'cpu' in self.resources.limits ? self.resources.limits['cpu'] : self.resources.requests['cpu']))) == 1",message="mysql.resources cpu must be greater than 0 when mysql.autoConfig.enabled is true"
 // +kubebuilder:validation:XValidation:rule="!(self.?autoConfig.?enabled.orValue(false)) || quantity(string(has(self.resources.limits) && 'memory' in self.resources.limits ? self.resources.limits['memory'] : self.resources.requests['memory'])).compareTo(quantity('12Mi')) >= 0",message="mysql.resources memory must be at least 12Mi when mysql.autoConfig.enabled is true"
 // +kubebuilder:validation:XValidation:rule="!(self.?autoConfig.?enabled.orValue(false)) || (has(self.autoConfig.version) && size(self.autoConfig.version) > 0)",message="mysql.autoConfig.version is required when mysql.autoConfig.enabled is true"
+// +kubebuilder:validation:XValidation:rule="!(self.?expose.?advertiseExternalAddress.orValue(false)) || (self.?clusterType.orValue('group-replication') == 'group-replication' && self.?expose.?enabled.orValue(false) && self.?expose.?type.orValue(\"\") == 'LoadBalancer')",message="mysql.expose.advertiseExternalAddress requires clusterType group-replication, expose.enabled: true and expose.type: LoadBalancer"
 type MySQLSpec struct {
 	// +kubebuilder:validation:Enum=group-replication;async
 	// +kubebuilder:default=group-replication
@@ -262,8 +263,12 @@ type MySQLSpec struct {
 	Bootstrap     BootstrapConfig        `json:"bootstrap,omitempty"`
 	AutoConfig    AutoConfigSpec         `json:"autoConfig,omitempty"`
 	ExposePrimary ServiceExposeTogglable `json:"exposePrimary,omitempty"`
-	Expose        ServiceExposeTogglable `json:"expose,omitempty"`
-	AutoRecovery  bool                   `json:"autoRecovery,omitempty"`
+	Expose        MySQLExpose            `json:"expose,omitempty"`
+
+	// AutoRecovery lets the cluster recover from failures on its own: a full
+	// cluster crash with group replication, orchestrator's failover of a dead
+	// primary with async replication (crVersion 1.4.0 and later).
+	AutoRecovery bool `json:"autoRecovery,omitempty"`
 
 	Sidecars       []corev1.Container `json:"sidecars,omitempty"`
 	SidecarVolumes []corev1.Volume    `json:"sidecarVolumes,omitempty"`
@@ -1053,6 +1058,17 @@ type ServiceExposeTogglable struct {
 	ServiceExpose `json:",inline"`
 }
 
+type MySQLExpose struct {
+	ServiceExposeTogglable `json:",inline"`
+
+	// AdvertiseExternalAddress makes each member announce its per-pod
+	// LoadBalancer address as report_host. Requires group-replication,
+	// expose.enabled and expose.type LoadBalancer. If
+	// loadBalancerSourceRanges is set it must include the pod CIDRs of
+	// every Kubernetes cluster in the ClusterSet.
+	AdvertiseExternalAddress bool `json:"advertiseExternalAddress,omitempty"`
+}
+
 type StatefulAppState string
 
 func (s StatefulAppState) String() string {
@@ -1154,16 +1170,56 @@ const (
 	ConditionAwaitingExternalBootstrap   string = "AwaitingExternalBootstrap"
 	ConditionMySQLConfigSynced                  = "MySQLConfigSynced"
 	ConditionClusterTypeSwitchInProgress string = "ClusterTypeSwitchInProgress"
-	ConditionAsyncFailoverBlocked        string = "AsyncFailoverBlocked"
+	ConditionPrimaryWritable             string = "PrimaryWritable"
+	ConditionFailoverInProgress          string = "FailoverInProgress"
 	ConditionReplicationLagging          string = "ReplicationLagging"
+
+	// ConditionBinlogPurgeInProgress reports the binlog purge requested with the
+	// percona.com/purge-binlogs-to or percona.com/purge-binlogs-before annotation.
+	// It is True while the purge is in progress (or waits for a restore to finish,
+	// reason WaitingForRestore). Once the purge is finished, the outcome is reported
+	// in an event (e.g. BinlogPurgeSucceeded or BinlogPurgeFailed) and the condition
+	// is removed, unless the purge failed: then it is False with the failure reason
+	// (PurgeFailed, PurgePartiallyFailed or InvalidRequest) until the next purge
+	// starts. ObservedGeneration is the generation of the cluster when the condition
+	// was written. Annotations don't change the generation, so it identifies the
+	// spec the purge ran with, not the purge request.
+	ConditionBinlogPurgeInProgress string = "BinlogPurgeInProgress"
 
 	// Deprecated, preserved only for backward compatibility
 	ConditionClusterSetReplicationRunning string = "ClusterSetReplicationRunning"
+	// Deprecated: replaced by ConditionPrimaryWritable and ConditionFailoverInProgress from crVersion 1.4.0.
+	ConditionAsyncFailoverBlocked string = "AsyncFailoverBlocked"
 )
 
 const (
 	ClusterSetMemberReasonPrimary = "Primary"
 	ClusterSetMemberReasonReplica = "Replica"
+)
+
+// Reasons of the BinlogPurgeInProgress condition.
+const (
+	// BinlogPurgeReasonWaitingForRestore means that the purge is requested but
+	// waits for a running restore to finish. The binlog server keeps running.
+	BinlogPurgeReasonWaitingForRestore = "WaitingForRestore"
+	BinlogPurgeReasonStopping          = "StoppingBinlogServer"
+	BinlogPurgeReasonRunning           = "PurgeJobRunning"
+	// BinlogPurgeReasonPending means that the purge Job is created but its pod
+	// can't start (e.g. it is unschedulable or its image can't be pulled). The
+	// binlog server is stopped. Removing the purge annotation cancels the purge.
+	BinlogPurgeReasonPending = "PurgeJobPending"
+	// BinlogPurgeReasonCanceling means that the purge annotation was removed
+	// before the purge started, and the operator is deleting the purge Job.
+	BinlogPurgeReasonCanceling = "Canceling"
+	BinlogPurgeReasonFailed    = "PurgeFailed"
+	// BinlogPurgeReasonPartiallyFailed means that binlog_server failed to delete
+	// some of the binary logs. Deleted binary logs can't be restored.
+	BinlogPurgeReasonPartiallyFailed = "PurgePartiallyFailed"
+	BinlogPurgeReasonInvalidRequest  = "InvalidRequest"
+	// BinlogPurgeReasonResultUnknown means that the purge Job completed, but the
+	// result of the purge helper is not available, so the binary logs may have
+	// been purged fully or partially. The purge Job logs contain the result.
+	BinlogPurgeReasonResultUnknown = "PurgeResultUnknown"
 )
 
 // PerconaServerMySQL is the Schema for the perconaservermysqls API
@@ -2032,6 +2088,20 @@ func (cr *PerconaServerMySQL) PiTREnabled() bool {
 		cr.Spec.Backup.PiTR.BinlogServer != nil
 }
 
+// BinlogPurgeInProgress returns true if the binlog server is stopped
+// (or being stopped) by the operator to purge binary logs. A purge waiting
+// for a restore to finish is not in progress: the binlog server keeps running.
+func (cr *PerconaServerMySQL) BinlogPurgeInProgress() bool {
+	c := meta.FindStatusCondition(cr.Status.Conditions, ConditionBinlogPurgeInProgress)
+	return c != nil && c.Status == metav1.ConditionTrue && c.Reason != BinlogPurgeReasonWaitingForRestore
+}
+
+// BinlogPurgeWaitingForRestore returns true if a requested purge waits for a restore to finish.
+func (cr *PerconaServerMySQL) BinlogPurgeWaitingForRestore() bool {
+	c := meta.FindStatusCondition(cr.Status.Conditions, ConditionBinlogPurgeInProgress)
+	return c != nil && c.Status == metav1.ConditionTrue && c.Reason == BinlogPurgeReasonWaitingForRestore
+}
+
 func (cr *PerconaServerMySQL) AppliedClusterType() ClusterType {
 	if cr.Status.ClusterType != "" {
 		return cr.Status.ClusterType
@@ -2046,6 +2116,17 @@ func (cr *PerconaServerMySQL) AppliedIsAsync() bool {
 
 func (cr *PerconaServerMySQL) AppliedIsGR() bool {
 	return cr.AppliedClusterType() == ClusterTypeGR
+}
+
+// MySQLPerPodLoadBalancer reports whether every MySQL pod gets its own LoadBalancer Service.
+func (cr *PerconaServerMySQL) MySQLPerPodLoadBalancer() bool {
+	return cr.Spec.MySQL.Expose.Enabled && cr.Spec.MySQL.Expose.Type == corev1.ServiceTypeLoadBalancer
+}
+
+// AdvertisesExternalAddress reports whether MySQL members announce their
+// per-pod LoadBalancer address as report_host.
+func (cr *PerconaServerMySQL) AdvertisesExternalAddress() bool {
+	return cr.AppliedIsGR() && cr.MySQLPerPodLoadBalancer() && cr.Spec.MySQL.Expose.AdvertiseExternalAddress
 }
 
 func (cr *PerconaServerMySQL) BackupEnabled() bool {

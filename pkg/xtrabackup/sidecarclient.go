@@ -13,6 +13,7 @@ import (
 	"github.com/pkg/errors"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
+	apiv1 "github.com/percona/percona-server-mysql-operator/api/v1"
 	"github.com/percona/percona-server-mysql-operator/pkg/mysql"
 )
 
@@ -24,14 +25,20 @@ type SidecarClient interface {
 	GetBackupInfo(ctx context.Context, cfg BackupConfig) (*BackupInfo, error)
 }
 
-type NewSidecarClientFunc func(srcNode string) SidecarClient
+type NewSidecarClientFunc func(srcNode, password string) SidecarClient
 
 type sidecarClient struct {
-	srcNode string
+	srcNode  string
+	password string
 }
 
-func NewSidecarClient(srcNode string) SidecarClient {
-	return &sidecarClient{srcNode: srcNode}
+func NewSidecarClient(srcNode, password string) SidecarClient {
+	return &sidecarClient{srcNode: srcNode, password: password}
+}
+
+func (c *sidecarClient) do(req *http.Request) (*http.Response, error) {
+	req.SetBasicAuth(string(apiv1.UserXtraBackup), c.password)
+	return http.DefaultClient.Do(req)
 }
 
 func (c *sidecarClient) port() string {
@@ -48,7 +55,7 @@ func (c *sidecarClient) GetRunningBackupConfig(ctx context.Context) (*BackupConf
 	if err != nil {
 		return nil, errors.Wrap(err, "create http request")
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := c.do(req)
 	if err != nil {
 		return nil, errors.Wrap(err, "get backup")
 	}
@@ -86,7 +93,7 @@ func (c *sidecarClient) DeleteBackup(ctx context.Context, name string, cfg Backu
 	if err != nil {
 		return errors.Wrap(err, "create http request")
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := c.do(req)
 	if err != nil {
 		return errors.Wrap(err, "delete backup")
 	}
@@ -126,7 +133,7 @@ func (c *sidecarClient) getBackupInfoFromPath(ctx context.Context, log logr.Logg
 		return nil, errors.Wrap(err, "create http request")
 	}
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := c.do(req)
 	if err != nil {
 		return nil, errors.Wrap(err, "get backup info")
 	}

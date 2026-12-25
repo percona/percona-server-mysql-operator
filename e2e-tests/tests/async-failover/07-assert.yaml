@@ -21,9 +21,11 @@ commands:
           --field-selector "reason=FailoverForced,involvedObject.name=${cluster}" \
           -o jsonpath='{.items[*].message}' | grep -q "Forced the promotion of ${primary}\..* on request"
 
-      blocked=$(get_cluster_condition "${cluster}" AsyncFailoverBlocked)
-      if [[ ${blocked} != "False" ]]; then
-          echo "AsyncFailoverBlocked is '${blocked}' after the forced promotion, expected False"
+      writable=$(get_cluster_condition "${cluster}" PrimaryWritable)
+      in_progress=$(get_cluster_condition "${cluster}" FailoverInProgress)
+      if [[ ${writable} != "True" || -n ${in_progress} ]]; then
+          kubectl -n "${NAMESPACE}" get ps "${cluster}" -o jsonpath='{.status.conditions}'
+          echo "PrimaryWritable is '${writable}' and FailoverInProgress '${in_progress}' after the forced promotion, expected True and none"
           exit 1
       fi
   - script: |-

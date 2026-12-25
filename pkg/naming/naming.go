@@ -49,6 +49,7 @@ const (
 	AnnotationBaseBackupName           AnnotationKey = perconaPrefix + "base-backup-name"
 	AnnotationClusterSetRecoveryNeeded AnnotationKey = perconaPrefix + "clusterset-recovery-needed"
 	AnnotationClusterSetRejoinCluster  AnnotationKey = perconaPrefix + "clusterset-rejoin-cluster"
+	AnnotationStaleAdvertisedAddress   AnnotationKey = perconaPrefix + "stale-advertised-address"
 	AnnotationLastAppliedConfig        AnnotationKey = perconaPrefix + "last-applied-config"
 	AnnotationLastReloadedTLS          AnnotationKey = perconaPrefix + "last-reloaded-tls"
 	AnnotationLastPodTemplateHash      AnnotationKey = perconaPrefix + "last-pod-template-hash"
@@ -58,6 +59,20 @@ const (
 	// value is a MySQL pod name, or "true" to let the operator pick one. It is
 	// refused while the cluster has a writable primary.
 	AnnotationForcePromote AnnotationKey = perconaPrefix + "force-promote-with-possible-data-loss"
+
+	// AnnotationPurgeBinlogsTo asks the operator to purge binary logs stored by
+	// the binlog server. Like MySQL's PURGE BINARY LOGS TO, it purges all binary
+	// logs before the given one, which is kept. The operator
+	// removes the annotation once the purge is finished and reports the result in
+	// an event; a failure is also kept in the BinlogPurgeInProgress condition. To cancel a running purge, remove the annotation
+	// and delete the purge Job.
+	AnnotationPurgeBinlogsTo AnnotationKey = perconaPrefix + "purge-binlogs-to"
+
+	// AnnotationPurgeBinlogsBefore asks the operator to purge binary logs stored by
+	// the binlog server that contain only events older than the given timestamp,
+	// in the same format as spec.pitr.date in restores. The latest binary log is
+	// never purged. It can't be combined with AnnotationPurgeBinlogsTo.
+	AnnotationPurgeBinlogsBefore AnnotationKey = perconaPrefix + "purge-binlogs-before"
 )
 
 const (

@@ -86,17 +86,25 @@ func IsContainerRunning(pod *corev1.Pod, name string) bool {
 	return false
 }
 
+// IsPodReady checks PodReady before ContainersReady: when a node is lost, the
+// node controller marks only PodReady false
 func IsPodReady(pod corev1.Pod) bool {
 	if !IsPodRunning(pod) {
 		return false
 	}
+	containersReady := false
 	for _, cond := range pod.Status.Conditions {
-		if cond.Type == corev1.ContainersReady && cond.Status == corev1.ConditionTrue {
-			return true
+		switch cond.Type {
+		case corev1.PodReady:
+			if cond.Status != corev1.ConditionTrue {
+				return false
+			}
+		case corev1.ContainersReady:
+			containersReady = cond.Status == corev1.ConditionTrue
 		}
 	}
 
-	return false
+	return containersReady
 }
 
 func ObjectExists(ctx context.Context, cl client.Reader, nn types.NamespacedName, o client.Object) (bool, error) {

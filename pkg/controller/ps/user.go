@@ -67,8 +67,7 @@ func (r *PerconaServerMySQLReconciler) ensureUserSecrets(ctx context.Context, cr
 		Name:      cr.Spec.SecretsName,
 	}
 
-	userSecret := new(corev1.Secret)
-
+	userSecret := &corev1.Secret{}
 	if err := r.Get(ctx, nn, userSecret); client.IgnoreNotFound(err) != nil {
 		return nil, errors.Wrap(err, "get user secret")
 	}
@@ -266,16 +265,18 @@ func (r *PerconaServerMySQLReconciler) reconcileUsers(ctx context.Context, cr *a
 	}
 	log.V(1).Info("Got primary host", "primary", primaryHost)
 
-	idx, err := getPodIndexFromHostname(primaryHost)
+	podName, err := r.memberPodName(ctx, cr, primaryHost)
 	if err != nil {
 		return err
 	}
-	primPod, err := mysql.GetPod(ctx, r.Client, cr, idx)
-	if err != nil {
+	primPod := &corev1.Pod{}
+	if err := r.Get(ctx, types.NamespacedName{Name: podName, Namespace: cr.Namespace}, primPod); err != nil {
 		return err
 	}
 
-	um := db.NewUserManager(primPod, r.ClientCmd, apiv1.UserOperator, operatorPass, primaryHost)
+	// Connect by the internal name: with advertiseExternalAddress the reported
+	// host is the pod's LoadBalancer address.
+	um := db.NewUserManager(primPod, r.ClientCmd, apiv1.UserOperator, operatorPass, mysql.PodFQDN(cr, primPod))
 
 	var restartReplication bool
 	updatedUsers := make([]mysql.User, 0)
@@ -608,16 +609,18 @@ func (r *PerconaServerMySQLReconciler) discardOldPasswordsAfterNewPropagated(
 	}
 	log.V(1).Info("Got primary host", "primary", primaryHost)
 
-	idx, err := getPodIndexFromHostname(primaryHost)
+	podName, err := r.memberPodName(ctx, cr, primaryHost)
 	if err != nil {
 		return err
 	}
-	primPod, err := mysql.GetPod(ctx, r.Client, cr, idx)
-	if err != nil {
+	primPod := &corev1.Pod{}
+	if err := r.Get(ctx, types.NamespacedName{Name: podName, Namespace: cr.Namespace}, primPod); err != nil {
 		return err
 	}
 
-	um := db.NewUserManager(primPod, r.ClientCmd, apiv1.UserOperator, operatorPass, primaryHost)
+	// Connect by the internal name: with advertiseExternalAddress the reported
+	// host is the pod's LoadBalancer address.
+	um := db.NewUserManager(primPod, r.ClientCmd, apiv1.UserOperator, operatorPass, mysql.PodFQDN(cr, primPod))
 
 	if err := um.DiscardOldPasswords(ctx, updatedUsers); err != nil {
 		return errors.Wrap(err, "discard old passwords")
@@ -685,8 +688,7 @@ func (r *PerconaServerMySQLReconciler) passwordsPropagated(
 	}
 	slices.Sort(users)
 
-	eg := new(errgroup.Group)
-
+	eg := &errgroup.Group{}
 	for _, component := range components {
 		comp := component
 
