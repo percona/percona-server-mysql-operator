@@ -25,6 +25,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/percona/percona-server-mysql-operator/cmd/sidecar/handler"
 	"github.com/percona/percona-server-mysql-operator/pkg/mysql"
 )
 
@@ -1021,7 +1022,7 @@ func TestFetchLogsFromSource(t *testing.T) {
 		srv, req, body := streamServer(t, http.StatusOK, tarBytes(t, sourceArchive...))
 		staging := filepath.Join(t.TempDir(), "source-logs")
 
-		logs, err := fetchLogsFromSource(t.Context(), staging, srv.URL, testSourcePassword, "binlog.000004", 157, testFetchTimeout)
+		logs, err := fetchLogsFromSource(t.Context(), staging, srv.URL, testSourcePassword, "", "binlog.000004", 157, testFetchTimeout)
 
 		require.NoError(t, err)
 		require.Len(t, logs, 3)
@@ -1041,6 +1042,48 @@ func TestFetchLogsFromSource(t *testing.T) {
 		assert.JSONEq(t, `{"binary_log":"binlog.000004","position":157}`, string(*body))
 	})
 
+	identity := func(t *testing.T, uuid string) *httptest.Server {
+		archive := tarBytes(t, sourceArchive...)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if uuid != "" {
+				w.Header().Set(handler.ServerUUIDHeader, uuid)
+			}
+			w.Write(archive) //nolint:errcheck
+		}))
+		t.Cleanup(srv.Close)
+		return srv
+	}
+
+	t.Run("refuses a source with another server_uuid", func(t *testing.T) {
+		srv := identity(t, "11805791-fade-11f1-bd7e-a8a159366a35")
+		staging := filepath.Join(t.TempDir(), "source-logs")
+
+		_, err := fetchLogsFromSource(t.Context(), staging, srv.URL, testSourcePassword, "fcc71086-fadd-11f1-98b4-a8a159366a35", "binlog.000004", 157, testFetchTimeout)
+
+		require.ErrorIs(t, err, errSourceReprovisioned)
+		require.EqualError(t, err, "the source is not the server that failed: its server_uuid is "+
+			"11805791-fade-11f1-bd7e-a8a159366a35, want fcc71086-fadd-11f1-98b4-a8a159366a35")
+		assert.NoDirExists(t, staging, "nothing is staged from the wrong server")
+	})
+
+	t.Run("fetches from the same server_uuid", func(t *testing.T) {
+		srv := identity(t, "fcc71086-fadd-11f1-98b4-a8a159366a35")
+
+		logs, err := fetchLogsFromSource(t.Context(), filepath.Join(t.TempDir(), "source-logs"), srv.URL, testSourcePassword, "fcc71086-fadd-11f1-98b4-a8a159366a35", "binlog.000004", 157, testFetchTimeout)
+
+		require.NoError(t, err)
+		assert.Len(t, logs, 3)
+	})
+
+	t.Run("fetches from a sidecar that reports no server_uuid", func(t *testing.T) {
+		srv := identity(t, "")
+
+		logs, err := fetchLogsFromSource(t.Context(), filepath.Join(t.TempDir(), "source-logs"), srv.URL, testSourcePassword, "fcc71086-fadd-11f1-98b4-a8a159366a35", "binlog.000004", 157, testFetchTimeout)
+
+		require.NoError(t, err)
+		assert.Len(t, logs, 3)
+	})
+
 	t.Run("wipes stale leftovers", func(t *testing.T) {
 		srv, _, _ := streamServer(t, http.StatusOK, tarBytes(t, sourceArchive[0]))
 		staging := filepath.Join(t.TempDir(), "source-logs")
@@ -1048,7 +1091,7 @@ func TestFetchLogsFromSource(t *testing.T) {
 		require.NoError(t, os.MkdirAll(filepath.Join(staging, "nested"), 0o755))
 		writeFile(t, staging, "binlog.999999", []byte("STALE"))
 
-		logs, err := fetchLogsFromSource(t.Context(), staging, srv.URL, testSourcePassword, "binlog.000004", 157, testFetchTimeout)
+		logs, err := fetchLogsFromSource(t.Context(), staging, srv.URL, testSourcePassword, "", "binlog.000004", 157, testFetchTimeout)
 
 		require.NoError(t, err)
 		require.Len(t, logs, 1)
@@ -1060,7 +1103,7 @@ func TestFetchLogsFromSource(t *testing.T) {
 		staging := filepath.Join(t.TempDir(), "source-logs")
 		require.NoError(t, os.MkdirAll(staging, 0o755))
 
-		logs, err := fetchLogsFromSource(t.Context(), staging, srv.URL, testSourcePassword, "binlog.000004", 157, testFetchTimeout)
+		logs, err := fetchLogsFromSource(t.Context(), staging, srv.URL, testSourcePassword, "", "binlog.000004", 157, testFetchTimeout)
 
 		require.NoError(t, err)
 		require.Len(t, logs, 1)
@@ -1073,7 +1116,7 @@ func TestFetchLogsFromSource(t *testing.T) {
 		require.NoError(t, os.MkdirAll(staging, 0o755))
 		writeFile(t, staging, "ibdata1", []byte("DATA"))
 
-		_, err := fetchLogsFromSource(t.Context(), staging, srv.URL, testSourcePassword, "binlog.000004", 157, testFetchTimeout)
+		_, err := fetchLogsFromSource(t.Context(), staging, srv.URL, testSourcePassword, "", "binlog.000004", 157, testFetchTimeout)
 
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "it is not a staging directory this job may wipe")
@@ -1086,7 +1129,7 @@ func TestFetchLogsFromSource(t *testing.T) {
 		require.NoError(t, os.MkdirAll(staging, 0o755))
 		writeFile(t, staging, "binlog.999999", []byte("STALE"))
 
-		_, err := fetchLogsFromSource(t.Context(), staging, srv.URL, testSourcePassword, "binlog.000004", 157, testFetchTimeout)
+		_, err := fetchLogsFromSource(t.Context(), staging, srv.URL, testSourcePassword, "", "binlog.000004", 157, testFetchTimeout)
 
 		require.EqualError(t, err, "the source refused the requested position: 404 Not Found")
 		leftover, err := os.ReadFile(filepath.Join(staging, "binlog.999999"))
@@ -1098,7 +1141,7 @@ func TestFetchLogsFromSource(t *testing.T) {
 		srv, _, _ := streamServer(t, http.StatusOK, tarBytes(t))
 
 		_, err := fetchLogsFromSource(t.Context(), filepath.Join(t.TempDir(), "source-logs"),
-			srv.URL, testSourcePassword, "binlog.000004", 157, testFetchTimeout)
+			srv.URL, testSourcePassword, "", "binlog.000004", 157, testFetchTimeout)
 
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "source streamed no binary logs")
@@ -1110,7 +1153,7 @@ func TestFetchLogsFromSource(t *testing.T) {
 			sourceArchive[0]))
 		staging := filepath.Join(t.TempDir(), "source-logs")
 
-		logs, err := fetchLogsFromSource(t.Context(), staging, srv.URL, testSourcePassword, "binlog.000004", 157, testFetchTimeout)
+		logs, err := fetchLogsFromSource(t.Context(), staging, srv.URL, testSourcePassword, "", "binlog.000004", 157, testFetchTimeout)
 
 		require.NoError(t, err)
 		assert.Equal(t, []string{filepath.Join(staging, "binlog.000004")}, logs)
@@ -1122,7 +1165,7 @@ func TestFetchLogsFromSource(t *testing.T) {
 			sourceArchive[0]))
 		staging := filepath.Join(t.TempDir(), "source-logs")
 
-		logs, err := fetchLogsFromSource(t.Context(), staging, srv.URL, testSourcePassword, "binlog.000004", 157, testFetchTimeout)
+		logs, err := fetchLogsFromSource(t.Context(), staging, srv.URL, testSourcePassword, "", "binlog.000004", 157, testFetchTimeout)
 
 		require.NoError(t, err)
 		assert.Equal(t, []string{filepath.Join(staging, "binlog.000004")}, logs)
@@ -1135,7 +1178,7 @@ func TestFetchLogsFromSource(t *testing.T) {
 			tarEntry{name: "../../etc/binlog.000004", content: "tail-of-four"}))
 		staging := filepath.Join(t.TempDir(), "source-logs")
 
-		logs, err := fetchLogsFromSource(t.Context(), staging, srv.URL, testSourcePassword, "binlog.000004", 157, testFetchTimeout)
+		logs, err := fetchLogsFromSource(t.Context(), staging, srv.URL, testSourcePassword, "", "binlog.000004", 157, testFetchTimeout)
 
 		require.NoError(t, err)
 		assert.Equal(t, []string{filepath.Join(staging, "binlog.000004")}, logs)
@@ -1147,7 +1190,7 @@ func TestFetchLogsFromSource(t *testing.T) {
 			tarEntry{name: "binlog.000004", content: "second"}))
 		staging := filepath.Join(t.TempDir(), "source-logs")
 
-		logs, err := fetchLogsFromSource(t.Context(), staging, srv.URL, testSourcePassword, "binlog.000004", 157, testFetchTimeout)
+		logs, err := fetchLogsFromSource(t.Context(), staging, srv.URL, testSourcePassword, "", "binlog.000004", 157, testFetchTimeout)
 
 		require.NoError(t, err)
 		assert.Equal(t, []string{
@@ -1176,7 +1219,7 @@ func TestFetchLogsFromSource(t *testing.T) {
 		srv, _, _ := streamServer(t, http.StatusOK, buf.Bytes())
 		staging := filepath.Join(t.TempDir(), "source-logs")
 
-		logs, err := fetchLogsFromSource(t.Context(), staging, srv.URL, testSourcePassword, "binlog.000004", 157, testFetchTimeout)
+		logs, err := fetchLogsFromSource(t.Context(), staging, srv.URL, testSourcePassword, "", "binlog.000004", 157, testFetchTimeout)
 
 		require.NoError(t, err)
 		require.Len(t, logs, 1)
@@ -1190,7 +1233,7 @@ func TestFetchLogsFromSource(t *testing.T) {
 		srv, _, _ := streamServer(t, http.StatusOK, full[:600])
 
 		_, err := fetchLogsFromSource(t.Context(), filepath.Join(t.TempDir(), "source-logs"),
-			srv.URL, testSourcePassword, "binlog.000004", 157, testFetchTimeout)
+			srv.URL, testSourcePassword, "", "binlog.000004", 157, testFetchTimeout)
 
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "unexpected EOF")
@@ -1216,7 +1259,7 @@ func TestFetchLogsFromSource(t *testing.T) {
 		}()
 		staging := filepath.Join(t.TempDir(), "source-logs")
 
-		logs, err := fetchLogsFromSource(t.Context(), staging, "http://"+addr, testSourcePassword, "binlog.000004", 157, testFetchTimeout)
+		logs, err := fetchLogsFromSource(t.Context(), staging, "http://"+addr, testSourcePassword, "", "binlog.000004", 157, testFetchTimeout)
 
 		require.NoError(t, err)
 		assert.Equal(t, []string{filepath.Join(staging, "binlog.000004")}, logs)
@@ -1226,7 +1269,7 @@ func TestFetchLogsFromSource(t *testing.T) {
 		t.Parallel()
 
 		_, err := fetchLogsFromSource(t.Context(), filepath.Join(t.TempDir(), "source-logs"),
-			"http://"+freeAddr(t), testSourcePassword, "binlog.000004", 157, 3*sidecarPoll)
+			"http://"+freeAddr(t), testSourcePassword, "", "binlog.000004", 157, 3*sidecarPoll)
 
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "source sent nothing for")
@@ -1238,7 +1281,7 @@ func TestFetchLogsFromSource(t *testing.T) {
 		t.Parallel()
 
 		_, err := fetchLogsFromSource(t.Context(), filepath.Join(t.TempDir(), "source-logs"),
-			sourceStreamURL("mysql-0.source.invalid"), testSourcePassword, "binlog.000004", 157, 3*sidecarPoll)
+			sourceStreamURL("mysql-0.source.invalid"), testSourcePassword, "", "binlog.000004", 157, 3*sidecarPoll)
 
 		require.Error(t, err)
 		assert.ErrorIs(t, err, errFetchStalled)
@@ -1250,7 +1293,7 @@ func TestFetchLogsFromSource(t *testing.T) {
 		srv := stallServer(t, nil)
 
 		_, err := fetchLogsFromSource(t.Context(), filepath.Join(t.TempDir(), "source-logs"),
-			srv.URL, testSourcePassword, "binlog.000004", 157, 50*time.Millisecond)
+			srv.URL, testSourcePassword, "", "binlog.000004", 157, 50*time.Millisecond)
 
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "source sent nothing for 50ms")
@@ -1261,7 +1304,7 @@ func TestFetchLogsFromSource(t *testing.T) {
 		srv := stallServer(t, tarBytes(t, sourceArchive...)[:64])
 
 		_, err := fetchLogsFromSource(t.Context(), filepath.Join(t.TempDir(), "source-logs"),
-			srv.URL, testSourcePassword, "binlog.000004", 157, 50*time.Millisecond)
+			srv.URL, testSourcePassword, "", "binlog.000004", 157, 50*time.Millisecond)
 
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "source sent nothing for 50ms")
@@ -1292,7 +1335,7 @@ func TestFetchLogsFromSource(t *testing.T) {
 		staging := filepath.Join(t.TempDir(), "source-logs")
 
 		begin := time.Now()
-		logs, err := fetchLogsFromSource(t.Context(), staging, srv.URL, testSourcePassword, "binlog.000004", 157, stall)
+		logs, err := fetchLogsFromSource(t.Context(), staging, srv.URL, testSourcePassword, "", "binlog.000004", 157, stall)
 
 		require.NoError(t, err)
 		assert.NotEmpty(t, logs)
@@ -1305,7 +1348,7 @@ func TestFetchLogsFromSource(t *testing.T) {
 		cancel()
 
 		_, err := fetchLogsFromSource(ctx, filepath.Join(t.TempDir(), "source-logs"),
-			srv.URL, testSourcePassword, "binlog.000004", 157, testFetchTimeout)
+			srv.URL, testSourcePassword, "", "binlog.000004", 157, testFetchTimeout)
 
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "stream logs from source")
@@ -1320,7 +1363,7 @@ func TestFetchLogsFromSource(t *testing.T) {
 		srv.Close()
 
 		_, err := fetchLogsFromSource(t.Context(), filepath.Join(t.TempDir(), "source-logs"),
-			url, testSourcePassword, "binlog.000004", 157, 3*sidecarPoll)
+			url, testSourcePassword, "", "binlog.000004", 157, 3*sidecarPoll)
 
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "stream logs from source")
@@ -1332,7 +1375,7 @@ func TestFetchLogsFromSource(t *testing.T) {
 		writeFile(t, dir, "blocker", []byte("not a directory"))
 
 		_, err := fetchLogsFromSource(t.Context(), filepath.Join(dir, "blocker", "source-logs"),
-			srv.URL, testSourcePassword, "binlog.000004", 157, testFetchTimeout)
+			srv.URL, testSourcePassword, "", "binlog.000004", 157, testFetchTimeout)
 
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "read dir ")
@@ -1349,7 +1392,7 @@ func TestFetchLogsFromSource(t *testing.T) {
 		t.Cleanup(func() { os.Chmod(dir, 0o755) }) //nolint:errcheck
 
 		_, err := fetchLogsFromSource(t.Context(), filepath.Join(dir, "source-logs"),
-			srv.URL, testSourcePassword, "binlog.000004", 157, testFetchTimeout)
+			srv.URL, testSourcePassword, "", "binlog.000004", 157, testFetchTimeout)
 
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "create dir ")

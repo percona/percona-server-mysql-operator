@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"slices"
 	"strings"
 	"testing"
@@ -12,8 +13,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	restclient "k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	apiv1 "github.com/percona/percona-server-mysql-operator/api/v1"
@@ -59,7 +62,6 @@ func TestPodName(t *testing.T) {
 
 func TestRunFailoverSkipsNonFailoverRecoveries(t *testing.T) {
 	tests := []string{
-		"NoWriteableMasterStructureWarning",
 		"MasterSingleReplicaNotReplicating",
 		"UnreachableMaster",
 		"",
@@ -75,6 +77,32 @@ func TestRunFailoverSkipsNonFailoverRecoveries(t *testing.T) {
 			require.NoError(t, err)
 		})
 	}
+}
+
+// A co-master ring is never built by the operator, but a re-provisioned
+// primary can bootstrap into one. Its recovery promotes the other co-master,
+// so it goes through the gate like a dead primary.
+func TestRunFailoverGatesDeadCoMaster(t *testing.T) {
+	tests := []string{
+		"DeadCoMaster",
+		"DeadCoMasterAndSomeReplicas",
+	}
+
+	for _, failureType := range tests {
+		t.Run(failureType, func(t *testing.T) {
+			err := runFailover(t.Context(), []string{"-failure-type", failureType})
+
+			require.EqualError(t, err, "source flag should not be empty")
+		})
+	}
+}
+
+// Orchestrator makes a read-only primary writable once a replica replicates
+// from it, which a primary that came back with an empty datadir also gets.
+func TestRunFailoverChecksNonWriteableMaster(t *testing.T) {
+	err := runFailover(t.Context(), []string{"-failure-type", "NoWriteableMasterStructureWarning"})
+
+	require.EqualError(t, err, "source flag should not be empty")
 }
 
 // A planned takeover synthesizes a DeadMaster recovery on a primary that is
@@ -133,7 +161,7 @@ func TestBudget(t *testing.T) {
 	t.Run("the first attempt gets the whole timeout", func(t *testing.T) {
 		g := testGate(t)
 
-		_, remaining, err := budget(g, source, timeout, testPolicy)
+		_, remaining, err := budget(g, source, timeout, testPolicy, "")
 
 		require.NoError(t, err)
 		assert.InDelta(t, timeout, remaining, float64(time.Minute))
@@ -144,7 +172,7 @@ func TestBudget(t *testing.T) {
 		markSeen(t, g, source)
 		backdateSeen(t, g, source, 40*time.Minute)
 
-		_, remaining, err := budget(g, source, timeout, testPolicy)
+		_, remaining, err := budget(g, source, timeout, testPolicy, "")
 
 		require.NoError(t, err)
 		assert.InDelta(t, 20*time.Minute, remaining, float64(time.Minute))
@@ -155,7 +183,7 @@ func TestBudget(t *testing.T) {
 		markSeen(t, g, source)
 		backdateSeen(t, g, source, 2*timeout)
 
-		_, remaining, err := budget(g, source, timeout, testPolicy)
+		_, remaining, err := budget(g, source, timeout, testPolicy, "")
 
 		require.NoError(t, err)
 		assert.Negative(t, remaining)
@@ -168,14 +196,14 @@ func TestBudget(t *testing.T) {
 		g := testGate(t)
 
 		for range 5 {
-			_, remaining, err := budget(g, source, timeout, testPolicy)
+			_, remaining, err := budget(g, source, timeout, testPolicy, "")
 			require.NoError(t, err)
 			require.Positive(t, remaining)
 		}
 
 		backdateSeen(t, g, source, 2*timeout)
 
-		_, remaining, err := budget(g, source, timeout, testPolicy)
+		_, remaining, err := budget(g, source, timeout, testPolicy, "")
 		require.NoError(t, err)
 		assert.Negative(t, remaining)
 	})
@@ -186,7 +214,7 @@ func TestBudget(t *testing.T) {
 		markSeen(t, g, source)
 		backdateSeen(t, g, source, timeout+time.Hour)
 
-		_, remaining, err := budget(g, source, timeout, testPolicy)
+		_, remaining, err := budget(g, source, timeout, testPolicy, "")
 
 		require.NoError(t, err)
 		assert.Negative(t, remaining)
@@ -201,7 +229,7 @@ func TestBudget(t *testing.T) {
 
 		require.NoError(t, g.refreshSeen(source))
 
-		_, remaining, err := budget(g, source, timeout, testPolicy)
+		_, remaining, err := budget(g, source, timeout, testPolicy, "")
 		require.NoError(t, err)
 		assert.Negative(t, remaining)
 	})
@@ -211,7 +239,7 @@ func TestBudget(t *testing.T) {
 		markSeen(t, g, source)
 		require.NoError(t, backdate(t, g, seenDir, source, seenIdle+time.Minute))
 
-		_, remaining, err := budget(g, source, timeout, testPolicy)
+		_, remaining, err := budget(g, source, timeout, testPolicy, "")
 		require.NoError(t, err)
 		assert.InDelta(t, timeout, remaining, float64(time.Minute))
 
@@ -226,10 +254,10 @@ func TestBudget(t *testing.T) {
 	// while a failover is timed; the operator reports it by the pinned values
 	t.Run("later attempts keep the first attempt's timeout and policy", func(t *testing.T) {
 		g := testGate(t)
-		_, _, err := budget(g, source, timeout, apiv1.FailoverPolicyAbort)
+		_, _, err := budget(g, source, timeout, apiv1.FailoverPolicyAbort, "")
 		require.NoError(t, err)
 
-		mark, remaining, err := budget(g, source, time.Minute, apiv1.FailoverPolicyForce)
+		mark, remaining, err := budget(g, source, time.Minute, apiv1.FailoverPolicyForce, "")
 
 		require.NoError(t, err)
 		assert.Equal(t, timeout, mark.timeout)
@@ -242,7 +270,7 @@ func TestBudget(t *testing.T) {
 		markSeen(t, g, source)
 		backdateSeen(t, g, source, 2*timeout)
 
-		_, remaining, err := budget(g, "other-host", timeout, testPolicy)
+		_, remaining, err := budget(g, "other-host", timeout, testPolicy, "")
 
 		require.NoError(t, err)
 		assert.Positive(t, remaining)
@@ -256,7 +284,7 @@ func TestPinnedTimeout(t *testing.T) {
 
 	t.Run("the timeout of the first attempt", func(t *testing.T) {
 		g := testGate(t)
-		_, _, err := budget(g, source, 2*time.Hour, apiv1.FailoverPolicyAbort)
+		_, _, err := budget(g, source, 2*time.Hour, apiv1.FailoverPolicyAbort, "")
 		require.NoError(t, err)
 
 		assert.Equal(t, 2*time.Hour, pinnedTimeout(g, source))
@@ -406,12 +434,123 @@ func TestWorkerTimeout(t *testing.T) {
 	assert.EqualError(t, err, "the budget ran out 1s ago, before the worker started")
 }
 
+// workerExec runs the worker the way a mysql pod would, recording each command.
+// An old worker exits on a flag it does not know before it touches anything.
+type workerExec struct {
+	old   bool
+	err   error
+	calls [][]string
+}
+
+func (w *workerExec) Exec(_ context.Context, _ *corev1.Pod, _ string, command []string, _ io.Reader, _, stderr io.Writer, _ bool) error {
+	w.calls = append(w.calls, command)
+
+	if w.old && slices.Contains(command, "-source-uuid") {
+		fmt.Fprintln(stderr, "flag provided but not defined: -source-uuid")
+		fmt.Fprintln(stderr, "Usage of /opt/percona/failover:")
+		return errors.New("command terminated with exit code 2")
+	}
+
+	return w.err
+}
+
+func (w *workerExec) REST() restclient.Interface { return nil }
+func (w *workerExec) Config() *restclient.Config { return nil }
+
+func TestFetchStranded(t *testing.T) {
+	const (
+		candidate = "cluster1-mysql-2.cluster1-mysql.ps-7382"
+		uuid      = "fcc71086-fadd-11f1-98b4-a8a159366a35"
+	)
+	withUUID := []string{failoverBinary, "-source", source, "-timeout", "1m0s", "-source-uuid", uuid}
+	without := []string{failoverBinary, "-source", source, "-timeout", "1m0s"}
+
+	newCluster := func(t *testing.T, exec *workerExec) *cluster {
+		t.Helper()
+
+		scheme := runtime.NewScheme()
+		require.NoError(t, clientgoscheme.AddToScheme(scheme))
+		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "cluster1-mysql-2", Namespace: "ps-7382"}}
+
+		return &cluster{
+			cr:     &apiv1.PerconaServerMySQL{Name: "cluster1", Namespace: "ps-7382"},
+			client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(pod).Build(),
+			cliCmd: exec,
+		}
+	}
+
+	tests := map[string]struct {
+		exec  *workerExec
+		calls [][]string
+		err   string
+	}{
+		"a worker that checks the source": {
+			exec:  &workerExec{},
+			calls: [][]string{withUUID},
+		},
+		"a worker from before the check runs again without it": {
+			exec:  &workerExec{old: true},
+			calls: [][]string{withUUID, without},
+		},
+		"any other failure is not retried": {
+			exec:  &workerExec{err: errors.New("command terminated with exit code 1")},
+			calls: [][]string{withUUID},
+			err: "run [" + strings.Join(withUUID, " ") + "] in pod cluster1-mysql-2, stdout: , stderr: : " +
+				"command terminated with exit code 1",
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			err := fetchStranded(t.Context(), newCluster(t, tt.exec), source, candidate, time.Minute, uuid, true)
+
+			if tt.err != "" {
+				require.EqualError(t, err, tt.err)
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Equal(t, tt.calls, tt.exec.calls)
+		})
+	}
+}
+
+func TestWorkerArgs(t *testing.T) {
+	const uuid = "fcc71086-fadd-11f1-98b4-a8a159366a35"
+
+	tests := map[string]struct {
+		sourceUUID string
+		check      bool
+		want       []string
+	}{
+		"the pinned server_uuid is checked": {
+			sourceUUID: uuid,
+			check:      true,
+			want:       []string{"-timeout", "1m0s", "-source-uuid", uuid},
+		},
+		"a worker that may predate the check is not asked to": {
+			sourceUUID: uuid,
+			want:       []string{"-timeout", "1m0s"},
+		},
+		"no server_uuid was pinned": {
+			check: true,
+			want:  []string{"-timeout", "1m0s"},
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, tt.want, workerArgs(time.Minute, tt.sourceUUID, tt.check))
+		})
+	}
+}
+
 const (
 	deadSource   = "cluster1-mysql-0.cluster1-mysql.ps"
 	bestReplica  = "cluster1-mysql-1.cluster1-mysql.ps"
 	otherReplica = "cluster1-mysql-2.cluster1-mysql.ps"
 
-	clusterEndpoint = "api/cluster/" + deadSource + ":3306"
+	clusterEndpoint  = "api/cluster/" + deadSource + ":3306"
+	instanceEndpoint = "api/instance/" + deadSource + "/3306"
 
 	applyCall = "worker cluster1-mysql-1 -source " + deadSource + " -timeout"
 	probeCall = "worker cluster1-mysql-1 -source " + deadSource + " -probe -timeout 1m0s"
@@ -464,7 +603,10 @@ func clusterPods() []*corev1.Pod {
 }
 
 func testOrcAPI() *orcAPI {
-	return &orcAPI{bodies: map[string]any{clusterEndpoint: topology()}}
+	return &orcAPI{bodies: map[string]any{
+		clusterEndpoint:  topology(),
+		instanceEndpoint: replica(deadSource, "", 0),
+	}}
 }
 
 func testCluster(t *testing.T, api *orcAPI, pods []*corev1.Pod) *cluster {
@@ -611,7 +753,7 @@ func TestClusterFailover(t *testing.T) {
 			}
 			c := testCluster(t, api, pods)
 
-			err := c.failover(t.Context(), testGate(t), deadSource, "", time.Now().Add(time.Hour), apiv1.FailoverPolicyAbort)
+			err := c.failover(t.Context(), testGate(t), deadSource, "", "", true, time.Now().Add(time.Hour), apiv1.FailoverPolicyAbort)
 
 			switch {
 			case tt.wantErr != nil:
@@ -631,7 +773,7 @@ func TestClusterFailover(t *testing.T) {
 		api := testOrcAPI()
 		c := testCluster(t, api, clusterPods())
 
-		require.NoError(t, c.failover(t.Context(), testGate(t), deadSource, "", time.Now().Add(30*time.Minute), apiv1.FailoverPolicyAbort))
+		require.NoError(t, c.failover(t.Context(), testGate(t), deadSource, "", "", true, time.Now().Add(30*time.Minute), apiv1.FailoverPolicyAbort))
 
 		require.Greater(t, len(api.calls), 1)
 		assert.InDelta(t, 30*time.Minute, workerBudget(t, api.calls[1]), float64(time.Minute))
@@ -642,7 +784,7 @@ func TestClusterFailover(t *testing.T) {
 		pods := slices.DeleteFunc(clusterPods(), func(p *corev1.Pod) bool { return p.Name == "cluster1-mysql-0" })
 		c := testCluster(t, api, pods)
 
-		err := c.failover(t.Context(), testGate(t), deadSource, "", time.Now(), apiv1.FailoverPolicyAbort)
+		err := c.failover(t.Context(), testGate(t), deadSource, "", "", true, time.Now(), apiv1.FailoverPolicyAbort)
 
 		require.ErrorIs(t, err, errNoSourcePod)
 		assert.Equal(t, []string{clusterEndpoint}, api.calls)
@@ -763,7 +905,7 @@ func TestClusterAttempt(t *testing.T) {
 		c.cr.Spec.Backup = nil
 		g := testGate(t)
 
-		require.NoError(t, c.attempt(t.Context(), g, deadSource, "", time.Hour, apiv1.FailoverPolicyAbort))
+		require.NoError(t, c.attempt(t.Context(), g, deadSource, "", true, time.Hour, apiv1.FailoverPolicyAbort))
 
 		assert.Empty(t, api.calls)
 		assert.Equal(t, []string{naming.EventFailoverUnprotected}, eventReasons(t, c))
@@ -776,28 +918,28 @@ func TestClusterAttempt(t *testing.T) {
 		api := testOrcAPI()
 		c := testCluster(t, api, clusterPods())
 		g := testGate(t)
-		_, _, err := g.markSeen(deadSource, time.Hour, apiv1.FailoverPolicyAbort)
+		_, _, err := g.markSeen(deadSource, time.Hour, apiv1.FailoverPolicyAbort, "")
 		require.NoError(t, err)
 		backdateSeen(t, g, deadSource, 2*time.Hour)
 
-		err = c.attempt(t.Context(), g, deadSource, "", time.Hour, apiv1.FailoverPolicyForce)
+		err = c.attempt(t.Context(), g, deadSource, "", true, time.Hour, apiv1.FailoverPolicyForce)
 
 		require.ErrorContains(t, err, "within 1h0m0s")
-		assert.Empty(t, api.calls)
+		assert.Equal(t, []string{instanceEndpoint}, api.calls)
 	})
 
 	t.Run("later attempts go by the timeout and policy the first one pinned", func(t *testing.T) {
 		api := testOrcAPI()
 		c := testCluster(t, api, clusterPods())
 		g := testGate(t)
-		_, _, err := g.markSeen(deadSource, 2*time.Hour, apiv1.FailoverPolicyForce)
+		_, _, err := g.markSeen(deadSource, 2*time.Hour, apiv1.FailoverPolicyForce, "")
 		require.NoError(t, err)
 		backdateSeen(t, g, deadSource, 90*time.Minute)
 
-		require.NoError(t, c.attempt(t.Context(), g, deadSource, "", time.Hour, apiv1.FailoverPolicyAbort))
+		require.NoError(t, c.attempt(t.Context(), g, deadSource, "", true, time.Hour, apiv1.FailoverPolicyAbort))
 
-		require.Greater(t, len(api.calls), 1)
-		assert.InDelta(t, 30*time.Minute, workerBudget(t, api.calls[1]), float64(time.Minute))
+		require.Greater(t, len(api.calls), 2)
+		assert.InDelta(t, 30*time.Minute, workerBudget(t, api.calls[2]), float64(time.Minute))
 	})
 
 	t.Run("a source that is back restarts the clock and its receivers", func(t *testing.T) {
@@ -806,7 +948,7 @@ func TestClusterAttempt(t *testing.T) {
 		c := testCluster(t, api, clusterPods())
 		g := testGate(t)
 
-		err := c.attempt(t.Context(), g, deadSource, "", time.Hour, apiv1.FailoverPolicyAbort)
+		err := c.attempt(t.Context(), g, deadSource, "", true, time.Hour, apiv1.FailoverPolicyAbort)
 
 		require.True(t, isSourceRecovered(err))
 		_, ok, err := g.firstSeen(deadSource)
@@ -827,7 +969,7 @@ func TestClusterAttempt(t *testing.T) {
 		c := testCluster(t, api, clusterPods())
 		g := testGate(t)
 
-		require.Error(t, c.attempt(t.Context(), g, deadSource, "", time.Hour, apiv1.FailoverPolicyAbort))
+		require.Error(t, c.attempt(t.Context(), g, deadSource, "", true, time.Hour, apiv1.FailoverPolicyAbort))
 
 		mark, ok, err := g.firstSeen(deadSource)
 		require.NoError(t, err)

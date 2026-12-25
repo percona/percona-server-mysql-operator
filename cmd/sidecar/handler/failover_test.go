@@ -487,6 +487,26 @@ func TestServeHTTP(t *testing.T) {
 		assert.Equal(t, magic+"three", contents["binlog.000003"], "later logs are whole")
 	})
 
+	t.Run("reports the server_uuid of the datadir", func(t *testing.T) {
+		h := threeBinlogs(t)
+		require.NoError(t, os.WriteFile(filepath.Join(h.DataDir, "auto.cnf"),
+			[]byte("[auto]\nserver-uuid=11805791-fade-11f1-bd7e-a8a159366a35\n"), 0o644))
+
+		resp, _, err := postStream(t, h, streamRequest(t, "binlog.000002", 4))
+
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		assert.Equal(t, "11805791-fade-11f1-bd7e-a8a159366a35", resp.Header.Get(ServerUUIDHeader))
+	})
+
+	t.Run("streams without a server_uuid to report", func(t *testing.T) {
+		resp, _, err := postStream(t, threeBinlogs(t), streamRequest(t, "binlog.000002", 4))
+
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		assert.Empty(t, resp.Header.Values(ServerUUIDHeader))
+	})
+
 	t.Run("the replica had already read the whole log", func(t *testing.T) {
 		h := threeBinlogs(t)
 

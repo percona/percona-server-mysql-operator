@@ -3,6 +3,7 @@ package ps
 import (
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"time"
 
@@ -117,7 +118,9 @@ func (r *PerconaServerMySQLReconciler) observeFailover(ctx context.Context, cr *
 	obs.autoRecoveryOff = orchestrator.AutoRecoveryOff(cr)
 	if cr.CompareVersion("1.4.0") >= 0 && !obs.autoRecoveryOff && primary.Alias != "" &&
 		!hasWritablePrimary(primary) && !isSwitchover(primary) {
-		obs.failover, obs.seenKnown = r.failoverOf(ctx, cr, primary.Key.Hostname)
+		var failovers map[string]orchestrator.Failover
+		failovers, obs.seenKnown = r.timedFailovers(ctx, cr)
+		obs.failover, obs.replaced = pendingFailover(failovers, primary)
 	}
 
 	return obs
@@ -172,9 +175,12 @@ func isSwitchover(primary *orchestrator.Instance) bool {
 type failoverObservation struct {
 	// primary is nil when orchestrator could not tell it.
 	primary *orchestrator.Instance
-	// failover is what the hook reports about the primary's failover; its
-	// FirstSeen is zero when the hook is not timing one.
+	// failover is what the hook reports about the failover the primary waits
+	// for; its FirstSeen is zero when the hook is not timing one.
 	failover orchestrator.Failover
+	// replaced is the old primary that failover is of, empty when it is the
+	// primary's own.
+	replaced string
 	// seenKnown is false when the hook's timing could not be read.
 	seenKnown bool
 	// autoRecoveryOff means orchestrator starts no failover, so the hook
@@ -182,24 +188,41 @@ type failoverObservation struct {
 	autoRecoveryOff bool
 }
 
-// failoverOf returns what the hook reports about the failover of source. Only
-// the raft leader runs the hook, and its mark is the clock the hook goes by.
-func (r *PerconaServerMySQLReconciler) failoverOf(ctx context.Context, cr *apiv1.PerconaServerMySQL, source string) (orchestrator.Failover, bool) {
-	log := logf.FromContext(ctx).WithName("failoverOf")
+// pendingFailover returns the failover that keeps primary from taking writes.
+// Without one of its own it may be a replica that restarted mid-failover and
+// elected itself: the hook then keeps it read-only for the old primary's
+// failover, and replaced names that primary.
+func pendingFailover(failovers map[string]orchestrator.Failover, primary *orchestrator.Instance) (f orchestrator.Failover, replaced string) {
+	if f, ok := failovers[primary.Key.Hostname]; ok {
+		return f, ""
+	}
+	if len(failovers) == 0 || !primary.IsLastCheckValid {
+		return orchestrator.Failover{}, ""
+	}
+
+	source := slices.Min(slices.Collect(maps.Keys(failovers)))
+
+	return failovers[source], source
+}
+
+// timedFailovers returns the failovers the hook is timing, by source. Only the
+// raft leader runs the hook, and its marks are the clock the hook goes by.
+func (r *PerconaServerMySQLReconciler) timedFailovers(ctx context.Context, cr *apiv1.PerconaServerMySQL) (map[string]orchestrator.Failover, bool) {
+	log := logf.FromContext(ctx).WithName("timedFailovers")
 
 	leader, err := getOrcLeaderPod(ctx, r.Client, r.ClientCmd, cr)
 	if err != nil {
 		log.V(1).Info("Could not find the orchestrator raft leader", "error", err.Error())
-		return orchestrator.Failover{}, false
+		return nil, false
 	}
 
 	failovers, err := orchestrator.Failovers(ctx, r.ClientCmd, leader)
 	if err != nil {
 		log.V(1).Info("Could not read the failover timing", "pod", leader.Name, "error", err.Error())
-		return orchestrator.Failover{}, false
+		return nil, false
 	}
 
-	return failovers[source], true
+	return failovers, true
 }
 
 func (r *PerconaServerMySQLReconciler) writeFailoverConditions(ctx context.Context, cr *apiv1.PerconaServerMySQL, obs failoverObservation) error {
@@ -338,7 +361,7 @@ func setFailoverConditions(conds *[]metav1.Condition, generation int64, obs fail
 	case primary == nil || primary.Alias == "":
 		if aborted {
 			writable.Status = metav1.ConditionFalse
-			setFailoverAborted(conds, writable)
+			setFailoverAborted(conds, writable, pw.Message)
 			return
 		}
 		writable.Status = metav1.ConditionUnknown
@@ -373,7 +396,7 @@ func setFailoverConditions(conds *[]metav1.Condition, generation int64, obs fail
 
 	if !obs.seenKnown {
 		if aborted {
-			setFailoverAborted(conds, writable)
+			setFailoverAborted(conds, writable, pw.Message)
 			return
 		}
 		writable.Reason = reasonFailoverUnknown
@@ -394,7 +417,7 @@ func setFailoverConditions(conds *[]metav1.Condition, generation int64, obs fail
 	if obs.failover.FirstSeen.IsZero() {
 		// orchestrator has yet to run the hook, or runs no hook that waits
 		if aborted {
-			setFailoverAborted(conds, writable)
+			setFailoverAborted(conds, writable, pw.Message)
 			return
 		}
 
@@ -410,6 +433,19 @@ func setFailoverConditions(conds *[]metav1.Condition, generation int64, obs fail
 	// mid-failover only applies to the next one
 	f := obs.failover
 	deadline := f.FirstSeen.Add(f.Timeout)
+	source := primary.Key.Hostname
+
+	if obs.replaced != "" {
+		source = obs.replaced
+
+		// no attempt is left to promote a replica, whatever the policy
+		if !now.Before(deadline) {
+			setFailoverAborted(conds, writable, fmt.Sprintf("The cluster has no writable primary: the transactions"+
+				" stranded on %s could not be recovered within %s. %s restarted as a primary meanwhile and may lack"+
+				" them, so it stays read-only.", source, f.Timeout, primary.Key.Hostname))
+			return
+		}
+	}
 
 	// the timeout ends in a promotion under Force, not an abort; under Abort an
 	// attempt started before the deadline may still succeed for a while after it
@@ -417,7 +453,9 @@ func setFailoverConditions(conds *[]metav1.Condition, generation int64, obs fail
 		now.Before(deadline.Add(orchestrator.FailoverOverrun))
 
 	if !recovering {
-		setFailoverAborted(conds, writable)
+		setFailoverAborted(conds, writable, "The cluster has no writable primary: the failover aborted because the transactions"+
+			" stranded on the old primary could not be recovered within the timeout; see the cluster's events."+
+			" Annotating the cluster with "+naming.AnnotationForcePromote.String()+" promotes a replica anyway.")
 		return
 	}
 
@@ -433,7 +471,7 @@ func setFailoverConditions(conds *[]metav1.Condition, generation int64, obs fail
 		LastTransitionTime: transition,
 		Message: fmt.Sprintf("Recovering the transactions stranded on %s before %s is promoted."+
 			" The cluster has no writable primary until that is done or until %s, when the %s policy applies.",
-			primary.Key.Hostname, promotedReplica(f), deadline.UTC().Format(time.RFC3339), f.Policy),
+			source, promotedReplica(f), deadline.UTC().Format(time.RFC3339), f.Policy),
 	})
 }
 
@@ -447,11 +485,9 @@ func promotedReplica(f orchestrator.Failover) string {
 	return f.Candidate
 }
 
-func setFailoverAborted(conds *[]metav1.Condition, writable metav1.Condition) {
+func setFailoverAborted(conds *[]metav1.Condition, writable metav1.Condition, message string) {
 	writable.Reason = reasonFailoverAborted
-	writable.Message = "The cluster has no writable primary: the failover aborted because the transactions" +
-		" stranded on the old primary could not be recovered within the timeout; see the cluster's events." +
-		" Annotating the cluster with " + naming.AnnotationForcePromote.String() + " promotes a replica anyway."
+	writable.Message = message
 	meta.SetStatusCondition(conds, writable)
 	meta.RemoveStatusCondition(conds, apiv1.ConditionFailoverInProgress)
 }

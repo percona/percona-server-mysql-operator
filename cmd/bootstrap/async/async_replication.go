@@ -17,6 +17,7 @@ import (
 	database "github.com/percona/percona-server-mysql-operator/cmd/internal/db"
 	mysqldb "github.com/percona/percona-server-mysql-operator/pkg/db"
 	"github.com/percona/percona-server-mysql-operator/pkg/mysql"
+	"github.com/percona/percona-server-mysql-operator/pkg/mysql/gtid"
 )
 
 func Bootstrap(ctx context.Context) error {
@@ -345,6 +346,8 @@ type topologyPeer interface {
 	gtidSubtractor
 	ReplicationStatus(ctx context.Context) (mysqldb.ReplicationStatus, string, error)
 	ReportHost(ctx context.Context) (string, error)
+	ServerUUID(ctx context.Context) (string, error)
+	IsRetryingSource(ctx context.Context) (bool, error)
 	GetGTIDExecuted(ctx context.Context) (string, error)
 	IsWritable(ctx context.Context) (bool, error)
 	Close() error
@@ -359,6 +362,8 @@ func readTopology(
 	replicas := sets.New[string]()     // report_host of each reachable peer that has one set
 	gtids := make(map[string]string)   // report_host -> GTID_EXECUTED
 	sources := make(map[string]string) // report_host -> configured replication source host
+	uuids := make(map[string]string)   // report_host -> server_uuid
+	retrying := sets.New[string]()     // report_host of each peer still reconnecting to its source
 	primary := ""
 	writable := ""
 
@@ -397,12 +402,17 @@ func readTopology(
 		}
 		replicas.Insert(replicaHost)
 
-		gtid, err := db.GetGTIDExecuted(ctx)
+		uuids[replicaHost], err = db.ServerUUID(ctx)
+		if err != nil {
+			return "", nil, errors.Wrapf(err, "get server_uuid from %s", peer)
+		}
+
+		executed, err := db.GetGTIDExecuted(ctx)
 		if err != nil {
 			return "", nil, errors.Wrapf(err, "get GTID_EXECUTED from %s", peer)
 		}
-		gtids[replicaHost] = gtid
-		log.Printf("Peer %s GTIDExecuted=%s", replicaHost, gtid)
+		gtids[replicaHost] = executed
+		log.Printf("Peer %s GTIDExecuted=%s", replicaHost, executed)
 
 		if source != "" {
 			sources[replicaHost] = source
@@ -413,7 +423,15 @@ func readTopology(
 			primary = source
 		}
 
-		ok, err := db.IsWritable(ctx)
+		ok, err := db.IsRetryingSource(ctx)
+		if err != nil {
+			return "", nil, errors.Wrapf(err, "check whether %s is retrying its source", peer)
+		}
+		if ok {
+			retrying.Insert(replicaHost)
+		}
+
+		ok, err = db.IsWritable(ctx)
 		if err != nil {
 			return "", nil, errors.Wrapf(err, "check whether %s is writable", peer)
 		}
@@ -426,7 +444,7 @@ func readTopology(
 		return "", nil, errors.Wrapf(errIncompleteTopology, "no reachable peer names the primary and %v are unreachable", unreachable)
 	}
 
-	primary, err := choosePrimary(ctx, subtractor, fqdn, peers, primary, writable, gtids, sources)
+	primary, err := choosePrimary(ctx, subtractor, fqdn, peers, primary, writable, gtids, sources, uuids, retrying)
 	if err != nil {
 		return "", nil, err
 	}
@@ -479,6 +497,10 @@ func selectDonor(ctx context.Context, fqdn, primary string, replicas []string) (
 var (
 	errAheadOfPrimary = errors.New("local data is ahead of the primary")
 	errDivergedPeers  = errors.New("peers have diverged")
+
+	// following such a peer closes a ring, and orchestrator promotes out of a
+	// ring without the pre-failover hook getting a say on what was lost
+	errSourceOfPrimary = errors.New("this pod lost transactions its replicas received from it")
 
 	errIncompleteTopology = errors.New("cannot determine the primary from the reachable peers")
 )
@@ -538,37 +560,58 @@ func orderDonors(ctx context.Context, s gtidSubtractor, replicas []string, fqdn 
 
 // choosePrimary decides the primary from what getTopology read off the peers:
 // the source of an actively replicating peer, else a writable peer with no
-// channel, else the GTID election.
+// channel, else us if a source is missing or our replicas are still
+// reconnecting, else the GTID election.
 func choosePrimary(
 	ctx context.Context,
 	s gtidSubtractor,
 	fqdn string,
 	peers sets.Set[string],
 	active, writable string,
-	gtids, sources map[string]string,
+	gtids, sources, uuids map[string]string,
+	retrying sets.Set[string],
 ) (string, error) {
+	var primary string
+
 	switch {
 	case active != "":
-		return active, nil
+		primary = active
 	case peers.Len() == 1:
 		return sets.List(peers)[0], nil
 	case writable != "":
 		// only a primary is writable, and the replicas may not have been
 		// repointed to it yet
 		return writable, nil
+	default:
+		// After a full restart the StatefulSet recreates pods in ordinal order, so
+		// the old primary may not exist yet. A peer elected now can be missing its
+		// transactions, and Orchestrator makes a source writable as soon as a
+		// replica follows it. Stand alone instead, and leave rejoining the primary
+		// to the split topology recovery.
+		if source := missingSource(fqdn, gtids, sources); source != "" {
+			log.Printf("Source %s has not come back yet, not following any peer", source)
+			primary = fqdn
+			break
+		}
+
+		ok, err := awaitedByReplicas(ctx, s, fqdn, gtids, sources, uuids, retrying)
+		if err != nil {
+			return "", err
+		}
+		if ok {
+			return fqdn, nil
+		}
+
+		if primary, err = electPrimary(ctx, s, fqdn, gtids, sources); err != nil {
+			return "", err
+		}
 	}
 
-	// After a full restart the StatefulSet recreates pods in ordinal order, so
-	// the old primary may not exist yet. A peer elected now can be missing its
-	// transactions, and Orchestrator makes a source writable as soon as a
-	// replica follows it. Stand alone instead, and leave rejoining the primary
-	// to the split topology recovery.
-	if source := missingSource(fqdn, gtids, sources); source != "" {
-		log.Printf("Source %s has not come back yet, not following any peer", source)
-		return fqdn, nil
+	if err := checkLostSource(ctx, s, fqdn, primary, gtids, sources, uuids); err != nil {
+		return "", err
 	}
 
-	return electPrimary(ctx, s, fqdn, gtids, sources)
+	return primary, nil
 }
 
 // missingSource returns a pod of this cluster that a peer is configured to
@@ -587,6 +630,84 @@ func missingSource(fqdn string, gtids, sources map[string]string) string {
 	}
 
 	return ""
+}
+
+// awaitedByReplicas reports whether we are a primary that restarted with its
+// data before its replicas reconnected. The election would pick a replica with
+// an errant transaction over us. A peer that stopped its channel gets no such
+// excuse: it may have been promoted, and its transactions are its writes.
+func awaitedByReplicas(ctx context.Context, s gtidSubtractor, fqdn string, gtids, sources, uuids map[string]string, retrying sets.Set[string]) (bool, error) {
+	if gtids[fqdn] == "" || sources[fqdn] != "" {
+		return false, nil
+	}
+
+	awaited := false
+	for _, peer := range sets.List(sets.KeySet(gtids)) {
+		if peer == fqdn {
+			continue
+		}
+
+		errantUUID := ""
+		if retrying.Has(peer) && sources[peer] == fqdn {
+			awaited = true
+			errantUUID = uuids[peer]
+		}
+
+		lost, err := lostTransactions(ctx, s, gtids[peer], gtids[fqdn], errantUUID)
+		if err != nil {
+			return false, errors.Wrapf(err, "compare GTID sets of %s and %s", peer, fqdn)
+		}
+		if lost != "" {
+			return false, nil
+		}
+	}
+
+	return awaited, nil
+}
+
+// lostTransactions returns what peer holds and local lacks, leaving out the
+// transactions errantUUID originated unless it is empty.
+func lostTransactions(ctx context.Context, s gtidSubtractor, peer, local, errantUUID string) (string, error) {
+	lost, err := s.GTIDSubtract(ctx, peer, local)
+	if err != nil || errantUUID == "" {
+		return lost, err
+	}
+
+	set, err := gtid.Parse(lost)
+	if err != nil {
+		return "", err
+	}
+
+	return set.WithoutUUID(errantUUID).String(), nil
+}
+
+// checkLostSource refuses a primary that would leave a peer replicating from
+// us while it holds transactions we lack: we are the primary, or the primary
+// is that peer and following it closes a ring. Missing some means our datadir
+// was re-provisioned, and a replica still retrying reattaches to it without an
+// error. A replica's own errant transactions are not lost data, unless our
+// datadir is empty: it may have written them as a former primary.
+func checkLostSource(ctx context.Context, s gtidSubtractor, fqdn, primary string, gtids, sources, uuids map[string]string) error {
+	for _, peer := range sets.List(sets.KeySet(sources)) {
+		if sources[peer] != fqdn || (primary != fqdn && peer != primary) {
+			continue
+		}
+
+		errantUUID := ""
+		if primary == fqdn && gtids[fqdn] != "" {
+			errantUUID = uuids[peer]
+		}
+
+		lost, err := lostTransactions(ctx, s, gtids[peer], gtids[fqdn], errantUUID)
+		if err != nil {
+			return errors.Wrapf(err, "compare GTID sets of %s and %s", peer, fqdn)
+		}
+		if lost != "" {
+			return errors.Wrapf(errSourceOfPrimary, "%s replicates from this pod and holds %s it lacks", peer, lost)
+		}
+	}
+
+	return nil
 }
 
 // electPrimary picks the peer whose executed GTID set holds every other peer's.

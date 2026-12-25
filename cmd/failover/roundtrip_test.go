@@ -59,7 +59,7 @@ func TestFailoverRoundTrip(t *testing.T) {
 		before, err := os.ReadFile(relay.target)
 		require.NoError(t, err)
 
-		logs, err := fetchLogsFromSource(t.Context(), staging, src.url, testSourcePassword, "binlog.000004", src.position, testFetchTimeout)
+		logs, err := fetchLogsFromSource(t.Context(), staging, src.url, testSourcePassword, "", "binlog.000004", src.position, testFetchTimeout)
 		require.NoError(t, err)
 		assert.Equal(t, []string{
 			filepath.Join(staging, "binlog.000004"),
@@ -85,7 +85,7 @@ func TestFailoverRoundTrip(t *testing.T) {
 		src := newSourceLayout(t)
 		staging := newStagingDir(t)
 
-		_, err := fetchLogsFromSource(t.Context(), staging, src.url, "wrong", "binlog.000004", src.position, testFetchTimeout)
+		_, err := fetchLogsFromSource(t.Context(), staging, src.url, "wrong", "", "binlog.000004", src.position, testFetchTimeout)
 		require.ErrorContains(t, err, "401")
 
 		assert.Equal(t, []string{"binlog.999999"}, stagedNames(t, staging), "a refused fetch must not wipe the staging dir")
@@ -99,7 +99,7 @@ func TestFailoverRoundTrip(t *testing.T) {
 		require.NoError(t, err)
 
 		whole := uint64(len(magic + binlogEvent("four-head") + binlogEvent("four-tail")))
-		logs, err := fetchLogsFromSource(t.Context(), newStagingDir(t), src.url, testSourcePassword, "binlog.000004", whole, testFetchTimeout)
+		logs, err := fetchLogsFromSource(t.Context(), newStagingDir(t), src.url, testSourcePassword, "", "binlog.000004", whole, testFetchTimeout)
 		require.NoError(t, err)
 		require.Len(t, logs, 3)
 
@@ -123,7 +123,7 @@ func TestFailoverRoundTrip(t *testing.T) {
 		before, err := os.ReadFile(relay.target)
 		require.NoError(t, err)
 
-		logs, err := fetchLogsFromSource(t.Context(), newStagingDir(t), src.url, testSourcePassword,
+		logs, err := fetchLogsFromSource(t.Context(), newStagingDir(t), src.url, testSourcePassword, "",
 			"binlog.000006", uint64(len(magic)), testFetchTimeout)
 		require.NoError(t, err)
 		require.Len(t, logs, 1)
@@ -145,7 +145,7 @@ func TestFailoverRoundTrip(t *testing.T) {
 		require.NoError(t, err)
 
 		end := uint64(len(magic + binlogEvent("whole-six")))
-		logs, err := fetchLogsFromSource(t.Context(), newStagingDir(t), src.url, testSourcePassword, "binlog.000006", end, testFetchTimeout)
+		logs, err := fetchLogsFromSource(t.Context(), newStagingDir(t), src.url, testSourcePassword, "", "binlog.000006", end, testFetchTimeout)
 		require.NoError(t, err)
 		require.Len(t, logs, 1)
 
@@ -166,7 +166,7 @@ func TestFailoverRoundTrip(t *testing.T) {
 		writeIndex(t, relay.index, "./relay-bin.000003")
 
 		end := uint64(len(magic + binlogEvent("whole-six")))
-		logs, err := fetchLogsFromSource(t.Context(), newStagingDir(t), src.url, testSourcePassword, "binlog.000006", end, testFetchTimeout)
+		logs, err := fetchLogsFromSource(t.Context(), newStagingDir(t), src.url, testSourcePassword, "", "binlog.000006", end, testFetchTimeout)
 		require.NoError(t, err)
 
 		target, err := updateRelayLogs(logs, nil, "relay-bin.000003", relay.logs(t))
@@ -180,7 +180,7 @@ func TestFailoverRoundTrip(t *testing.T) {
 		relay := newRelayLayout(t)
 		writeIndex(t, relay.index, "./relay-bin.000003")
 
-		logs, err := fetchLogsFromSource(t.Context(), newStagingDir(t), src.url, testSourcePassword, "binlog.000004", src.position, testFetchTimeout)
+		logs, err := fetchLogsFromSource(t.Context(), newStagingDir(t), src.url, testSourcePassword, "", "binlog.000004", src.position, testFetchTimeout)
 		require.NoError(t, err)
 
 		_, err = updateRelayLogs(logs, nil, "relay-bin.000003", relay.logs(t))
@@ -197,7 +197,7 @@ func TestFailoverRoundTrip(t *testing.T) {
 		before, err := os.ReadFile(relay.target)
 		require.NoError(t, err)
 
-		_, err = fetchLogsFromSource(t.Context(), newStagingDir(t), src.url, testSourcePassword, "binlog.000004", src.position, testFetchTimeout)
+		_, err = fetchLogsFromSource(t.Context(), newStagingDir(t), src.url, testSourcePassword, "", "binlog.000004", src.position, testFetchTimeout)
 		require.Error(t, err)
 		assert.ErrorIs(t, err, io.EOF)
 
@@ -234,7 +234,7 @@ func TestFailoverRoundTrip(t *testing.T) {
 			relay := newRelayLayout(t)
 			staging := newStagingDir(t)
 
-			_, err := fetchLogsFromSource(t.Context(), staging, src.url, testSourcePassword, tt.binlog, tt.position, testFetchTimeout)
+			_, err := fetchLogsFromSource(t.Context(), staging, src.url, testSourcePassword, "", tt.binlog, tt.position, testFetchTimeout)
 
 			require.EqualError(t, err, tt.wantErr)
 

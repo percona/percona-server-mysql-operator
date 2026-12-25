@@ -37,7 +37,22 @@ func runFailover(ctx context.Context, args []string) error {
 	failureType := fs.String("failure-type", "", "Analysis code orchestrator reported the problem as. The command only runs for the ones whose recovery promotes a replica")
 	command := fs.String("command", "", "Orchestrator command that started the recovery. Empty for the failures orchestrator detects on its own")
 	uid := fs.String("uid", "", "Orchestrator's identifier of the recovery running the hook")
+	checkSourceUUID := fs.Bool("check-source-uuid", false, "Have the worker refuse a source whose server_uuid is not the failed primary's. A worker older than 1.4.0 runs without the check")
 	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	if *failureType == nonWriteableMaster {
+		if *source == "" {
+			return errors.New("source flag should not be empty")
+		}
+
+		err := checkWritable(ctx, *source)
+		if err != nil {
+			// unacknowledged, the failed recovery would keep orchestrator from
+			// starting a DeadMaster one on this cluster
+			ackRecovery(ctx, *uid)
+		}
 		return err
 	}
 
@@ -78,7 +93,7 @@ func runFailover(ctx context.Context, args []string) error {
 			return err
 		}
 
-		return c.attempt(ctx, g, *source, *target, *timeout, policy)
+		return c.attempt(ctx, g, *source, *target, *checkSourceUUID, *timeout, policy)
 	})
 	if err != nil {
 		// Orchestrator abandons the recovery, and the block it holds on the
@@ -91,12 +106,17 @@ func runFailover(ctx context.Context, args []string) error {
 }
 
 // attempt is one run of the hook for source while it holds the claim on it
-func (c *cluster) attempt(ctx context.Context, g *gate, source, target string, timeout time.Duration, policy apiv1.FailoverPolicy) error {
+func (c *cluster) attempt(ctx context.Context, g *gate, source, target string, checkSourceUUID bool, timeout time.Duration, policy apiv1.FailoverPolicy) error {
 	if c.unprotected(ctx, g, source) {
 		return nil
 	}
 
-	mark, remaining, err := budget(g, source, timeout, policy)
+	sourceUUID, err := c.serverUUID(ctx, source)
+	if err != nil {
+		return err
+	}
+
+	mark, remaining, err := budget(g, source, timeout, policy, sourceUUID)
 	if err != nil {
 		return err
 	}
@@ -105,7 +125,7 @@ func (c *cluster) attempt(ctx context.Context, g *gate, source, target string, t
 	if remaining <= 0 {
 		err = c.timedOut(ctx, g, source, target, mark.timeout, mark.policy)
 	} else {
-		err = c.failover(ctx, g, source, target, mark.first.Add(mark.timeout), mark.policy)
+		err = c.failover(ctx, g, source, target, mark.sourceUUID, checkSourceUUID, mark.first.Add(mark.timeout), mark.policy)
 	}
 	stopSeen()
 
@@ -129,6 +149,23 @@ func (c *cluster) attempt(ctx context.Context, g *gate, source, target string, t
 	}
 
 	return err
+}
+
+// serverUUID returns the server_uuid orchestrator last read from source. While
+// source is unreachable that is still the failed primary's, not that of a pod
+// re-provisioned in its place.
+func (c *cluster) serverUUID(ctx context.Context, source string) (string, error) {
+	orcPod, err := orchestrator.GetReadyPod(ctx, c.client, c.cr)
+	if err != nil {
+		return "", errors.Wrap(err, "get ready orchestrator pod")
+	}
+
+	instance, err := orchestrator.GetInstance(ctx, c.cliCmd, orcPod, source, mysql.DefaultPort)
+	if err != nil {
+		return "", errors.Wrapf(err, "get %s from orchestrator", source)
+	}
+
+	return instance.ServerUUID, nil
 }
 
 // unprotected reports whether the cluster runs without backups. The source's
@@ -245,8 +282,8 @@ func pinnedTimeout(g *gate, source string) time.Duration {
 // budget returns the failover's first-seen mark and what is left of its
 // timeout, measured from the first attempt rather than per attempt; the first
 // attempt's timeout and policy hold for the later ones too
-func budget(g *gate, source string, timeout time.Duration, policy apiv1.FailoverPolicy) (seen, time.Duration, error) {
-	mark, _, err := g.markSeen(source, timeout, policy)
+func budget(g *gate, source string, timeout time.Duration, policy apiv1.FailoverPolicy, sourceUUID string) (seen, time.Duration, error) {
+	mark, _, err := g.markSeen(source, timeout, policy, sourceUUID)
 	if err != nil {
 		return seen{}, 0, err
 	}
@@ -368,7 +405,7 @@ func guardedFailover(ctx context.Context, g *gate, source, uid string, do func(c
 
 // failover recovers the source's stranded transactions onto the candidate by
 // deadline, the end of the failover's budget
-func (c *cluster) failover(ctx context.Context, g *gate, source, target string, deadline time.Time, policy apiv1.FailoverPolicy) error {
+func (c *cluster) failover(ctx context.Context, g *gate, source, target, sourceUUID string, checkSourceUUID bool, deadline time.Time, policy apiv1.FailoverPolicy) error {
 	log := log.WithName("failover")
 
 	orcPod, candidate, others, err := c.candidateFor(ctx, source, target)
@@ -410,7 +447,7 @@ func (c *cluster) failover(ctx context.Context, g *gate, source, target string, 
 
 	log.Info("Applying missing binary logs", "candidate", candidate.Hostname, "source", source)
 
-	if err := runWorker(ctx, c, source, candidate.Hostname, "-timeout", timeout.String()); err != nil {
+	if err := fetchStranded(ctx, c, source, candidate.Hostname, timeout, sourceUUID, checkSourceUUID); err != nil {
 		return err
 	}
 
@@ -426,6 +463,36 @@ func (c *cluster) failover(ctx context.Context, g *gate, source, target string, 
 
 	log.Info("Registered the promotion candidate", "candidate", candidate.Hostname, "banned", len(others))
 	return nil
+}
+
+// fetchStranded runs the worker that recovers the stranded transactions onto
+// candidate. A mysql pod not yet updated after the crVersion bump runs a worker
+// that refuses -source-uuid while parsing its flags, before it touches
+// anything, so it runs again without the check.
+func fetchStranded(ctx context.Context, c *cluster, source, candidate string, timeout time.Duration, sourceUUID string, check bool) error {
+	if check && sourceUUID == "" {
+		log.Info("The server_uuid of the failed primary is unknown, fetching without the source identity check", "source", source)
+	}
+
+	err := runWorker(ctx, c, source, candidate, workerArgs(timeout, sourceUUID, check)...)
+	if err == nil || !strings.Contains(err.Error(), "flag provided but not defined: -source-uuid") {
+		return err
+	}
+
+	log.Info("The worker predates the source identity check, running it without", "candidate", candidate)
+
+	return runWorker(ctx, c, source, candidate, workerArgs(timeout, "", false)...)
+}
+
+// workerArgs are the worker's arguments for a fetch. sourceUUID is passed only
+// with check
+func workerArgs(timeout time.Duration, sourceUUID string, check bool) []string {
+	args := []string{"-timeout", timeout.String()}
+	if check && sourceUUID != "" {
+		args = append(args, "-source-uuid", sourceUUID)
+	}
+
+	return args
 }
 
 // workerTimeout is what is left of the budget for the worker: the steps before

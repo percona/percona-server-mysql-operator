@@ -435,6 +435,19 @@ func TestConfigMapDataRendersFailoverHook(t *testing.T) {
 		assert.Contains(t, hook, "-uid {recoveryUID}")
 	})
 
+	// an orc-handler older than 1.4.0 refuses the flag, and the init image
+	// only moves to 1.4.0 with the crVersion bump
+	t.Run("the source identity check waits for 1.4.0", func(t *testing.T) {
+		for version, want := range map[string]bool{"1.3.0": false, "1.4.0": true} {
+			cr := &apiv1.PerconaServerMySQL{}
+			cr.Spec.CRVersion = version
+
+			hook := hookOf(t, parse(t, cr))
+
+			assert.Equal(t, want, strings.Contains(hook, " -check-source-uuid"), version)
+		}
+	})
+
 	t.Run("every post hook finishes the recovery", func(t *testing.T) {
 		cr := &apiv1.PerconaServerMySQL{}
 		cr.Spec.CRVersion = "1.3.0"

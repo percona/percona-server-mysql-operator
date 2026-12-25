@@ -306,6 +306,25 @@ func (d *DB) ReportHost(ctx context.Context) (string, error) {
 	return reportHost, errors.Wrap(err, "select report_host param")
 }
 
+// IsRetryingSource reports whether the replication channel lost its source and
+// keeps trying to reconnect. A channel that was stopped does not.
+func (d *DB) IsRetryingSource(ctx context.Context) (bool, error) {
+	var ioState string
+	err := d.db.QueryRowContext(ctx,
+		"SELECT SERVICE_STATE FROM replication_connection_status WHERE channel_name = ?", defaultChannelName).Scan(&ioState)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+
+	return ioState == "CONNECTING", errors.Wrap(err, "select the state of the IO thread")
+}
+
+func (d *DB) ServerUUID(ctx context.Context) (string, error) {
+	var uuid string
+	err := d.db.QueryRowContext(ctx, "SELECT @@server_uuid").Scan(&uuid)
+	return uuid, errors.Wrap(err, "select server_uuid")
+}
+
 // RelayLogPaths returns the full path prefix shared by relay log files and the
 // path of the relay log index file.
 func (d *DB) RelayLogPaths(ctx context.Context) (string, string, error) {
