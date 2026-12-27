@@ -2158,6 +2158,77 @@ check_orc_topology() {
 	done
 }
 
+# check_replication_ssl fails unless every replica's channel uses SSL and its
+# IO thread is connected. a channel without SSL only authenticates while the
+# source has a cached caching_sha2_password entry for the replication user
+check_replication_ssl() {
+	local cluster=$1
+	local primary pod state retry
+
+	primary=$(get_primary_from_label)
+	for pod in $(get_mysql_pods); do
+		[[ ${pod} == "${primary}" ]] && continue
+
+		retry=0
+		until state=$(run_mysql "SELECT CONCAT(c.SSL_ALLOWED, ' ', s.SERVICE_STATE) FROM performance_schema.replication_connection_configuration c JOIN performance_schema.replication_connection_status s USING (CHANNEL_NAME)" "-h ${pod}.${cluster}-mysql") \
+			&& [[ ${state} == "YES ON" ]]; do
+			if [[ ${retry} -ge 30 ]]; then
+				echo "${pod}: SSL_ALLOWED and IO state are '${state}', expected 'YES ON'"
+				return 1
+			fi
+			sleep 2
+			retry=$((retry + 1))
+		done
+	done
+}
+
+# orc_graceful_takeover moves the primary to the pod the way the operator's
+# switchover does: through orchestrator's raft leader, since a follower proxies
+# the request and gives up on it after ~5s, and with the old primary downtimed,
+# since RecoverNonWriteableMaster would otherwise undo the takeover's read_only
+orc_graceful_takeover() {
+	local cluster=$1
+	local target=$2
+	local primary pod leader res rc=0
+
+	for pod in $(kubectl -n "${NAMESPACE}" get pods -l "app.kubernetes.io/component=orchestrator,app.kubernetes.io/instance=${cluster}" -o jsonpath='{.items[*].metadata.name}'); do
+		if [[ $(kubectl -n "${NAMESPACE}" exec "${pod}" -c orchestrator -- curl -s -u readonly:readonly localhost:3000/api/raft-state) == '"Leader"' ]]; then
+			leader=${pod}
+			break
+		fi
+	done
+	if [[ -z ${leader} ]]; then
+		echo "no orchestrator raft leader"
+		return 1
+	fi
+
+	orc_api() {
+		kubectl -n "${NAMESPACE}" exec "${leader}" -c orchestrator -- sh -c \
+			"curl -s -u orchestrator:\"\$(cat /etc/orchestrator/orchestrator-users-secret/orchestrator)\" localhost:3000/api/$1"
+	}
+
+	primary=$(get_primary_from_label).${cluster}-mysql.${NAMESPACE}
+	res=$(orc_api "begin-downtime/${primary}/3306/percona-server-mysql-operator/graceful-switchover/240s")
+	if [[ $(echo "${res}" | jq -r .Code) != "OK" ]]; then
+		echo "downtime on ${primary} failed: ${res}"
+		return 1
+	fi
+
+	res=$(orc_api "graceful-master-takeover-auto/${cluster}.${NAMESPACE}/${target}.${cluster}-mysql.${NAMESPACE}/3306")
+	if [[ $(echo "${res}" | jq -r .Code) != "OK" ]]; then
+		echo "graceful takeover to ${target} failed: ${res}"
+		rc=1
+	fi
+
+	res=$(orc_api "end-downtime/${primary}/3306")
+	if [[ $(echo "${res}" | jq -r .Code) != "OK" ]]; then
+		echo "ending downtime on ${primary} failed: ${res}"
+		rc=1
+	fi
+
+	return ${rc}
+}
+
 # count_events sums the occurrences of the cluster's events with the reason:
 # an identical repeat only bumps an Event's count
 count_events() {
