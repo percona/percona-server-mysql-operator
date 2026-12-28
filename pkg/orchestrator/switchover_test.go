@@ -88,18 +88,27 @@ func TestInstanceDecodesReplicationThreads(t *testing.T) {
 
 func TestEnsureNodeIsPrimary(t *testing.T) {
 	const (
-		oldPrimary   = `{"Key":{"Hostname":"mysql-2","Port":3306},"InstanceAlias":"mysql-2"}`
-		newPrimary   = `{"Key":{"Hostname":"mysql-0","Port":3306},"InstanceAlias":"mysql-0"}`
-		ok           = `{"Code":"OK","Message":"ok"}`
-		refused      = `{"Code":"ERROR","Message":"Desired replica mysql-0 is lagging"}`
-		inSwitchover = `{"Key":{"Hostname":"mysql-2","Port":3306},"InstanceAlias":"mysql-2","ReadOnly":true,"IsDowntimed":true,"DowntimeOwner":"percona-server-mysql-operator","DowntimeReason":"graceful-switchover"}`
+		oldPrimary    = `{"Key":{"Hostname":"mysql-2","Port":3306},"InstanceAlias":"mysql-2"}`
+		newPrimary    = `{"Key":{"Hostname":"mysql-0","Port":3306},"InstanceAlias":"mysql-0"}`
+		ok            = `{"Code":"OK","Message":"ok"}`
+		refused       = `{"Code":"ERROR","Message":"Desired replica mysql-0 is lagging"}`
+		inSwitchover  = `{"Key":{"Hostname":"mysql-2","Port":3306},"InstanceAlias":"mysql-2","ReadOnly":true,"IsDowntimed":true,"DowntimeOwner":"percona-server-mysql-operator","DowntimeReason":"graceful-switchover"}`
+		catchUpFailed = `{"Code":"ERROR","Message":"WaitForExecBinlogCoordinatesToReach: reached maxWait 2m0s on mysql-0"}`
+		frozenOld     = `{"Key":{"Hostname":"mysql-2","Port":3306},"InstanceAlias":"mysql-2","ReadOnly":true}`
+		writableOld   = `{"Key":{"Hostname":"mysql-2","Port":3306},"InstanceAlias":"mysql-2"}`
+		replicaOfOld  = `{"Key":{"Hostname":"mysql-0","Port":3306},"InstanceAlias":"mysql-0","ReadOnly":true,"MasterKey":{"Hostname":"mysql-2","Port":3306}}`
+		promoted      = `{"Key":{"Hostname":"mysql-0","Port":3306},"InstanceAlias":"mysql-0"}`
+		otherPromoted = `{"Key":{"Hostname":"mysql-1","Port":3306},"InstanceAlias":"mysql-1"}`
+		oldReplicates = `{"Key":{"Hostname":"mysql-2","Port":3306},"InstanceAlias":"mysql-2","ReadOnly":true,"MasterKey":{"Hostname":"mysql-0","Port":3306}}`
 	)
+	cluster := func(instances ...string) string { return "[" + strings.Join(instances, ",") + "]" }
 
 	tests := map[string]struct {
-		answers   map[string][]string
-		wantErr   error
-		wantErrIn string
-		wantCalls []string
+		answers      map[string][]string
+		wantErr      error
+		wantErrIn    string
+		wantErrNotIs error
+		wantCalls    []string
 	}{
 		"takeover succeeds": {
 			answers: map[string][]string{
@@ -144,19 +153,111 @@ func TestEnsureNodeIsPrimary(t *testing.T) {
 				"master/":                       {oldPrimary},
 				"begin-downtime/":               {ok},
 				"graceful-master-takeover-auto": {refused},
+				"all-instances":                 {cluster(writableOld, replicaOfOld)},
 				"end-downtime/":                 {ok},
 			},
 			wantErrIn: "graceful takeover: Desired replica mysql-0 is lagging",
-			wantCalls: []string{"master/", "begin-downtime/", "graceful-master-takeover-auto", "end-downtime/"},
+			wantCalls: []string{"master/", "begin-downtime/", "graceful-master-takeover-auto", "all-instances", "end-downtime/"},
 		},
 		"failed end of downtime after a failed takeover keeps the takeover error": {
 			answers: map[string][]string{
 				"master/":                       {oldPrimary},
 				"begin-downtime/":               {ok},
 				"graceful-master-takeover-auto": {refused},
+				"all-instances":                 {cluster(writableOld, replicaOfOld)},
 				"end-downtime/":                 {execFails},
 			},
 			wantErrIn: "Desired replica mysql-0 is lagging",
+			wantCalls: []string{"master/", "begin-downtime/", "graceful-master-takeover-auto", "all-instances", "end-downtime/"},
+		},
+		"failed catch-up makes the frozen primary writable again": {
+			answers: map[string][]string{
+				"master/":                       {oldPrimary},
+				"begin-downtime/":               {ok},
+				"graceful-master-takeover-auto": {catchUpFailed},
+				"all-instances":                 {cluster(frozenOld, replicaOfOld)},
+				"set-writeable/":                {ok},
+				"end-downtime/":                 {ok},
+			},
+			wantErrIn: "graceful takeover: WaitForExecBinlogCoordinatesToReach",
+			wantCalls: []string{"master/", "begin-downtime/", "graceful-master-takeover-auto", "all-instances", "set-writeable/", "end-downtime/"},
+		},
+		"failed takeover after the promotion leaves the old primary read-only": {
+			answers: map[string][]string{
+				"master/":                       {oldPrimary},
+				"begin-downtime/":               {ok},
+				"graceful-master-takeover-auto": {catchUpFailed},
+				"all-instances":                 {cluster(frozenOld, promoted)},
+				"end-downtime/":                 {ok},
+			},
+			wantErrIn: "graceful takeover",
+			wantCalls: []string{"master/", "begin-downtime/", "graceful-master-takeover-auto", "all-instances", "end-downtime/"},
+		},
+		"failed takeover after the old primary was repointed leaves it read-only": {
+			answers: map[string][]string{
+				"master/":                       {oldPrimary},
+				"begin-downtime/":               {ok},
+				"graceful-master-takeover-auto": {catchUpFailed},
+				"all-instances":                 {cluster(oldReplicates, replicaOfOld)},
+				"end-downtime/":                 {ok},
+			},
+			wantErrIn: "graceful takeover",
+			wantCalls: []string{"master/", "begin-downtime/", "graceful-master-takeover-auto", "all-instances", "end-downtime/"},
+		},
+		"failed takeover with the candidate unknown leaves the old primary read-only": {
+			answers: map[string][]string{
+				"master/":                       {oldPrimary},
+				"begin-downtime/":               {ok},
+				"graceful-master-takeover-auto": {catchUpFailed},
+				"all-instances":                 {cluster(frozenOld)},
+				"end-downtime/":                 {ok},
+			},
+			wantErrIn: "graceful takeover",
+			wantCalls: []string{"master/", "begin-downtime/", "graceful-master-takeover-auto", "all-instances", "end-downtime/"},
+		},
+		"failed restore of writes is reported with the takeover error": {
+			answers: map[string][]string{
+				"master/":                       {oldPrimary},
+				"begin-downtime/":               {ok},
+				"graceful-master-takeover-auto": {catchUpFailed},
+				"all-instances":                 {cluster(frozenOld, replicaOfOld)},
+				"set-writeable/":                {execFails},
+				"end-downtime/":                 {ok},
+			},
+			wantErrIn: "reached maxWait 2m0s on mysql-0; restore writes on mysql-2: run",
+			wantCalls: []string{"master/", "begin-downtime/", "graceful-master-takeover-auto", "all-instances", "set-writeable/", "end-downtime/"},
+		},
+		"failed lookup after a failed takeover is reported without its sentinel": {
+			answers: map[string][]string{
+				"master/":                       {oldPrimary},
+				"begin-downtime/":               {ok},
+				"graceful-master-takeover-auto": {catchUpFailed},
+				"all-instances":                 {`{"Code":"ERROR","Message":"Unauthorized"}`},
+				"end-downtime/":                 {ok},
+			},
+			wantErrIn:    "reached maxWait 2m0s on mysql-0; restore writes on mysql-2: get instances",
+			wantErrNotIs: ErrUnauthorized,
+			wantCalls:    []string{"master/", "begin-downtime/", "graceful-master-takeover-auto", "all-instances", "end-downtime/"},
+		},
+		"failed takeover with another writable instance leaves the old primary read-only": {
+			answers: map[string][]string{
+				"master/":                       {oldPrimary},
+				"begin-downtime/":               {ok},
+				"graceful-master-takeover-auto": {catchUpFailed},
+				"all-instances":                 {cluster(frozenOld, replicaOfOld, otherPromoted)},
+				"end-downtime/":                 {ok},
+			},
+			wantErrIn: "graceful takeover",
+			wantCalls: []string{"master/", "begin-downtime/", "graceful-master-takeover-auto", "all-instances", "end-downtime/"},
+		},
+		"failed takeover of a primary that was read-only before leaves it read-only": {
+			answers: map[string][]string{
+				"master/":                       {frozenOld},
+				"begin-downtime/":               {ok},
+				"graceful-master-takeover-auto": {catchUpFailed},
+				"end-downtime/":                 {ok},
+			},
+			wantErrIn: "graceful takeover",
 			wantCalls: []string{"master/", "begin-downtime/", "graceful-master-takeover-auto", "end-downtime/"},
 		},
 	}
@@ -174,6 +275,9 @@ func TestEnsureNodeIsPrimary(t *testing.T) {
 				require.ErrorContains(t, err, tc.wantErrIn)
 			default:
 				require.NoError(t, err)
+			}
+			if tc.wantErrNotIs != nil {
+				assert.NotErrorIs(t, err, tc.wantErrNotIs)
 			}
 			assert.Equal(t, tc.wantCalls, cli.calls)
 		})

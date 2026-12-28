@@ -1411,12 +1411,17 @@ func (r *PerconaServerMySQLReconciler) reconcileMySQLServices(ctx context.Contex
 		return errors.Wrap(err, "reconcile proxy svc")
 	}
 
-	exposer := mysql.Exposer(*cr)
+	served, err := r.withServedMySQLSize(ctx, cr)
+	if err != nil {
+		return errors.Wrap(err, "served MySQL size")
+	}
+
+	exposer := mysql.Exposer(*served)
 	if err := r.reconcileServicePerPod(ctx, cr, &exposer); err != nil {
 		return errors.Wrap(err, "reconcile service per pod")
 	}
 
-	if err := r.reconcileAdvertisedAddresses(ctx, cr); err != nil {
+	if err := r.reconcileAdvertisedAddresses(ctx, served); err != nil {
 		return errors.Wrap(err, "reconcile advertised addresses")
 	}
 
@@ -2134,7 +2139,11 @@ func (r *PerconaServerMySQLReconciler) cleanupOutdatedGRPrimaryService(ctx conte
 
 func (r *PerconaServerMySQLReconciler) cleanupMysql(ctx context.Context, cr *apiv1.PerconaServerMySQL) error {
 	if !cr.Spec.Pause {
-		mysqlExposer := mysql.Exposer(*cr)
+		served, err := r.withServedMySQLSize(ctx, cr)
+		if err != nil {
+			return errors.Wrap(err, "served MySQL size")
+		}
+		mysqlExposer := mysql.Exposer(*served)
 		if err := r.cleanupOutdatedServices(ctx, &mysqlExposer, cr.Namespace); err != nil {
 			return errors.Wrap(err, "cleanup MySQL services")
 		}

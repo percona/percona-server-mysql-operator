@@ -2,7 +2,6 @@ package ps
 
 import (
 	"context"
-	"slices"
 	"strconv"
 	"strings"
 
@@ -11,6 +10,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	apiv1 "github.com/percona/percona-server-mysql-operator/api/v1"
@@ -25,6 +25,9 @@ const eventScaleDownWaiting = "ScaleDownWaiting"
 // current count until the primary has moved to a pod the scale-down keeps.
 func (r *PerconaServerMySQLReconciler) safeMySQLReplicas(ctx context.Context, cr *apiv1.PerconaServerMySQL, stsName string) (int32, error) {
 	size := cr.MySQLSpec().Size
+	if size < 1 {
+		return size, nil
+	}
 
 	sts := new(appsv1.StatefulSet)
 	if err := r.Get(ctx, types.NamespacedName{Name: stsName, Namespace: cr.Namespace}, sts); err != nil {
@@ -34,12 +37,21 @@ func (r *PerconaServerMySQLReconciler) safeMySQLReplicas(ctx context.Context, cr
 		return 0, errors.Wrap(err, "get statefulset")
 	}
 
-	if sts.Spec.Replicas == nil || *sts.Spec.Replicas <= size || size < 1 {
+	if ptr.Deref(sts.Spec.Replicas, 0) <= size && sts.Status.Replicas <= size {
 		return size, nil
 	}
-	current := *sts.Spec.Replicas
 
-	if err := r.switchOverBeforeScaleDown(ctx, cr, stsName, size); err != nil {
+	pods, err := k8s.PodsByLabels(ctx, r.Client, mysql.MatchLabels(cr), cr.Namespace)
+	if err != nil {
+		return 0, errors.Wrap(err, "get pods")
+	}
+
+	current := max(ptr.Deref(sts.Spec.Replicas, 0), podsInUse(pods, stsName))
+	if current <= size {
+		return size, nil
+	}
+
+	if err := r.switchOverBeforeScaleDown(ctx, cr, stsName, size, pods); err != nil {
 		r.Recorder.Eventf(cr, corev1.EventTypeWarning, eventScaleDownWaiting,
 			"Keeping %d MySQL pods instead of %d: %s", current, size, err)
 		return current, nil
@@ -47,33 +59,90 @@ func (r *PerconaServerMySQLReconciler) safeMySQLReplicas(ctx context.Context, cr
 	return size, nil
 }
 
-func (r *PerconaServerMySQLReconciler) switchOverBeforeScaleDown(ctx context.Context, cr *apiv1.PerconaServerMySQL, stsName string, size int32) error {
-	primary, err := r.mysqlPrimaryPod(ctx, cr)
-	if err != nil {
-		return errors.Wrap(err, "get primary pod")
+func podsInUse(pods []corev1.Pod, stsName string) int32 {
+	var n int32
+	for _, p := range pods {
+		if p.DeletionTimestamp != nil {
+			continue
+		}
+		if ordinal, ok := podOrdinal(p.Name, stsName); ok {
+			n = max(n, int32(ordinal)+1)
+		}
+	}
+	return n
+}
+
+func (r *PerconaServerMySQLReconciler) switchOverBeforeScaleDown(ctx context.Context, cr *apiv1.PerconaServerMySQL, stsName string, size int32, pods []corev1.Pod) error {
+	kept := make([]corev1.Pod, 0, size)
+	for _, p := range pods {
+		ordinal, ok := podOrdinal(p.Name, stsName)
+		if !ok || ordinal >= int(size) {
+			continue
+		}
+		if !k8s.IsPodReady(p) {
+			return errors.Errorf("pod %s is not ready", p.Name)
+		}
+		kept = append(kept, p)
+	}
+	if len(kept) < int(size) {
+		return errors.Errorf("%d of the %d pods to keep exist", len(kept), size)
 	}
 
-	ordinal, ok := podOrdinal(primary.Name, stsName)
-	if !ok || ordinal < int(size) {
+	primary, err := r.getPrimaryFromOrchestrator(ctx, cr)
+	if err != nil {
+		return errors.Wrap(err, "get primary")
+	}
+	primaryName, err := r.memberPodName(ctx, cr, primary.Key.Hostname)
+	if err != nil {
+		return errors.Wrap(err, "get primary pod name")
+	}
+	if !hasWritablePrimary(primary) || inTakeover(primary) {
+		return errors.Errorf("primary %s cannot take writes", primaryName)
+	}
+
+	ordinal, ok := podOrdinal(primaryName, stsName)
+	if !ok {
+		return errors.Errorf("primary %s is not a pod of %s", primaryName, stsName)
+	}
+	if ordinal < int(size) {
 		return nil
 	}
 
-	pods, err := k8s.PodsByLabels(ctx, r.Client, mysql.MatchLabels(cr), cr.Namespace)
-	if err != nil {
-		return errors.Wrap(err, "get pods")
+	var primaryPod *corev1.Pod
+	for i := range pods {
+		if pods[i].Name == primaryName {
+			primaryPod = &pods[i]
+		}
+	}
+	if primaryPod == nil {
+		return errors.Errorf("primary pod %s not found", primaryName)
 	}
 
-	kept := slices.DeleteFunc(pods, func(p corev1.Pod) bool {
-		ordinal, ok := podOrdinal(p.Name, stsName)
-		return !ok || ordinal >= int(size)
-	})
-
-	if err := r.switchOverAndWait(ctx, cr, primary, kept); err != nil {
+	if err := r.switchOverAndWait(ctx, cr, primaryPod, kept); err != nil {
 		return errors.Wrap(err, "switchover")
 	}
 
-	logf.FromContext(ctx).Info("Moved the primary off a pod the scale-down removes", "from", primary.Name, "size", size)
+	logf.FromContext(ctx).Info("Moved the primary off a pod the scale-down removes", "from", primaryName, "size", size)
 	return nil
+}
+
+func (r *PerconaServerMySQLReconciler) withServedMySQLSize(ctx context.Context, cr *apiv1.PerconaServerMySQL) (*apiv1.PerconaServerMySQL, error) {
+	sts := new(appsv1.StatefulSet)
+	if err := r.Get(ctx, mysql.NamespacedName(cr), sts); err != nil {
+		if k8serrors.IsNotFound(err) {
+			return cr, nil
+		}
+		return nil, errors.Wrap(err, "get statefulset")
+	}
+
+	replicas := max(ptr.Deref(sts.Spec.Replicas, 0), sts.Status.Replicas)
+	if replicas <= cr.MySQLSpec().Size {
+		return cr, nil
+	}
+
+	served := cr.DeepCopy()
+	served.Spec.MySQL.Size = replicas
+	return served, nil
 }
 
 func podOrdinal(podName, stsName string) (int, bool) {

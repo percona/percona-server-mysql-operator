@@ -810,7 +810,7 @@ func TestSwitchOverAsync(t *testing.T) {
 		refused, _ := json.Marshal(map[string]string{"Code": "ERROR", "Message": "replica is lagging"})
 		cli := fake.NewClientBuilder().WithScheme(s).WithObjects(makeOrcPod(true)).Build()
 		scripts := append([]fakeClientScript{raftLeaderScript}, takeoverScripts(refused)...)
-		fc := &fakeClient{scripts: append(scripts, endDowntime)}
+		fc := &fakeClient{scripts: append(scripts, allInstancesScriptWith(fitClusterResp(primary.Name, target.Name)), endDowntime)}
 
 		_, err := newReconciler(cli, fc).switchOverAsync(t.Context(), cr, primary, []corev1.Pod{*target})
 		require.EqualError(t, err, "ensure node is primary: graceful takeover: replica is lagging")

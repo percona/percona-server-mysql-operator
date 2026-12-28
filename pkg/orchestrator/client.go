@@ -417,7 +417,42 @@ func EnsureNodeIsPrimary(ctx context.Context, cliCmd clientcmd.Client, pod *core
 	}
 	mayBeRunning = false
 
-	return errors.Wrap(orcResp.Error(), "graceful takeover")
+	takeoverErr := orcResp.Error()
+	if takeoverErr == nil {
+		return nil
+	}
+	takeoverErr = errors.Wrap(takeoverErr, "graceful takeover")
+	if primary.ReadOnly {
+		return takeoverErr
+	}
+	if err := restoreWritesAfterFailedTakeover(ctx, cliCmd, pod, primary.Key, host); err != nil {
+		return fmt.Errorf("%w; restore writes on %s: %v", takeoverErr, primary.Alias, err)
+	}
+	return takeoverErr
+}
+
+func restoreWritesAfterFailedTakeover(ctx context.Context, cliCmd clientcmd.Client, pod *corev1.Pod, oldPrimary InstanceKey, candidate string) error {
+	instances, err := allInstances(ctx, cliCmd, pod)
+	if err != nil {
+		return errors.Wrap(err, "get instances")
+	}
+
+	var old, cand *Instance
+	for _, inst := range instances {
+		switch {
+		case inst.Key == oldPrimary:
+			old = inst
+		case !inst.ReadOnly:
+			return nil
+		case inst.Alias == candidate:
+			cand = inst
+		}
+	}
+	if old == nil || cand == nil || !old.ReadOnly || old.MasterKey.Hostname != "" || cand.MasterKey != oldPrimary {
+		return nil
+	}
+
+	return SetWriteable(ctx, cliCmd, pod, oldPrimary.Hostname, int(oldPrimary.Port))
 }
 
 func Discover(ctx context.Context, cliCmd clientcmd.Client, pod *corev1.Pod, host string, port int) error {
