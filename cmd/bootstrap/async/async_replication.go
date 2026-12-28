@@ -46,7 +46,7 @@ func Bootstrap(ctx context.Context) error {
 		return err
 	}
 	if awaited != "" {
-		log.Printf("Waiting for %s, the source of this pod before it stood alone", awaited)
+		log.Printf("%s names %s, the source of this pod before it stood alone", naming.AwaitedSourceFile, awaited)
 	}
 
 	lookup := func() (sets.Set[string], error) {
