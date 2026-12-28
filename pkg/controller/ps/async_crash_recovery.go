@@ -55,7 +55,7 @@ func (r *PerconaServerMySQLReconciler) recoverAsyncSplitTopology(ctx context.Con
 	}
 
 	if backups, err := k8sutil.ListBackups(ctx, r.Client, cr, func(backup *apiv1.PerconaServerMySQLBackup) bool {
-		return backup.Status.State == apiv1.BackupRunning
+		return backup.Status.State == apiv1.BackupStarting || backup.Status.State == apiv1.BackupRunning
 	}); err != nil {
 		return errors.Wrap(err, "list backups")
 	} else if len(backups) > 0 {
