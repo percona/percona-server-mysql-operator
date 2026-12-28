@@ -105,6 +105,7 @@ emit_backend() {
 
 	# no on-marked-down shutdown-sessions: a stalled primary would lose its sessions.
 	# haproxy_check_primary.sh closes them once another server is the primary
+	# init-addr libc: with none alone, slot 0's first check runs before dns answers and the next is inter later
 	cat <<-EOF
 		backend ${name}
 		  mode tcp
@@ -112,7 +113,7 @@ emit_backend() {
 		  balance ${balance}
 		  option external-check
 		  external-check command /opt/percona/${check_script}
-		  default-server ${options} resolvers mysql init-addr none ${extra}
+		  default-server ${options} resolvers mysql init-addr libc,none ${extra}
 	EOF
 
 	local i server disabled
