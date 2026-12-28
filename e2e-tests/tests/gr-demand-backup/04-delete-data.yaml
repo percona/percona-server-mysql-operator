@@ -7,9 +7,8 @@ commands:
 
       source ../../functions
 
-      # The backup explicitly requests sourceRole: primary (GR defaults to a replica),
-      # so it must have been taken from the GR primary. Check it before the restore
-      # in step 05 recreates the pods.
+      # Without sourceRole/sourcePod backups are taken from the primary by default.
+      # Check it before the restore in step 05 recreates the pods.
       check_backup_source_role gr-demand-backup primary
       check_backup_ran_on_primary gr-demand-backup
   - script: |-

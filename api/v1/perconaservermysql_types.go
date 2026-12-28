@@ -579,8 +579,8 @@ type BackupSpec struct {
 	// SourceRole selects the role of the MySQL instance to take backups from
 	// when sourcePod is not set. Applies to both on-demand and scheduled backups
 	// and can be overridden by spec.sourceRole in PerconaServerMySQLBackup.
-	// Defaults to primary for async clusters (replica for crVersion < 1.4.0)
-	// and to replica for group replication clusters.
+	// Defaults to primary (replica for crVersion < 1.4.0). A backup taken from
+	// a lagging replica misses the transactions it has not applied yet.
 	// Incremental backups always use the instance of the previous backup in their chain.
 	// +kubebuilder:validation:Enum=primary;replica
 	SourceRole               BackupSourceRole              `json:"sourceRole,omitempty"`

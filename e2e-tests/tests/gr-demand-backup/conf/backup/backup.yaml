@@ -7,6 +7,3 @@ metadata:
 spec:
   clusterName: gr-demand-backup
   storageName: <storage-name>
-  # Group replication defaults to a replica; explicitly request the primary.
-  sourceRole: primary
-

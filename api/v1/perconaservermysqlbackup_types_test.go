@@ -16,7 +16,6 @@ func TestPerconaServerMySQLBackup_GetSourceRole(t *testing.T) {
 		clusterRole BackupSourceRole
 		crVersion   string
 		clusterType ClusterType
-		appliedType ClusterType
 		noCluster   bool
 		expected    BackupSourceRole
 	}{
@@ -34,21 +33,19 @@ func TestPerconaServerMySQLBackup_GetSourceRole(t *testing.T) {
 			clusterType: ClusterTypeAsync,
 			expected:    BackupSourceRoleReplica,
 		},
-		"group replication defaults to replica": {
+		"group replication defaults to primary for current version": {
 			crVersion:   "1.4.0",
 			clusterType: ClusterTypeGR,
-			expected:    BackupSourceRoleReplica,
+			expected:    BackupSourceRolePrimary,
+		},
+		"group replication defaults to primary for empty crVersion": {
+			clusterType: ClusterTypeGR,
+			expected:    BackupSourceRolePrimary,
 		},
 		"group replication defaults to replica for older crVersion": {
 			crVersion:   "1.3.0",
 			clusterType: ClusterTypeGR,
 			expected:    BackupSourceRoleReplica,
-		},
-		"applied cluster type from status is used": {
-			crVersion:   "1.4.0",
-			clusterType: ClusterTypeGR,
-			appliedType: ClusterTypeAsync,
-			expected:    BackupSourceRolePrimary,
 		},
 		"cluster role overrides async default": {
 			crVersion:   "1.4.0",
@@ -59,8 +56,8 @@ func TestPerconaServerMySQLBackup_GetSourceRole(t *testing.T) {
 		"cluster role overrides group replication default": {
 			crVersion:   "1.4.0",
 			clusterType: ClusterTypeGR,
-			clusterRole: BackupSourceRolePrimary,
-			expected:    BackupSourceRolePrimary,
+			clusterRole: BackupSourceRoleReplica,
+			expected:    BackupSourceRoleReplica,
 		},
 		"cluster role applies for older crVersion": {
 			crVersion:   "1.3.0",
@@ -92,7 +89,6 @@ func TestPerconaServerMySQLBackup_GetSourceRole(t *testing.T) {
 						MySQL:     MySQLSpec{ClusterType: tt.clusterType},
 						Backup:    &BackupSpec{SourceRole: tt.clusterRole},
 					},
-					Status: PerconaServerMySQLStatus{ClusterType: tt.appliedType},
 				}
 			}
 			assert.Equal(t, tt.expected, bcp.GetSourceRole(cluster))

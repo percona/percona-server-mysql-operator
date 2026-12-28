@@ -100,11 +100,11 @@ const (
 
 // GetSourceRole returns the role of the MySQL instance the backup should be taken from.
 // The backup's spec.sourceRole takes precedence over the cluster's spec.backup.sourceRole.
-// If neither is set, the default depends on the cluster type:
-//   - async: primary, since replicas can lag behind without bound and produce stale backups
-//     (replica for crVersion < 1.4.0 to keep the previous behavior);
-//   - group replication: replica, since flow control keeps secondaries close to the primary
-//     and the backup does not add load to the primary.
+// If neither is set, it defaults to primary (replica for crVersion < 1.4.0 to keep the
+// previous behavior). Replicas can lag behind the primary without bound, both with async
+// and with group replication: flow control only throttles writes, it does not guarantee that
+// secondaries are caught up. Since xtrabackup does not copy relay logs, transactions that
+// a replica has received but not applied yet would be missing from the backup.
 func (b *PerconaServerMySQLBackup) GetSourceRole(cluster *PerconaServerMySQL) BackupSourceRole {
 	if b.Spec.SourceRole != "" {
 		return b.Spec.SourceRole
@@ -114,9 +114,6 @@ func (b *PerconaServerMySQLBackup) GetSourceRole(cluster *PerconaServerMySQL) Ba
 	}
 	if cluster.Spec.Backup != nil && cluster.Spec.Backup.SourceRole != "" {
 		return cluster.Spec.Backup.SourceRole
-	}
-	if !cluster.AppliedIsAsync() {
-		return BackupSourceRoleReplica
 	}
 	if cluster.Spec.CRVersion != "" && cluster.CompareVersion("1.4.0") < 0 {
 		return BackupSourceRoleReplica
