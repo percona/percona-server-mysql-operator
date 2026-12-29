@@ -2,6 +2,7 @@ package utils
 
 import (
 	"fmt"
+	"io/fs"
 	"log"
 	"net"
 	"os"
@@ -243,7 +244,7 @@ func LockExists(lockName string) (bool, error) {
 // RemoveFileIfExists removes file, and does nothing if it does not exist.
 func RemoveFileIfExists(file string) error {
 	err := os.Remove(file)
-	if os.IsNotExist(err) {
+	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
 
@@ -253,7 +254,7 @@ func RemoveFileIfExists(file string) error {
 // ReadFileIfExists returns the trimmed contents of file, or "" if it does not exist.
 func ReadFileIfExists(file string) (string, error) {
 	b, err := os.ReadFile(file)
-	if os.IsNotExist(err) {
+	if errors.Is(err, fs.ErrNotExist) {
 		return "", nil
 	}
 	if err != nil {
