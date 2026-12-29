@@ -1,0 +1,58 @@
+apiVersion: kuttl.dev/v1beta1
+kind: TestStep
+commands:
+  - script: |-
+      set -o errexit
+      set -o xtrace
+
+      source ../../functions
+
+      cluster=$(get_cluster_name)
+
+      # OrderedReady recreates ordinal 0 whatever the others do, so the primary
+      # has to be a higher one
+      if [[ $(get_primary_from_label) == "${cluster}-mysql-0" ]]; then
+          move_primary_to "${cluster}" "${cluster}-mysql-1"
+      fi
+      wait_cluster_consistency_async "${cluster}" 3 3
+      primary=$(wait_for_haproxy_primary "${cluster}")
+
+      retry=0
+      until [[ $(kubectl -n "${NAMESPACE}" get sts "${cluster}-mysql" -o jsonpath='{.metadata.annotations.percona\.com/mysql-started}') == "3" ]]; do
+          if [[ ${retry} -ge 12 ]]; then
+              echo "the operator never marked ${cluster}-mysql as started"
+              exit 1
+          fi
+          sleep 5
+          retry=$((retry + 1))
+      done
+
+      for reason in FailoverForced FailoverBlocked; do
+          count_events "${cluster}" "${reason}" > "${TEMP_DIR}/held-back-${reason}-before"
+      done
+
+      # the row is stranded on the primary, so the failover needs its pod back
+      for pod in $(get_mysql_pods | grep -v "^${primary}$"); do
+          run_mysql "STOP REPLICA IO_THREAD" "-h ${pod}.${cluster}-mysql"
+      done
+      run_mysql "INSERT myDB.myTable (id) VALUES (101401)" "-h $(get_haproxy_svc "${cluster}")"
+      kubectl -n "${NAMESPACE}" wait --for=condition=Ready=false "pod/${cluster}-mysql-0" --timeout=120s
+
+      uid=$(kubectl -n "${NAMESPACE}" get pod "${primary}" -o jsonpath='{.metadata.uid}')
+      kubectl -n "${NAMESPACE}" delete pod "${primary}" --force --grace-period=0
+
+      retry=0
+      until new_uid=$(kubectl -n "${NAMESPACE}" get pod "${primary}" -o jsonpath='{.metadata.uid}' 2>/dev/null) \
+          && [[ -n ${new_uid} && ${new_uid} != "${uid}" ]]; do
+          if [[ ${retry} -ge 24 ]]; then
+              echo "nothing recreated ${primary} while ${cluster}-mysql-0 was not ready"
+              kubectl -n "${NAMESPACE}" get pods
+              exit 1
+          fi
+          sleep 5
+          retry=$((retry + 1))
+      done
+      check_created_by_operator "${primary}"
+
+      wait_cluster_consistency_async "${cluster}" 3 3
+    timeout: 900

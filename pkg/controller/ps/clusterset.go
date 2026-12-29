@@ -236,6 +236,8 @@ func (r *PerconaServerMySQLReconciler) recoverClustersetReplicaCluster(
 	origSfs := sfs.DeepCopy()
 	sfs.Spec.Replicas = new(int32(0))
 	delete(sfs.Annotations, naming.AnnotationLastConfigHash.String())
+	// the group is dissolved, only a pod that starts alone creates a new one
+	delete(sfs.Annotations, naming.AnnotationMySQLStarted.String())
 	if err := r.Patch(ctx, sfs, client.MergeFrom(origSfs)); err != nil {
 		return errors.Wrapf(err, "patch statefulset")
 	}

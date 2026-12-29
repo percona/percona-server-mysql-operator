@@ -1,0 +1,31 @@
+apiVersion: kuttl.dev/v1beta1
+kind: TestAssert
+timeout: 300
+commands:
+  - script: |-
+      set -o errexit
+
+      source ../../functions
+
+      cluster=$(get_cluster_name)
+
+      for pod in $(get_mysql_pods); do
+          if [[ $(run_mysql "SELECT id FROM myDB.myTable WHERE id=101401" "-h ${pod}.${cluster}-mysql") != "101401" ]]; then
+              echo "${pod} lost row 101401"
+              exit 1
+          fi
+      done
+
+      for reason in FailoverForced FailoverBlocked; do
+          if [[ $(count_events "${cluster}" "${reason}") -ne $(cat "${TEMP_DIR}/held-back-${reason}-before") ]]; then
+              echo "the failover emitted ${reason} instead of recovering the row"
+              exit 1
+          fi
+      done
+
+      check_gtids_match_primary "${cluster}"
+      check_orc_topology "${cluster}"
+  - script: |-
+      source ../../functions
+
+      tail_failover_logs

@@ -53,6 +53,11 @@ const (
 	AnnotationLastReloadedTLS          AnnotationKey = perconaPrefix + "last-reloaded-tls"
 	AnnotationLastPodTemplateHash      AnnotationKey = perconaPrefix + "last-pod-template-hash"
 
+	// AnnotationMySQLStarted is how many pods of a mysql StatefulSet have been
+	// ready together since it was created or scaled up from zero. The pods above
+	// that number have to start one by one.
+	AnnotationMySQLStarted AnnotationKey = perconaPrefix + "mysql-started"
+
 	// AnnotationForcePromote asks the operator to promote a replica even though
 	// the transactions stranded on the dead primary could not be recovered. Its
 	// value is a MySQL pod name, or "true" to let the operator pick one. It is
