@@ -173,7 +173,7 @@ func Bootstrap(ctx context.Context) error {
 			if err := utils.WriteFileDurably(naming.AwaitedSourceFile, []byte(source+"\n"), 0o644); err != nil {
 				return errors.Wrap(err, "record awaited source")
 			}
-			log.Printf("Recorded %s as the source to wait for", source)
+			log.Printf("Recorded %s in %s as the source to wait for", source, naming.AwaitedSourceFile)
 		}
 
 		return db.ResetReplication(ctx)
