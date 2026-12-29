@@ -66,6 +66,7 @@ commands:
       run_mysql "INSERT IGNORE myDB.myTable (id) VALUES (100703)" "-h $(get_haproxy_svc "${cluster}")"
       check_gtids_match_primary "${cluster}"
       check_orc_topology "${cluster}"
+      check_replication_ssl "${cluster}"
 
       forced_after=$(count_events "${cluster}" FailoverForced)
       if [[ ${forced_after} -gt $(cat "${TEMP_DIR}/forced-events-before") ]]; then

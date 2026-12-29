@@ -10,6 +10,92 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
+func TestPerconaServerMySQLBackup_GetSourceRole(t *testing.T) {
+	tests := map[string]struct {
+		backupRole  BackupSourceRole
+		clusterRole BackupSourceRole
+		crVersion   string
+		clusterType ClusterType
+		noCluster   bool
+		expected    BackupSourceRole
+	}{
+		"async defaults to primary for current version": {
+			crVersion:   "1.4.0",
+			clusterType: ClusterTypeAsync,
+			expected:    BackupSourceRolePrimary,
+		},
+		"async defaults to primary for empty crVersion": {
+			clusterType: ClusterTypeAsync,
+			expected:    BackupSourceRolePrimary,
+		},
+		"async defaults to replica for older crVersion": {
+			crVersion:   "1.3.0",
+			clusterType: ClusterTypeAsync,
+			expected:    BackupSourceRoleReplica,
+		},
+		"group replication defaults to primary for current version": {
+			crVersion:   "1.4.0",
+			clusterType: ClusterTypeGR,
+			expected:    BackupSourceRolePrimary,
+		},
+		"group replication defaults to primary for empty crVersion": {
+			clusterType: ClusterTypeGR,
+			expected:    BackupSourceRolePrimary,
+		},
+		"group replication defaults to replica for older crVersion": {
+			crVersion:   "1.3.0",
+			clusterType: ClusterTypeGR,
+			expected:    BackupSourceRoleReplica,
+		},
+		"cluster role overrides async default": {
+			crVersion:   "1.4.0",
+			clusterType: ClusterTypeAsync,
+			clusterRole: BackupSourceRoleReplica,
+			expected:    BackupSourceRoleReplica,
+		},
+		"cluster role overrides group replication default": {
+			crVersion:   "1.4.0",
+			clusterType: ClusterTypeGR,
+			clusterRole: BackupSourceRoleReplica,
+			expected:    BackupSourceRoleReplica,
+		},
+		"cluster role applies for older crVersion": {
+			crVersion:   "1.3.0",
+			clusterType: ClusterTypeAsync,
+			clusterRole: BackupSourceRolePrimary,
+			expected:    BackupSourceRolePrimary,
+		},
+		"backup role overrides cluster role": {
+			crVersion:   "1.4.0",
+			clusterType: ClusterTypeAsync,
+			clusterRole: BackupSourceRolePrimary,
+			backupRole:  BackupSourceRoleReplica,
+			expected:    BackupSourceRoleReplica,
+		},
+		"nil cluster defaults to primary": {
+			noCluster: true,
+			expected:  BackupSourceRolePrimary,
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			bcp := &PerconaServerMySQLBackup{Spec: PerconaServerMySQLBackupSpec{SourceRole: tt.backupRole}}
+			var cluster *PerconaServerMySQL
+			if !tt.noCluster {
+				cluster = &PerconaServerMySQL{
+					Spec: PerconaServerMySQLSpec{
+						CRVersion: tt.crVersion,
+						MySQL:     MySQLSpec{ClusterType: tt.clusterType},
+						Backup:    &BackupSpec{SourceRole: tt.clusterRole},
+					},
+				}
+			}
+			assert.Equal(t, tt.expected, bcp.GetSourceRole(cluster))
+		})
+	}
+}
+
 func TestPerconaServerMySQLBackup_IsStartingDeadlineExceeded(t *testing.T) {
 	now := time.Now()
 	tests := map[string]struct {

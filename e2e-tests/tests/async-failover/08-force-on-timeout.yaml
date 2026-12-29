@@ -83,6 +83,7 @@ commands:
       run_mysql "INSERT myDB.myTable (id) VALUES (100702)" "-h $(get_haproxy_svc "${cluster}")"
       check_gtids_match_primary "${cluster}"
       check_orc_topology "${cluster}"
+      check_replication_ssl "${cluster}"
 
       rows=$(run_mysql "SELECT id FROM myDB.myTable ORDER BY id" "-h $(get_haproxy_svc "${cluster}")")
       echo "rows after the timed out failover: ${rows}"

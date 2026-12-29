@@ -7,6 +7,17 @@ commands:
 
       source ../../functions
 
+      cluster=$(get_cluster_name)
+
+      wait_cluster_consistency_async "${cluster}" 4 5
+      move_primary_to "${cluster}" "${cluster}-mysql-3"
+      wait_cluster_consistency_async "${cluster}" 4 5
+
+      for reason in FailoverWaiting FailoverBlocked FailoverForced FailoverFailed; do
+          count_events "${cluster}" "${reason}" >"${TEMP_DIR}/scale-down-${reason}-before"
+      done
+      start_writable_sampler "${cluster}" 900
+
       get_cr \
           | yq eval '.spec.mysql.affinity.antiAffinityTopologyKey="none"' - \
           | yq eval '.spec.mysql.size=2' - \
@@ -15,3 +26,4 @@ commands:
           | yq eval '.spec.orchestrator.enabled=true' - \
           | yq eval '.spec.orchestrator.size=3' - \
           | kubectl -n "${NAMESPACE}" apply -f -
+    timeout: 600
