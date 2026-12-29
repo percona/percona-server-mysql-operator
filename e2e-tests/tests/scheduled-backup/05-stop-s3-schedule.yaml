@@ -9,3 +9,4 @@ spec:
       name: s3
       schedule: ''
       storageName: local-s3
+      sourceRole: replica
