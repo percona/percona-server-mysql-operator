@@ -246,7 +246,7 @@ func ListBackups(
 ) ([]*apiv1.PerconaServerMySQLBackup, error) {
 	backupList := &apiv1.PerconaServerMySQLBackupList{}
 	if err := cl.List(ctx, backupList, client.InNamespace(cluster.Namespace)); err != nil {
-		return nil, errors.Wrap(err, "list backups")
+		return nil, errors.Wrap(err, "failed to List backups")
 	}
 	var result []*apiv1.PerconaServerMySQLBackup
 outer:
