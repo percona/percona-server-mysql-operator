@@ -10,6 +10,7 @@ spec:
 #  type: full
 #  incrementalBaseBackupName: some-backup
 #  sourcePod: ps-cluster1-mysql-1
+#  sourceRole: primary
 #  containerOptions:
 #    env:
 #      - name: CUSTOM_VAR

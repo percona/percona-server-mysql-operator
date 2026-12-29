@@ -25,7 +25,7 @@ import (
 var compressExtensions = []string{".zst", ".lz4"}
 
 func Backup() http.Handler {
-	return new(backup.Handler)
+	return backup.NewHandler()
 }
 
 func LogsHandlerFunc(w http.ResponseWriter, req *http.Request) {

@@ -12,6 +12,9 @@ commands:
 
       backup_name="gr-demand-backup-fail"
 
+      # The backup requests sourceRole: replica, so it must not run on the primary
+      check_backup_source_role "$backup_name" replica
+
       backup_source_pod=$(kubectl get ps-backup -n ${NAMESPACE} $backup_name -o jsonpath='{.status.backupSource}' | awk -F'.' '{print $1}')
 
       # Logs of unsuccessful backups are stored only on the backup source pod. Use it to check logs.

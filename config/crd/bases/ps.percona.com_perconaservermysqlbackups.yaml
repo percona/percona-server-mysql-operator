@@ -167,6 +167,11 @@ spec:
                 type: string
               sourcePod:
                 type: string
+              sourceRole:
+                enum:
+                - primary
+                - replica
+                type: string
               startingDeadlineSeconds:
                 format: int64
                 minimum: 0
