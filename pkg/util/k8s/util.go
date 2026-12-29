@@ -245,16 +245,15 @@ func ListBackups(
 	filters ...func(backup *apiv1.PerconaServerMySQLBackup) bool,
 ) ([]*apiv1.PerconaServerMySQLBackup, error) {
 	backupList := &apiv1.PerconaServerMySQLBackupList{}
-	if err := cl.List(ctx, backupList, client.InNamespace(cluster.Namespace)); err != nil {
+	if err := cl.List(ctx, backupList, client.MatchingFields{
+		"spec.clusterName": cluster.Name,
+	}, client.InNamespace(cluster.Namespace)); err != nil {
 		return nil, errors.Wrap(err, "failed to List backups")
 	}
 	var result []*apiv1.PerconaServerMySQLBackup
 outer:
 	for i := range backupList.Items {
 		bkp := &backupList.Items[i]
-		if bkp.Spec.ClusterName != cluster.Name {
-			continue
-		}
 		for _, f := range filters {
 			if !f(bkp) {
 				continue outer

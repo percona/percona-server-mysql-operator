@@ -139,7 +139,10 @@ func newSplitFixture(t *testing.T) *splitFixture {
 	orcSTS.Status.ReadyReplicas = 1
 	secret := &corev1.Secret{Name: cr.InternalSecretName(), Namespace: cr.Namespace, Data: map[string][]byte{string(apiv1.UserOperator): []byte("test")}}
 	fc := &splitTopologyCmd{positions: map[string]string{}, sources: map[string]string{}, writable: map[string]bool{}}
-	builder := fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(sts, orcSTS, &orc, secret)
+	builder := fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(sts, orcSTS, &orc, secret).
+		WithIndex(&apiv1.PerconaServerMySQLBackup{}, "spec.clusterName", func(o client.Object) []string {
+			return []string{o.(*apiv1.PerconaServerMySQLBackup).Spec.ClusterName}
+		})
 	var pods []*corev1.Pod
 	for i, pos := range []string{"", asyncUUID + ":1-200", asyncUUID + ":1-300"} {
 		p := readyPod(mysql.PodName(cr, i), cr.Namespace)
