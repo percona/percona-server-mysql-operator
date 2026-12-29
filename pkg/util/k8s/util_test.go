@@ -7,6 +7,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/scheme"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -541,4 +542,65 @@ func TestListDependentIncrementalBackups(t *testing.T) {
 			assert.Equal(t, tt.wantNames, gotNames)
 		})
 	}
+}
+
+func TestListBackups(t *testing.T) {
+	cluster := &apiv1.PerconaServerMySQL{Name: "cluster1", Namespace: "default"}
+
+	otherNamespace := newBackup("other-namespace", "cluster1", apiv1.BackupTypeFull, apiv1.BackupRunning, nil)
+	otherNamespace.Namespace = "other"
+
+	cl := buildTestClient(
+		newBackup("full-running", "cluster1", apiv1.BackupTypeFull, apiv1.BackupRunning, nil),
+		newBackup("full-succeeded", "cluster1", apiv1.BackupTypeFull, apiv1.BackupSucceeded, nil),
+		newBackup("incr-running", "cluster1", apiv1.BackupTypeIncremental, apiv1.BackupRunning, nil),
+		newBackup("other-cluster", "cluster2", apiv1.BackupTypeFull, apiv1.BackupRunning, nil),
+		otherNamespace,
+	)
+
+	type filter = func(*apiv1.PerconaServerMySQLBackup) bool
+	running := func(b *apiv1.PerconaServerMySQLBackup) bool { return b.Status.State == apiv1.BackupRunning }
+	full := func(b *apiv1.PerconaServerMySQLBackup) bool { return b.Spec.Type == apiv1.BackupTypeFull }
+	none := func(*apiv1.PerconaServerMySQLBackup) bool { return false }
+
+	tests := map[string]struct {
+		filters   []filter
+		wantNames []string
+	}{
+		"no filters returns all backups of the cluster in its namespace": {
+			wantNames: []string{"full-running", "full-succeeded", "incr-running"},
+		},
+		"single filter": {
+			filters:   []filter{running},
+			wantNames: []string{"full-running", "incr-running"},
+		},
+		"backup must match every filter": {
+			filters:   []filter{running, full},
+			wantNames: []string{"full-running"},
+		},
+		"no backup matches": {
+			filters: []filter{none},
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			result, err := ListBackups(t.Context(), cl, cluster, tt.filters...)
+			require.NoError(t, err)
+
+			var gotNames []string
+			for _, b := range result {
+				gotNames = append(gotNames, b.Name)
+			}
+			assert.ElementsMatch(t, tt.wantNames, gotNames)
+		})
+	}
+
+	t.Run("list error is returned", func(t *testing.T) {
+		// The backup types are not registered in an empty scheme, so List fails.
+		cl := fake.NewClientBuilder().WithScheme(runtime.NewScheme()).Build()
+		result, err := ListBackups(t.Context(), cl, cluster)
+		require.ErrorContains(t, err, "failed to List backups")
+		assert.Nil(t, result)
+	})
 }
