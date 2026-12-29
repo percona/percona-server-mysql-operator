@@ -7,6 +7,8 @@ metadata:
 spec:
   clusterName: demand-backup
   storageName: <storage-name>
+  # Orchestrator downtime is only applied to replicas (17-assert checks it).
+  sourceRole: replica
   containerOptions:
     env:
     - name: CUSTOM_ENV_2
