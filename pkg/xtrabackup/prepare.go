@@ -16,7 +16,7 @@ import (
 )
 
 func PrepareJobName(restore *apiv1.PerconaServerMySQLRestore) string {
-	return fmt.Sprintf("prepare-%s", restore.Name)
+	return trimJobName("prepare-" + restore.Name)
 }
 
 func PrepareJob(

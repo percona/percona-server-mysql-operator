@@ -10,6 +10,7 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/validation"
 
 	apiv1 "github.com/percona/percona-server-mysql-operator/api/v1"
 	"github.com/percona/percona-server-mysql-operator/pkg/binlogserver"
@@ -40,7 +41,7 @@ const (
 )
 
 func JobName(restore *apiv1.PerconaServerMySQLRestore) string {
-	return fmt.Sprintf("pitr-restore-%s", restore.Name)
+	return naming.TruncateNameWithHash("pitr-restore-"+restore.Name, validation.DNS1123LabelMaxLength, "-")
 }
 
 func getKeyringSecretRef(

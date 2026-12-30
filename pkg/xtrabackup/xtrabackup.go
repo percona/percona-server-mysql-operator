@@ -55,55 +55,48 @@ func DeleteName(cr *apiv1.PerconaServerMySQLBackup) string {
 	return componentShortName + "-delete-" + cr.Name
 }
 
-func JobNamespacedName(cr *apiv1.PerconaServerMySQLBackup) types.NamespacedName {
-	return types.NamespacedName{Name: JobName(cr), Namespace: cr.Namespace}
+func JobNamespacedName(cluster *apiv1.PerconaServerMySQL, cr *apiv1.PerconaServerMySQLBackup) types.NamespacedName {
+	return types.NamespacedName{Name: JobName(cluster, cr), Namespace: cr.Namespace}
 }
 
-func JobName(cr *apiv1.PerconaServerMySQLBackup) string {
-	return trimJobName(Name(cr))
+func JobName(cluster *apiv1.PerconaServerMySQL, cr *apiv1.PerconaServerMySQLBackup) string {
+	return versionedJobName(cluster, Name(cr))
 }
 
 func RestoreJobName(cluster *apiv1.PerconaServerMySQL, cr *apiv1.PerconaServerMySQLRestore) string {
-	return trimJobName(RestoreName(cr))
+	return versionedJobName(cluster, RestoreName(cr))
 }
 
 func DeleteJobName(cr *apiv1.PerconaServerMySQLBackup) string {
 	return trimJobName(DeleteName(cr))
 }
 
+// versionedJobName keeps the names used before 1.4.0 for older clusters. A backup or a restore can be running
+// when the operator is upgraded, and with a new name the operator would not find its job and would start another one.
+func versionedJobName(cluster *apiv1.PerconaServerMySQL, name string) string {
+	if cluster.Spec.CRVersion == "" || cluster.CompareVersion("1.4.0") >= 0 {
+		return trimJobName(name)
+	}
+
+	name = trimNonAlphanumeric(name)
+	if len(name) > validation.DNS1035LabelMaxLength {
+		name = trimNonAlphanumeric(name[:validation.DNS1035LabelMaxLength])
+	}
+	return name
+}
+
 // trimJobName trims the provided string to ensure it stays within the 63-character limit.
 // The job name will be included in the "batch.kubernetes.io/job-name" label in the ".spec.template" section of the job.
 // Labels have a maximum length of 63 characters, so this function ensures the job name fits within that limit.
-// Also it ensures that
+// A shortened name ends with a hash of the full one, so that two long names don't end up with the same job.
 func trimJobName(name string) string {
-	trimLeft := func(name string) string {
-		for i := 0; i < len(name); i++ {
-			if (name[i] < 'a' || name[i] > 'z') && (name[i] < '0' || name[i] > '9') {
-				continue
-			}
-			return name[i:]
-		}
-		return ""
-	}
+	return naming.TruncateNameWithHash(trimNonAlphanumeric(name), validation.DNS1035LabelMaxLength, "-")
+}
 
-	trimRight := func(name string) string {
-		for i := len(name) - 1; i >= 0; i-- {
-			if (name[i] < 'a' || name[i] > 'z') && (name[i] < '0' || name[i] > '9') {
-				continue
-			}
-			return name[:i+1]
-		}
-		return ""
-	}
-
-	name = trimLeft(name)
-	name = trimRight(name)
-	if len(name) > validation.DNS1035LabelMaxLength {
-		name = name[:validation.DNS1035LabelMaxLength]
-		name = trimRight(name)
-	}
-
-	return name
+func trimNonAlphanumeric(name string) string {
+	return strings.TrimFunc(name, func(r rune) bool {
+		return (r < 'a' || r > 'z') && (r < '0' || r > '9')
+	})
 }
 
 func encryptionKeyFileName(cluster *apiv1.PerconaServerMySQL, cr *apiv1.PerconaServerMySQLBackup) string {
@@ -147,7 +140,7 @@ func Job(
 	job := &batchv1.Job{
 		APIVersion:  "batch/v1",
 		Kind:        "Job",
-		Name:        JobName(cr),
+		Name:        JobName(cluster, cr),
 		Namespace:   cluster.Namespace,
 		Labels:      labels,
 		Annotations: util.SSMapMerge(cluster.GlobalAnnotations(), storage.Annotations),

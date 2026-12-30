@@ -14,6 +14,6 @@ func TruncateNameWithHash(name string, maxLength int, hashPrefix string) string 
 
 	hash := fmt.Sprintf("%x", md5.Sum([]byte(name)))[:8]
 	suffix := hashPrefix + hash
-	prefix := strings.TrimRight(name[:maxLength-len(suffix)], "-")
+	prefix := strings.TrimRight(name[:maxLength-len(suffix)], "-.")
 	return prefix + suffix
 }
