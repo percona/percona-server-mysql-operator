@@ -218,6 +218,44 @@ func TestStatefulset(t *testing.T) {
 		})
 	})
 
+	t.Run("mysql-monit peer list", func(t *testing.T) {
+		peerList := func(cluster *apiv1.PerconaServerMySQL) (string, []string) {
+			sts := StatefulSet(cluster, initImage, configHash, tlsHash, secret)
+			for _, c := range sts.Spec.Template.Spec.Containers {
+				if c.Name != "mysql-monit" {
+					continue
+				}
+				for _, e := range c.Env {
+					if e.Name == "MYSQL_SERVICE" {
+						return e.Value, c.Args
+					}
+				}
+			}
+			t.Fatal("MYSQL_SERVICE is not found in mysql-monit")
+			return "", nil
+		}
+
+		t.Run("cr < 1.4.0 uses the proxy service", func(t *testing.T) {
+			cluster := cr.DeepCopy()
+			cluster.Spec.CRVersion = "1.3.0"
+			service, args := peerList(cluster)
+			assert.Equal(t, "cluster-mysql-proxy", service)
+			assert.Contains(t, args, "-on-change=/opt/percona/haproxy_add_mysql_nodes.sh")
+			assert.NotContains(t, args, "-remove-after=30")
+			assert.NotContains(t, args, "-known-peers=/etc/haproxy/mysql/peers")
+		})
+
+		t.Run("cr >= 1.4.0 uses the headless service", func(t *testing.T) {
+			cluster := cr.DeepCopy()
+			cluster.Spec.CRVersion = "1.4.0"
+			service, args := peerList(cluster)
+			assert.Equal(t, "cluster-mysql", service)
+			assert.Contains(t, args, "-on-change=/opt/percona/haproxy_update_slots.sh")
+			assert.Contains(t, args, "-remove-after=30")
+			assert.Contains(t, args, "-known-peers=/etc/haproxy/mysql/peers")
+		})
+	})
+
 	t.Run("volumes", func(t *testing.T) {
 		volumeNames := func(sts *appsv1.StatefulSet) []string {
 			names := make([]string, 0, len(sts.Spec.Template.Spec.Volumes))
