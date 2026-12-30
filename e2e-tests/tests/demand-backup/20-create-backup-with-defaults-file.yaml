@@ -9,7 +9,7 @@ commands:
 
       cluster_name=$(get_cluster_name)
       kubectl -n "${NAMESPACE}" patch ps "${cluster_name}" --type merge \
-        -p '{"spec":{"mysql":{"configuration":"[mysqld]\ninnodb_flush_log_at_trx_commit=2\n"}}}'
+        -p '{"spec":{"mysql":{"configuration":"innodb_flush_log_at_trx_commit=2\n"}}}'
 
       # A user configuration drops the calculated one, and variables that go
       # away cannot be unset at runtime - the cluster is restarted for them.

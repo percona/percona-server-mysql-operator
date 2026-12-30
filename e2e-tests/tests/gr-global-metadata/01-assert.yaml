@@ -213,6 +213,7 @@ data:
     innodb_buffer_pool_size=2147483648
     innodb_buffer_pool_chunk_size=268435456
     max_connections=341
+    group_replication_message_cache_size=1073741999
 kind: ConfigMap
 metadata:
   annotations:
