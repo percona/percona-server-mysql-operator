@@ -136,6 +136,57 @@ func TestReconcileScheduledBackupUpdatesSourceRole(t *testing.T) {
 	assert.NotEqual(t, first.jobID, updated.jobID)
 }
 
+// The CR validation accepts every descriptor cron.ParseStandard does, so each of
+// them has to end up as a registered job.
+func TestReconcileScheduledBackupDescriptors(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, apiv1.AddToScheme(scheme))
+
+	tests := map[string]struct {
+		schedule string
+		maxWait  time.Duration
+	}{
+		"crontab": {schedule: "0 */6 * * *", maxWait: 7 * time.Hour},
+		"@daily":  {schedule: "@daily", maxWait: 25 * time.Hour},
+		"@every":  {schedule: "@every 6h", maxWait: 6 * time.Hour},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			cr := &apiv1.PerconaServerMySQL{
+				Name: "cluster1", Namespace: "test-ns",
+				Spec: apiv1.PerconaServerMySQLSpec{
+					CRVersion: version.Version(),
+					Backup: &apiv1.BackupSpec{
+						Enabled: true,
+						Storages: map[string]*apiv1.BackupStorageSpec{
+							"s3": {Type: apiv1.BackupStorageS3},
+						},
+						Schedule: []apiv1.BackupSchedule{{
+							Name: "full", Schedule: tt.schedule, StorageName: "s3", Type: apiv1.BackupTypeFull,
+						}},
+					},
+				},
+			}
+
+			registry := NewCronRegistry()
+			t.Cleanup(func() { registry.crons.Stop() })
+			r := &PerconaServerMySQLReconciler{
+				Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(cr).Build(),
+				Scheme: scheme,
+				Crons:  registry,
+			}
+
+			require.NoError(t, r.reconcileScheduledBackup(t.Context(), cr))
+
+			entries := registry.crons.Entries()
+			require.Len(t, entries, 1)
+			assert.WithinRange(t, entries[0].Schedule.Next(time.Now()), time.Now(), time.Now().Add(tt.maxWait))
+		})
+	}
+}
+
 func TestGenerateBackupName(t *testing.T) {
 	crMeta := func(name, ns string) *apiv1.PerconaServerMySQL {
 		return &apiv1.PerconaServerMySQL{
@@ -231,6 +282,17 @@ func TestGenerateBackupName(t *testing.T) {
 				StorageName: "verylong-storage-truncated-2",
 			},
 			expected: "cron-verylong-cr-name-verylong-storage-20220224014000-n6pdi",
+		},
+		{
+			name: "schedule with a short checksum",
+			cr:   crMeta("name", "ns"),
+			schedule: apiv1.BackupSchedule{
+				Name:        "schedule name",
+				Schedule:    "@every 30m",
+				Keep:        2,
+				StorageName: "storage",
+			},
+			expected: "cron-name-storage-20220224014000-97sqb",
 		},
 		{
 			name: "different cr name",

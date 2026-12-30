@@ -37,7 +37,10 @@ func (r *CronRegistry) addFuncWithSeconds(spec string, cmd func()) (cron.EntryID
 	if err != nil {
 		return 0, errors.Wrap(err, "failed to parse cron schedule")
 	}
-	schedule.(*cron.SpecSchedule).Second = uint64(1 << time.Now().Second())
+	// @every has no seconds field: it already counts from this call
+	if s, ok := schedule.(*cron.SpecSchedule); ok {
+		s.Second = uint64(1 << time.Now().Second())
+	}
 	id := r.crons.Schedule(schedule, cron.FuncJob(cmd))
 	return id, nil
 }
