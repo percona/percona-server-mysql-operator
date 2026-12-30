@@ -1,0 +1,24 @@
+apiVersion: kuttl.dev/v1beta1
+kind: TestAssert
+timeout: 300
+commands:
+  - script: |-
+      set -o errexit
+
+      source ../../functions
+
+      cluster=$(get_cluster_name)
+      primary=$(get_primary_from_label)
+      stray=$(cat "${TEMP_DIR}/stray")
+
+      replicates_from_primary() {
+          [[ $(get_orc_source "${cluster}" "${stray}") == "${primary}" ]]
+      }
+      has_row() {
+          [[ $(run_mysql "SELECT id FROM myDB.myTable WHERE id = 100550" "-h ${stray}.${cluster}-mysql") == 100550 ]]
+      }
+
+      retry 30 5 replicates_from_primary
+      run_mysql "INSERT myDB.myTable (id) VALUES (100550)" "-h $(get_haproxy_svc "${cluster}")"
+      retry 30 2 has_row
+    timeout: 300

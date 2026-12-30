@@ -1867,6 +1867,7 @@ func (r *PerconaServerMySQLReconciler) reconcileReplication(ctx context.Context,
 	}
 
 	r.discoverMissingInstances(ctx, cr, pod, clusterInstances, mysqlPods)
+	r.repointStrayReplicas(ctx, pod, primary, clusterInstances)
 
 	// In the case of a cluster downscale, we need to forget replicas that are not part of the cluster
 	if len(clusterInstances) > int(cr.MySQLSpec().Size) {

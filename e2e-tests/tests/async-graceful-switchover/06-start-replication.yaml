@@ -1,0 +1,13 @@
+apiVersion: kuttl.dev/v1beta1
+kind: TestStep
+commands:
+  - script: |-
+      set -o errexit
+      set -o xtrace
+
+      source ../../functions
+
+      cluster=$(get_cluster_name)
+
+      run_mysql "START REPLICA SQL_THREAD" "-h $(cat "${TEMP_DIR}/intermediate").${cluster}-mysql"
+    timeout: 60

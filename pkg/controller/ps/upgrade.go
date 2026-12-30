@@ -381,7 +381,9 @@ func (r *PerconaServerMySQLReconciler) switchOverAsync(
 		return nil, errors.Wrap(err, "get cluster instances")
 	}
 
-	target, err := asyncSwitchoverTarget(candidates, instances, catchUp)
+	r.repointStrayReplicasOf(ctx, orcPod, primary.Name, instances)
+
+	target, err := asyncSwitchoverTarget(primary.Name, candidates, instances, catchUp)
 	if err != nil {
 		r.Recorder.Eventf(cr, corev1.EventTypeWarning, eventSwitchoverRefused,
 			"Not switching over from %s: %s", primary.Name, err)
@@ -420,11 +422,12 @@ const (
 
 var errNoFitReplica = errors.New("no replica is fit to take over")
 
-func asyncSwitchoverTarget(candidates []corev1.Pod, instances []*orchestrator.Instance, maxLag time.Duration) (*corev1.Pod, error) {
+func asyncSwitchoverTarget(primary string, candidates []corev1.Pod, instances []*orchestrator.Instance, maxLag time.Duration) (*corev1.Pod, error) {
 	byAlias := make(map[string]*orchestrator.Instance, len(instances))
 	for _, inst := range instances {
 		byAlias[inst.Alias] = inst
 	}
+	primaryInst, primaryKnown := byAlias[primary]
 
 	pods := slices.Clone(candidates)
 	slices.SortFunc(pods, func(a, b corev1.Pod) int { return strings.Compare(a.Name, b.Name) })
@@ -441,6 +444,9 @@ func asyncSwitchoverTarget(candidates []corev1.Pod, instances []*orchestrator.In
 			continue
 		case !ok:
 			reasons = append(reasons, pod.Name+": unknown to orchestrator")
+			continue
+		case primaryKnown && inst.MasterKey != primaryInst.Key:
+			reasons = append(reasons, pod.Name+": replicates from "+inst.MasterKey.Hostname+", not the primary")
 			continue
 		}
 		if reason := inst.SwitchoverUnfitReason(maxLag); reason != "" {
