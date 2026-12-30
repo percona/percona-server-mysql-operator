@@ -973,6 +973,11 @@ func (r *PerconaServerMySQLReconciler) reconcileClusterTypeChange(
 		return errors.Errorf("unsupported cluster type: %s", observedType)
 	}
 
+	// the new cluster has to start in order, but the PVCs of the old one stay
+	if err := r.setStartedMySQLPods(ctx, cr, 0); err != nil {
+		return err
+	}
+
 	// Delete mysql pods
 	if err := r.Delete(ctx, &appsv1.StatefulSet{
 		Name:      mysql.Name(cr),

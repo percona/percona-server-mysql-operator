@@ -16497,6 +16497,9 @@ spec:
                   version:
                     type: string
                 type: object
+              startedMySQLPods:
+                format: int32
+                type: integer
               state:
                 type: string
               storageAutoscaling:

@@ -405,6 +405,7 @@ func TestReconcileClusterTypeChange(t *testing.T) {
 		cr := clusterTypeCR("cluster1", "ns", apiv1.ClusterTypeAsync)
 		cr.Status.ClusterType = apiv1.ClusterTypeGR
 		cr.Status.State = apiv1.StateError
+		cr.Status.StartedMySQLPods = 3
 		cr.Spec.Orchestrator.Enabled = false
 		meta.SetStatusCondition(&cr.Status.Conditions, metav1.Condition{
 			Type:   apiv1.ConditionClusterTypeSwitchInProgress,
@@ -441,6 +442,7 @@ func TestReconcileClusterTypeChange(t *testing.T) {
 		require.NoError(t, cli.Get(t.Context(), client.ObjectKeyFromObject(cr), stored))
 		assert.Equal(t, apiv1.ClusterTypeAsync, stored.Status.ClusterType,
 			"a switch to GR that never bootstrapped must be revertible without the cluster ever being ready")
+		assert.Zero(t, stored.Status.StartedMySQLPods, "the pods must start in order under the new type")
 
 		err := cli.Get(t.Context(), client.ObjectKeyFromObject(sts), &appsv1.StatefulSet{})
 		assert.True(t, k8serrors.IsNotFound(err), "the MySQL StatefulSet must be recreated for the reverted type")

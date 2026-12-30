@@ -184,7 +184,6 @@ func ensureObjectWithHash(
 		"deployment.kubernetes.io/revision",
 		string(naming.AnnotationLastAppliedConfig),
 		string(naming.AnnotationLastReloadedTLS),
-		string(naming.AnnotationMySQLStarted),
 	}
 	if annotations == nil {
 		annotations = map[string]string{}

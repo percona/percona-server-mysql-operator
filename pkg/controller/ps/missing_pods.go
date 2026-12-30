@@ -39,9 +39,9 @@ func (r *PerconaServerMySQLReconciler) reconcileMissingMySQLPods(ctx context.Con
 		return nil
 	}
 
-	started, err := r.reconcileMySQLStarted(ctx, cr, sts)
+	started, err := r.reconcileStartedMySQLPods(ctx, cr, sts)
 	if err != nil {
-		return errors.Wrap(err, "reconcile started annotation")
+		return errors.Wrap(err, "reconcile started mysql pods")
 	}
 
 	// a pod labeled with an outdated revision would be restarted again
@@ -50,7 +50,7 @@ func (r *PerconaServerMySQLReconciler) reconcileMissingMySQLPods(ctx context.Con
 	}
 
 	heldBack := false
-	for ordinal := range started {
+	for ordinal := range int(started) {
 		name := fmt.Sprintf("%s-%d", sts.Name, ordinal)
 
 		pod := new(corev1.Pod)
@@ -80,33 +80,40 @@ func (r *PerconaServerMySQLReconciler) reconcileMissingMySQLPods(ctx context.Con
 	return nil
 }
 
-// reconcileMySQLStarted keeps the started annotation up to date and returns
-// how many pods, counted from ordinal 0, have started.
-func (r *PerconaServerMySQLReconciler) reconcileMySQLStarted(ctx context.Context, cr *apiv1.PerconaServerMySQL, sts *appsv1.StatefulSet) (int, error) {
-	// a value that isn't a number is replaced once all pods are ready
-	started, _ := strconv.Atoi(sts.Annotations[naming.AnnotationMySQLStarted.String()])
-	replicas := int(ptr.Deref(sts.Spec.Replicas, 0))
-
-	if cr.Spec.Pause || replicas == 0 {
-		if _, ok := sts.Annotations[naming.AnnotationMySQLStarted.String()]; !ok {
-			return 0, nil
-		}
-		return 0, k8s.DeannotateObject(ctx, r.Client, sts, naming.AnnotationMySQLStarted)
+// reconcileStartedMySQLPods keeps status.startedMySQLPods up to date and returns
+// it. PVCs can't tell a lost pod from one waiting its turn: they outlive a
+// pause, so after an unpause every pod would look lost.
+func (r *PerconaServerMySQLReconciler) reconcileStartedMySQLPods(ctx context.Context, cr *apiv1.PerconaServerMySQL, sts *appsv1.StatefulSet) (int32, error) {
+	started := cr.Status.StartedMySQLPods
+	replicas := ptr.Deref(sts.Spec.Replicas, 0)
+	if cr.Spec.Pause {
+		replicas = 0
 	}
 
-	switch {
-	case started == replicas:
-		return started, nil
-	case started < replicas:
+	if started < replicas {
 		ready, err := r.allMySQLPodsReady(ctx, sts)
 		if err != nil || !ready {
 			return started, err
 		}
 	}
 
-	return replicas, k8s.AnnotateObject(ctx, r.Client, sts, map[naming.AnnotationKey]string{
-		naming.AnnotationMySQLStarted: strconv.Itoa(replicas),
-	})
+	return replicas, r.setStartedMySQLPods(ctx, cr, replicas)
+}
+
+func (r *PerconaServerMySQLReconciler) setStartedMySQLPods(ctx context.Context, cr *apiv1.PerconaServerMySQL, started int32) error {
+	if cr.Status.StartedMySQLPods == started {
+		return nil
+	}
+
+	if err := writeStatus(ctx, r.Client, client.ObjectKeyFromObject(cr), func(status *apiv1.PerconaServerMySQLStatus) error {
+		status.StartedMySQLPods = started
+		return nil
+	}); err != nil {
+		return errors.Wrap(err, "write started mysql pods")
+	}
+
+	cr.Status.StartedMySQLPods = started
+	return nil
 }
 
 func (r *PerconaServerMySQLReconciler) allMySQLPodsReady(ctx context.Context, sts *appsv1.StatefulSet) (bool, error) {
@@ -213,7 +220,7 @@ func podFromStatefulSet(sts *appsv1.StatefulSet, ordinal int) *corev1.Pod {
 		Kind:       "StatefulSet",
 		Name:       sts.Name,
 		UID:        sts.UID,
-		Controller: ptr.To(true),
+		Controller: new(true),
 	}}
 
 	if pod.Labels == nil {

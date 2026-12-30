@@ -18,7 +18,7 @@ commands:
       primary=$(wait_for_haproxy_primary "${cluster}")
 
       retry=0
-      until [[ $(kubectl -n "${NAMESPACE}" get sts "${cluster}-mysql" -o jsonpath='{.metadata.annotations.percona\.com/mysql-started}') == "3" ]]; do
+      until [[ $(kubectl -n "${NAMESPACE}" get ps "${cluster}" -o jsonpath='{.status.startedMySQLPods}') == "3" ]]; do
           if [[ ${retry} -ge 12 ]]; then
               echo "the operator never marked ${cluster}-mysql as started"
               exit 1

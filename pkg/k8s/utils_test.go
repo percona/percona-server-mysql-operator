@@ -1010,28 +1010,3 @@ func TestIsPodReady(t *testing.T) {
 		})
 	}
 }
-
-func TestEnsureObjectWithHashKeepsMySQLStarted(t *testing.T) {
-	scheme := runtime.NewScheme()
-	require.NoError(t, appsv1.AddToScheme(scheme))
-	cl := fake.NewClientBuilder().WithScheme(scheme).Build()
-
-	desired := func(replicas int32) *appsv1.StatefulSet {
-		return &appsv1.StatefulSet{
-			Name:      "c-mysql",
-			Namespace: "ns",
-			Spec:      appsv1.StatefulSetSpec{Replicas: &replicas},
-		}
-	}
-	require.NoError(t, EnsureObjectWithHash(t.Context(), cl, nil, desired(3), scheme))
-	require.NoError(t, AnnotateObject(t.Context(), cl, desired(3), map[naming.AnnotationKey]string{
-		naming.AnnotationMySQLStarted: "3",
-	}))
-
-	require.NoError(t, EnsureObjectWithHash(t.Context(), cl, nil, desired(5), scheme))
-
-	got := new(appsv1.StatefulSet)
-	require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(desired(5)), got))
-	assert.Equal(t, int32(5), *got.Spec.Replicas)
-	assert.Equal(t, "3", got.Annotations["percona.com/mysql-started"])
-}

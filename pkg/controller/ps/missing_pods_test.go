@@ -14,13 +14,11 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
-	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	apiv1 "github.com/percona/percona-server-mysql-operator/api/v1"
-	"github.com/percona/percona-server-mysql-operator/pkg/naming"
 	"github.com/percona/percona-server-mysql-operator/pkg/platform"
 )
 
@@ -28,7 +26,7 @@ func TestPodFromStatefulSet(t *testing.T) {
 	configVolume := corev1.Volume{
 		Name: "config",
 		ConfigMap: &corev1.ConfigMapVolumeSource{
-			LocalObjectReference: corev1.LocalObjectReference{Name: "my-config"},
+			Name: "my-config",
 		},
 	}
 	claimVolume := func(name, claim string) corev1.Volume {
@@ -99,27 +97,27 @@ func TestPodFromStatefulSet(t *testing.T) {
 	assert.Equal(t, before, sts, "the StatefulSet comes from the cache and must not change")
 }
 
-func TestMySQLStartedAnnotation(t *testing.T) {
+func TestStartedMySQLPods(t *testing.T) {
 	tests := map[string]struct {
 		crVersion   string
 		pause       bool
 		replicas    int32
 		ready       int32
 		staleStsGen bool
-		started     string
+		started     int32
 		change      func(pod *corev1.Pod) // applied to the last pod
-		want        string
+		want        int32
 	}{
-		"all pods ready":                  {replicas: 3, ready: 3, want: "3"},
+		"all pods ready":                  {replicas: 3, ready: 3, want: 3},
 		"one pod not ready":               {replicas: 3, ready: 2},
 		"status is behind the spec":       {replicas: 3, ready: 3, staleStsGen: true},
 		"older crVersion":                 {crVersion: "1.3.0", replicas: 3, ready: 3},
-		"stays once set":                  {replicas: 3, ready: 1, started: "3", want: "3"},
-		"raised after a scale-up":         {replicas: 5, ready: 5, started: "3", want: "5"},
-		"kept during a scale-up":          {replicas: 5, ready: 4, started: "3", want: "3"},
-		"lowered by a scale-down":         {replicas: 1, ready: 0, started: "3", want: "1"},
-		"removed on pause":                {pause: true, replicas: 3, ready: 3, started: "3"},
-		"removed when scaled to zero":     {replicas: 0, ready: 0, started: "3"},
+		"stays once set":                  {replicas: 3, ready: 1, started: 3, want: 3},
+		"raised after a scale-up":         {replicas: 5, ready: 5, started: 3, want: 5},
+		"kept during a scale-up":          {replicas: 5, ready: 4, started: 3, want: 3},
+		"lowered by a scale-down":         {replicas: 1, ready: 0, started: 3, want: 1},
+		"reset on pause":                  {pause: true, replicas: 3, ready: 3, started: 3},
+		"reset when scaled to zero":       {replicas: 0, ready: 0, started: 3},
 		"not set on a paused cluster":     {pause: true, replicas: 3, ready: 3},
 		"not set on an empty StatefulSet": {replicas: 0, ready: 0},
 		// terminating pods stay ready for a while and count as ready replicas,
@@ -127,7 +125,7 @@ func TestMySQLStartedAnnotation(t *testing.T) {
 		"a ready pod is terminating": {
 			replicas: 3, ready: 3,
 			change: func(pod *corev1.Pod) {
-				pod.DeletionTimestamp = ptr.To(metav1.Now())
+				pod.DeletionTimestamp = new(metav1.Now())
 				pod.Finalizers = []string{"test/keep"}
 			},
 		},
@@ -146,18 +144,16 @@ func TestMySQLStartedAnnotation(t *testing.T) {
 			}
 			cr.Spec.Pause = tc.pause
 
+			cr.Status.StartedMySQLPods = tc.started
+
 			sts := heldBackStatefulSet()
-			sts.Annotations = nil
-			if tc.started != "" {
-				sts.Annotations = map[string]string{naming.AnnotationMySQLStarted.String(): tc.started}
-			}
-			sts.Spec.Replicas = ptr.To(tc.replicas)
+			sts.Spec.Replicas = new(tc.replicas)
 			sts.Status.ReadyReplicas = tc.ready
 			if tc.staleStsGen {
 				sts.Status.ObservedGeneration = sts.Generation - 1
 			}
 
-			b := fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(sts)
+			b := fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(cr, sts).WithStatusSubresource(cr)
 			for i := range tc.ready {
 				pod := readyPod(fmt.Sprintf("c-mysql-%d", i), "ns")
 				if tc.change != nil && i == tc.ready-1 {
@@ -169,29 +165,36 @@ func TestMySQLStartedAnnotation(t *testing.T) {
 			r := &PerconaServerMySQLReconciler{Client: cl, APIReader: cl, Recorder: record.NewFakeRecorder(10)}
 			require.NoError(t, r.reconcileMissingMySQLPods(t.Context(), cr))
 
-			got := new(appsv1.StatefulSet)
-			require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(sts), got))
-			assert.Equal(t, tc.want, got.Annotations["percona.com/mysql-started"])
+			got := new(apiv1.PerconaServerMySQL)
+			require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(cr), got))
+			assert.Equal(t, tc.want, got.Status.StartedMySQLPods)
+			assert.Equal(t, tc.want, cr.Status.StartedMySQLPods)
 		})
 	}
 
-	t.Run("no StatefulSet", func(t *testing.T) {
+	// a PVC resize recreates the StatefulSet around the running pods
+	t.Run("kept without a StatefulSet", func(t *testing.T) {
 		cr := readDefaultCRForUpgrade("c", "ns")
-		r := &PerconaServerMySQLReconciler{Client: fake.NewClientBuilder().WithScheme(newScheme(t)).Build()}
+		cr.Status.StartedMySQLPods = 3
+		cl := fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(cr).WithStatusSubresource(cr).Build()
+		r := &PerconaServerMySQLReconciler{Client: cl}
 		require.NoError(t, r.reconcileMissingMySQLPods(t.Context(), cr))
+
+		got := new(apiv1.PerconaServerMySQL)
+		require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(cr), got))
+		assert.Equal(t, int32(3), got.Status.StartedMySQLPods)
 	})
 }
 
-// heldBackStatefulSet returns a started StatefulSet of three replicas.
+// heldBackStatefulSet returns a StatefulSet of three replicas, one of them ready.
 func heldBackStatefulSet() *appsv1.StatefulSet {
 	return &appsv1.StatefulSet{
-		Name:        "c-mysql",
-		Namespace:   "ns",
-		UID:         "sts-uid",
-		Generation:  2,
-		Annotations: map[string]string{"percona.com/mysql-started": "3"},
+		Name:       "c-mysql",
+		Namespace:  "ns",
+		UID:        "sts-uid",
+		Generation: 2,
 		Spec: appsv1.StatefulSetSpec{
-			Replicas:             ptr.To(int32(3)),
+			Replicas:             new(int32(3)),
 			ServiceName:          "c-mysql",
 			VolumeClaimTemplates: []corev1.PersistentVolumeClaim{{Name: "datadir"}},
 		},
@@ -223,6 +226,7 @@ func newHeldBackFixture() *heldBackFixture {
 		pvcs: make(map[string]corev1.PersistentVolumeClaim),
 	}
 	f.cr.Spec.CRVersion = "1.4.0"
+	f.cr.Status.StartedMySQLPods = 3
 	for _, name := range []string{"datadir-c-mysql-0", "datadir-c-mysql-1", "datadir-c-mysql-2"} {
 		f.pvcs[name] = corev1.PersistentVolumeClaim{Name: name, Namespace: "ns"}
 	}
@@ -236,7 +240,7 @@ func (f *heldBackFixture) setPhase(name string, phase corev1.PodPhase) {
 func (f *heldBackFixture) client(t *testing.T, funcs interceptor.Funcs) client.Client {
 	t.Helper()
 
-	b := fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(f.sts).
+	b := fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(f.cr, f.sts).
 		WithStatusSubresource(&apiv1.PerconaServerMySQL{}).WithInterceptorFuncs(funcs)
 	for _, pod := range f.pods {
 		b.WithObjects(&pod)
@@ -296,7 +300,7 @@ func TestReconcileMissingMySQLPods(t *testing.T) {
 			wantPods: []string{"c-mysql-0", "c-mysql-2"},
 		},
 		"cluster has not started": {
-			change:   func(f *heldBackFixture) { f.sts.Annotations = nil },
+			change:   func(f *heldBackFixture) { f.cr.Status.StartedMySQLPods = 0 },
 			wantPods: []string{"c-mysql-0", "c-mysql-2"},
 		},
 		"older crVersion": {
@@ -347,11 +351,11 @@ func TestReconcileMissingMySQLPods(t *testing.T) {
 		},
 		// a scale-down keeps the claims, but the group may have changed since
 		"scale-up over old claims waits its turn": {
-			change:   func(f *heldBackFixture) { f.sts.Annotations["percona.com/mysql-started"] = "1" },
+			change:   func(f *heldBackFixture) { f.cr.Status.StartedMySQLPods = 1 },
 			wantPods: []string{"c-mysql-0", "c-mysql-2"},
 		},
 		"scale-up waits its turn": {
-			change:     func(f *heldBackFixture) { f.sts.Spec.Replicas = ptr.To(int32(4)) },
+			change:     func(f *heldBackFixture) { f.sts.Spec.Replicas = new(int32(4)) },
 			wantPods:   []string{"c-mysql-0", "c-mysql-1", "c-mysql-2"},
 			wantEvents: []string{created1},
 		},
@@ -498,7 +502,6 @@ func TestReconcileGoesOnWithoutMissingPod(t *testing.T) {
 			return c.Create(ctx, obj, opts...)
 		},
 	})
-	require.NoError(t, cl.Create(t.Context(), f.cr))
 	r := &PerconaServerMySQLReconciler{
 		Client:        cl,
 		Scheme:        cl.Scheme(),
@@ -512,11 +515,10 @@ func TestReconcileGoesOnWithoutMissingPod(t *testing.T) {
 
 // Removing a cluster from a ClusterSet dissolves its group, and only a pod that
 // starts alone creates a new one. The recovery scales the StatefulSet to zero
-// and the same reconcile scales it back, so it has to clear the annotation.
-func TestClusterSetRecoveryClearsMySQLStarted(t *testing.T) {
+// and the same reconcile scales it back, so it has to reset the count.
+func TestClusterSetRecoveryResetsStartedMySQLPods(t *testing.T) {
 	f := newHeldBackFixture()
 	cl := f.client(t, interceptor.Funcs{})
-	require.NoError(t, cl.Create(t.Context(), f.cr))
 	r := &PerconaServerMySQLReconciler{
 		Client:    cl,
 		ClientCmd: &fakeClient{disableCheck: true, scripts: make([]fakeClientScript, 3)},
@@ -527,5 +529,8 @@ func TestClusterSetRecoveryClearsMySQLStarted(t *testing.T) {
 	got := new(appsv1.StatefulSet)
 	require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(f.sts), got))
 	assert.Equal(t, int32(0), *got.Spec.Replicas)
-	assert.NotContains(t, got.Annotations, "percona.com/mysql-started")
+
+	cr := new(apiv1.PerconaServerMySQL)
+	require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(f.cr), cr))
+	assert.Zero(t, cr.Status.StartedMySQLPods)
 }
