@@ -109,6 +109,7 @@ func (f *splitTopologyCmd) Exec(_ context.Context, pod *corev1.Pod, _ string, cm
 type splitFixture struct {
 	cr      *apiv1.PerconaServerMySQL
 	cmd     *splitTopologyCmd
+	sts     *appsv1.StatefulSet
 	pods    []*corev1.Pod
 	builder *fake.ClientBuilder
 }
@@ -129,7 +130,7 @@ func newSplitFixture(t *testing.T) *splitFixture {
 	orcSTS.Status.ReadyReplicas = 1
 	secret := &corev1.Secret{Name: cr.InternalSecretName(), Namespace: cr.Namespace, Data: map[string][]byte{string(apiv1.UserOperator): []byte("test")}}
 	fc := &splitTopologyCmd{positions: map[string]string{}, sources: map[string]string{}, writable: map[string]bool{}}
-	builder := fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(sts, orcSTS, &orc, secret)
+	builder := fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(orcSTS, &orc, secret)
 	var pods []*corev1.Pod
 	for i, pos := range []string{"", asyncUUID + ":1-200", asyncUUID + ":1-300"} {
 		p := readyPod(mysql.PodName(cr, i), cr.Namespace)
@@ -142,7 +143,7 @@ func newSplitFixture(t *testing.T) *splitFixture {
 		host := mysql.FQDN(cr, i)
 		fc.instances = append(fc.instances, &orchestrator.Instance{Alias: p.Name, ClusterName: host, Key: orchestrator.InstanceKey{Hostname: host, Port: 3306}, ReadOnly: true, IsLastCheckValid: true})
 	}
-	return &splitFixture{cr, fc, pods, builder}
+	return &splitFixture{cr: cr, cmd: fc, sts: sts, pods: pods, builder: builder}
 }
 
 func TestReconcileAsyncSplitTopology(t *testing.T) {
@@ -191,6 +192,21 @@ func TestReconcileAsyncSplitTopology(t *testing.T) {
 		{name: "unreachable former instance", want: []int{2}, change: func(f *splitFixture) {
 			f.cmd.instances = append(f.cmd.instances, &orchestrator.Instance{Alias: name(3)})
 		}},
+		{name: "scale-down on hold", want: []int{2}, change: func(f *splitFixture) {
+			f.cr.Spec.MySQL.Size = 2
+			f.sts.Spec.Replicas = new(int32(3))
+			f.sts.Status.Replicas = 3
+		}},
+		{name: "scale-down on hold, removed pod missing", want: []int{0, 1}, change: func(f *splitFixture) {
+			f.cr.Spec.MySQL.Size = 2
+			f.sts.Spec.Replicas = new(int32(3))
+			f.pods = f.pods[:2]
+		}},
+		{name: "scale-down to one on hold", want: []int{1}, change: func(f *splitFixture) {
+			f.cr.Spec.MySQL.Size = 1
+			f.sts.Spec.Replicas = new(int32(2))
+			f.pods = f.pods[:2]
+		}},
 		{name: "not ready", change: func(f *splitFixture) { f.pods[2].Status.Conditions = nil }},
 		{name: "missing", want: []int{0, 1}, change: func(f *splitFixture) { f.pods = f.pods[:2] }},
 		{name: "recently recreated", change: func(f *splitFixture) { f.pods[2].CreationTimestamp = metav1.Now() }},
@@ -223,6 +239,7 @@ func TestReconcileAsyncSplitTopology(t *testing.T) {
 			if tc.change != nil {
 				tc.change(f)
 			}
+			f.builder.WithObjects(f.sts)
 			for _, p := range f.pods {
 				f.builder.WithObjects(p)
 			}
@@ -243,7 +260,7 @@ func TestReconcileAsyncSplitTopology(t *testing.T) {
 			pods, err := k8s.PodsByLabels(ctx, cl, mysql.MatchLabels(cr), cr.Namespace)
 			require.NoError(t, err)
 			if tc.want == nil {
-				require.Len(t, pods, 3)
+				require.Len(t, pods, len(f.pods))
 				return
 			}
 			var got, want []string
@@ -281,6 +298,7 @@ func TestReconcileAsyncSplitTopologyResumes(t *testing.T) {
 			return c.Delete(ctx, obj, opts...)
 		},
 	})
+	f.builder.WithObjects(f.sts)
 	for _, p := range f.pods {
 		f.builder.WithObjects(p)
 	}
