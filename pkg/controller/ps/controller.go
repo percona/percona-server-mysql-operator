@@ -25,6 +25,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	cm "github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1"
@@ -79,6 +80,8 @@ type PerconaServerMySQLReconciler struct {
 
 	CertWaitPoll    time.Duration
 	CertWaitTimeout time.Duration
+
+	scaleDownChecks sync.Map
 }
 
 //+kubebuilder:rbac:groups="",resources=configmaps;services;secrets,verbs=get;list;watch;create;update;patch;delete

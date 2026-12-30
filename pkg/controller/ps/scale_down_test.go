@@ -1,14 +1,18 @@
 package ps
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"io"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/pkg/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
@@ -194,6 +198,29 @@ func TestSafeMySQLReplicas(t *testing.T) {
 	masterScript := func(cr *apiv1.PerconaServerMySQL, alias string) fakeClientScript {
 		return primaryScript(cr, alias, nil)
 	}
+	clusterWith := func(cr *apiv1.PerconaServerMySQL, primary int, lags map[int]int64) []fakeClientScript {
+		var instances []*orchestrator.Instance
+		for i := range 3 {
+			if i == primary {
+				continue
+			}
+			inst := fitReplica(mysql.PodName(cr, i))
+			if lag, ok := lags[i]; ok {
+				inst.ReplicationLagSeconds = sql.NullInt64{Int64: lag, Valid: true}
+			}
+			instances = append(instances, inst)
+		}
+		resp, _ := json.Marshal(instances)
+		return []fakeClientScript{
+			allInstancesScript,
+			masterScript(cr, mysql.PodName(cr, primary)),
+			allInstancesScript,
+			{cmd: orcURL("api/cluster/" + cr.ClusterHint()), stdout: resp},
+		}
+	}
+	keptPrimary := func(cr *apiv1.PerconaServerMySQL, primary int) []fakeClientScript {
+		return clusterWith(cr, primary, nil)
+	}
 
 	noFitReplica := func(cr *apiv1.PerconaServerMySQL) []fakeClientScript {
 		stopped := fitReplica(mysql.PodName(cr, 0))
@@ -208,12 +235,29 @@ func TestSafeMySQLReplicas(t *testing.T) {
 		}
 	}
 
+	settled := func(ordinal int, size int32, ago time.Duration) func(cr *apiv1.PerconaServerMySQL) *scaleDownCheck {
+		return func(cr *apiv1.PerconaServerMySQL) *scaleDownCheck {
+			return &scaleDownCheck{primary: mysql.PodName(cr, ordinal), size: size, since: time.Now().Add(-ago)}
+		}
+	}
+	writable := func(ordinal int) func(cr *apiv1.PerconaServerMySQL) *liveCheck {
+		return func(cr *apiv1.PerconaServerMySQL) *liveCheck {
+			name := mysql.PodName(cr, ordinal)
+			return &liveCheck{pod: name, stdout: name + "\t" + asyncUUID + ":1-10\t\t1"}
+		}
+	}
+
 	tests := map[string]struct {
-		objects      func(cr *apiv1.PerconaServerMySQL) []client.Object
-		scripts      func(cr *apiv1.PerconaServerMySQL) []fakeClientScript
-		wantExecs    int
-		wantReplicas int32
-		wantEvent    string
+		objects       func(cr *apiv1.PerconaServerMySQL) []client.Object
+		scripts       func(cr *apiv1.PerconaServerMySQL) []fakeClientScript
+		seed          func(cr *apiv1.PerconaServerMySQL) *scaleDownCheck
+		live          func(cr *apiv1.PerconaServerMySQL) *liveCheck
+		noSecret      bool
+		wantExecs     int
+		wantLiveCalls int
+		wantReplicas  int32
+		wantEvent     string
+		wantPending   string
 	}{
 		"statefulset missing": {
 			objects:      func(*apiv1.PerconaServerMySQL) []client.Object { return nil },
@@ -225,14 +269,141 @@ func TestSafeMySQLReplicas(t *testing.T) {
 			},
 			wantReplicas: 2,
 		},
-		"primary is kept": {
+		"kept primary seen for the first time keeps the current size": {
 			objects: func(cr *apiv1.PerconaServerMySQL) []client.Object {
 				return append(pods(cr, 0, 1, 2), stsWith(cr, 3, 3))
 			},
 			scripts: func(cr *apiv1.PerconaServerMySQL) []fakeClientScript {
-				return []fakeClientScript{allInstancesScript, masterScript(cr, mysql.PodName(cr, 0))}
+				return keptPrimary(cr, 0)
 			},
-			wantExecs:    2,
+			wantExecs:    4,
+			wantReplicas: 3,
+			wantPending:  "test-cluster-mysql-0",
+		},
+		"kept primary writable for the settle window scales down": {
+			objects: func(cr *apiv1.PerconaServerMySQL) []client.Object {
+				return append(pods(cr, 0, 1, 2), stsWith(cr, 3, 3))
+			},
+			scripts: func(cr *apiv1.PerconaServerMySQL) []fakeClientScript {
+				return keptPrimary(cr, 0)
+			},
+			seed:          settled(0, 2, scaleDownSettle+time.Second),
+			live:          writable(0),
+			wantExecs:     4,
+			wantLiveCalls: 1,
+			wantReplicas:  2,
+		},
+		"settle window not over keeps the current size": {
+			objects: func(cr *apiv1.PerconaServerMySQL) []client.Object {
+				return append(pods(cr, 0, 1, 2), stsWith(cr, 3, 3))
+			},
+			scripts: func(cr *apiv1.PerconaServerMySQL) []fakeClientScript {
+				return keptPrimary(cr, 0)
+			},
+			seed:         settled(0, 2, scaleDownSettle/2),
+			wantExecs:    4,
+			wantReplicas: 3,
+			wantPending:  "test-cluster-mysql-0",
+		},
+		"another primary restarts the settle window": {
+			objects: func(cr *apiv1.PerconaServerMySQL) []client.Object {
+				return append(pods(cr, 0, 1, 2), stsWith(cr, 3, 3))
+			},
+			scripts: func(cr *apiv1.PerconaServerMySQL) []fakeClientScript {
+				return keptPrimary(cr, 0)
+			},
+			seed:         settled(1, 2, time.Hour),
+			wantExecs:    4,
+			wantReplicas: 3,
+			wantPending:  "test-cluster-mysql-0",
+		},
+		"another target size restarts the settle window": {
+			objects: func(cr *apiv1.PerconaServerMySQL) []client.Object {
+				return append(pods(cr, 0, 1, 2), stsWith(cr, 3, 3))
+			},
+			scripts: func(cr *apiv1.PerconaServerMySQL) []fakeClientScript {
+				return keptPrimary(cr, 0)
+			},
+			seed:         settled(0, 1, time.Hour),
+			wantExecs:    4,
+			wantReplicas: 3,
+			wantPending:  "test-cluster-mysql-0",
+		},
+		"settled primary found read-only keeps the current size": {
+			objects: func(cr *apiv1.PerconaServerMySQL) []client.Object {
+				return append(pods(cr, 0, 1, 2), stsWith(cr, 3, 3))
+			},
+			scripts: func(cr *apiv1.PerconaServerMySQL) []fakeClientScript {
+				return keptPrimary(cr, 0)
+			},
+			seed: settled(0, 2, time.Hour),
+			live: func(cr *apiv1.PerconaServerMySQL) *liveCheck {
+				name := mysql.PodName(cr, 0)
+				return &liveCheck{pod: name, stdout: name + "\t" + asyncUUID + ":1-10\t\t0"}
+			},
+			wantExecs:     4,
+			wantLiveCalls: 1,
+			wantReplicas:  3,
+			wantEvent:     "Warning ScaleDownWaiting Keeping 3 MySQL pods instead of 2: primary test-cluster-mysql-0 is read-only",
+		},
+		"settled primary not answering keeps the current size": {
+			objects: func(cr *apiv1.PerconaServerMySQL) []client.Object {
+				return append(pods(cr, 0, 1, 2), stsWith(cr, 3, 3))
+			},
+			scripts: func(cr *apiv1.PerconaServerMySQL) []fakeClientScript {
+				return keptPrimary(cr, 0)
+			},
+			seed: settled(0, 2, time.Hour),
+			live: func(cr *apiv1.PerconaServerMySQL) *liveCheck {
+				return &liveCheck{pod: mysql.PodName(cr, 0), err: errors.New("container not found")}
+			},
+			wantExecs:     4,
+			wantLiveCalls: 1,
+			wantReplicas:  3,
+			wantEvent:     "Warning ScaleDownWaiting Keeping 3 MySQL pods instead of 2: check primary test-cluster-mysql-0",
+		},
+		"missing operator password keeps the current size": {
+			objects: func(cr *apiv1.PerconaServerMySQL) []client.Object {
+				return append(pods(cr, 0, 1, 2), stsWith(cr, 3, 3))
+			},
+			scripts: func(cr *apiv1.PerconaServerMySQL) []fakeClientScript {
+				return keptPrimary(cr, 0)
+			},
+			seed:         settled(0, 2, time.Hour),
+			noSecret:     true,
+			wantExecs:    4,
+			wantReplicas: 3,
+			wantEvent:    "Warning ScaleDownWaiting Keeping 3 MySQL pods instead of 2: get operator password",
+			wantPending:  "test-cluster-mysql-0",
+		},
+		"only a removed replica caught up keeps the current size": {
+			objects: func(cr *apiv1.PerconaServerMySQL) []client.Object {
+				return append(pods(cr, 0, 1, 2), stsWith(cr, 3, 3))
+			},
+			scripts: func(cr *apiv1.PerconaServerMySQL) []fakeClientScript {
+				return clusterWith(cr, 0, map[int]int64{1: 900})
+			},
+			seed:         settled(0, 2, time.Hour),
+			wantExecs:    4,
+			wantReplicas: 3,
+			wantEvent:    "Warning ScaleDownWaiting Keeping 3 MySQL pods instead of 2: only test-cluster-mysql-2, which the scale-down removes, is caught up with the primary; test-cluster-mysql-1: replication lag 900s exceeds 2m0s",
+		},
+		"every replica lagging does not hold the scale-down": {
+			objects: func(cr *apiv1.PerconaServerMySQL) []client.Object {
+				return append(pods(cr, 0, 1, 2), stsWith(cr, 3, 3))
+			},
+			scripts: func(cr *apiv1.PerconaServerMySQL) []fakeClientScript {
+				return clusterWith(cr, 0, map[int]int64{1: 900, 2: 900})
+			},
+			wantExecs:    4,
+			wantReplicas: 3,
+			wantPending:  "test-cluster-mysql-0",
+		},
+		"not scaling down drops a pending check": {
+			objects: func(cr *apiv1.PerconaServerMySQL) []client.Object {
+				return append(pods(cr, 0, 1), stsWith(cr, 2, 2))
+			},
+			seed:         settled(0, 2, time.Hour),
 			wantReplicas: 2,
 		},
 		"pods to keep missing keeps the current size": {
@@ -246,6 +417,7 @@ func TestSafeMySQLReplicas(t *testing.T) {
 			objects: func(cr *apiv1.PerconaServerMySQL) []client.Object {
 				return append(pods(cr, 1, 2), unreadyPod(cr, 0), stsWith(cr, 3, 3))
 			},
+			seed:         settled(0, 2, time.Hour),
 			wantReplicas: 3,
 			wantEvent:    "Warning ScaleDownWaiting Keeping 3 MySQL pods instead of 2: pod test-cluster-mysql-0 is not ready",
 		},
@@ -254,10 +426,13 @@ func TestSafeMySQLReplicas(t *testing.T) {
 				return append(pods(cr, 0, 1), unreadyPod(cr, 2), stsWith(cr, 3, 3))
 			},
 			scripts: func(cr *apiv1.PerconaServerMySQL) []fakeClientScript {
-				return []fakeClientScript{allInstancesScript, masterScript(cr, mysql.PodName(cr, 0))}
+				return keptPrimary(cr, 0)
 			},
-			wantExecs:    2,
-			wantReplicas: 2,
+			seed:          settled(0, 2, time.Hour),
+			live:          writable(0),
+			wantExecs:     4,
+			wantLiveCalls: 1,
+			wantReplicas:  2,
 		},
 		"primary unknown keeps the current size": {
 			objects: func(cr *apiv1.PerconaServerMySQL) []client.Object {
@@ -330,10 +505,13 @@ func TestSafeMySQLReplicas(t *testing.T) {
 				return append(pods(cr, 0, 1, 2), stsWith(cr, 2, 3))
 			},
 			scripts: func(cr *apiv1.PerconaServerMySQL) []fakeClientScript {
-				return []fakeClientScript{allInstancesScript, masterScript(cr, mysql.PodName(cr, 1))}
+				return keptPrimary(cr, 1)
 			},
-			wantExecs:    2,
-			wantReplicas: 2,
+			seed:          settled(1, 2, time.Hour),
+			live:          writable(1),
+			wantExecs:     4,
+			wantLiveCalls: 1,
+			wantReplicas:  2,
 		},
 		"kept pod missing while a removed pod runs keeps the current size": {
 			objects: func(cr *apiv1.PerconaServerMySQL) []client.Object {
@@ -375,32 +553,96 @@ func TestSafeMySQLReplicas(t *testing.T) {
 					masterScript(cr, target),
 				}
 			},
+			seed:         settled(2, 2, time.Hour),
 			wantExecs:    11,
-			wantReplicas: 2,
+			wantReplicas: 3,
+		},
+		"switchover goes on through a short split topology": {
+			objects: func(cr *apiv1.PerconaServerMySQL) []client.Object {
+				return append(pods(cr, 0, 1, 2), stsWith(cr, 3, 3))
+			},
+			scripts: func(cr *apiv1.PerconaServerMySQL) []fakeClientScript {
+				primary, target := mysql.PodName(cr, 2), mysql.PodName(cr, 0)
+				split, _ := json.Marshal([]*orchestrator.Instance{
+					{Alias: primary, ClusterName: primary, IsLastCheckValid: true},
+					{Alias: target, ClusterName: target, IsLastCheckValid: true},
+				})
+				return []fakeClientScript{
+					allInstancesScript,
+					masterScript(cr, primary),
+					raftLeaderScript,
+					allInstancesScript,
+					fitClusterScript(cr, target),
+					masterScript(cr, primary),
+					{
+						cmd: orcURL(fmt.Sprintf("api/begin-downtime/%s/%d/%s/%s/240s",
+							primary, mysql.DefaultPort, orchestrator.DowntimeOwner, orchestrator.DowntimeReasonSwitchover)),
+						stdout: downtimeResp,
+					},
+					{
+						cmd:    orcURL(fmt.Sprintf("api/graceful-master-takeover-auto/%s/%s/%d", cr.ClusterHint(), target, mysql.DefaultPort)),
+						stdout: masterScript(cr, target).stdout,
+					},
+					{cmd: orcURL(fmt.Sprintf("api/end-downtime/%s/%d", primary, mysql.DefaultPort)), stdout: downtimeResp},
+					allInstancesScriptWith(split),
+					allInstancesScript,
+					masterScript(cr, target),
+				}
+			},
+			seed:         settled(2, 2, time.Hour),
+			wantExecs:    12,
+			wantReplicas: 3,
 		},
 	}
 
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
 			cr := newCR()
-			cli := fake.NewClientBuilder().WithScheme(s).WithObjects(tc.objects(cr)...).WithStatusSubresource(cr).Build()
+			objs := tc.objects(cr)
+			if !tc.noSecret {
+				objs = append(objs, &corev1.Secret{
+					Name:      cr.InternalSecretName(),
+					Namespace: cr.Namespace,
+					Data:      map[string][]byte{string(apiv1.UserOperator): []byte("test")},
+				})
+			}
+			cli := fake.NewClientBuilder().WithScheme(s).WithObjects(objs...).WithStatusSubresource(cr).Build()
 			fc := &fakeClient{disableCheck: tc.scripts == nil}
 			recorder := record.NewFakeRecorder(10)
 			if tc.scripts != nil {
 				fc.scripts = tc.scripts(cr)
 			}
+			lc := &liveCheckCmd{fakeClient: fc, cr: cr}
+			if tc.live != nil {
+				lc.answer = tc.live(cr)
+			}
 			r := &PerconaServerMySQLReconciler{
 				Client:        cli,
 				Scheme:        s,
-				ClientCmd:     fc,
+				ClientCmd:     lc,
 				ServerVersion: &platform.ServerVersion{Platform: platform.Kubernetes},
 				Recorder:      recorder,
+			}
+			if tc.seed != nil {
+				r.scaleDownChecks.Store(client.ObjectKeyFromObject(cr), *tc.seed(cr))
 			}
 
 			replicas, err := r.safeMySQLReplicas(t.Context(), cr, mysql.Name(cr))
 			require.NoError(t, err)
 			assert.Equal(t, tc.wantReplicas, replicas)
 			assert.Equal(t, tc.wantExecs, fc.execCount)
+			assert.Equal(t, tc.wantLiveCalls, lc.calls)
+
+			pending, ok := r.scaleDownChecks.Load(client.ObjectKeyFromObject(cr))
+			if tc.wantPending == "" {
+				assert.False(t, ok, pending)
+			} else {
+				require.True(t, ok)
+				check, isCheck := pending.(scaleDownCheck)
+				require.True(t, isCheck)
+				assert.Equal(t, tc.wantPending, check.primary)
+				assert.Equal(t, cr.MySQLSpec().Size, check.size)
+			}
 
 			var events []string
 			for len(recorder.Events) > 0 {
@@ -609,6 +851,102 @@ func TestReconcileDatabaseScaleDown(t *testing.T) {
 				events = append(events, <-recorder.Events)
 			}
 			assert.Equal(t, tc.wantEvent, strings.Contains(strings.Join(events, "\n"), eventScaleDownWaiting), events)
+		})
+	}
+}
+
+type liveCheck struct {
+	pod    string
+	stdout string
+	err    error
+}
+
+type liveCheckCmd struct {
+	*fakeClient
+	cr     *apiv1.PerconaServerMySQL
+	answer *liveCheck
+	calls  int
+}
+
+func (c *liveCheckCmd) Exec(ctx context.Context, pod *corev1.Pod, container string, command []string, stdin io.Reader, stdout, stderr io.Writer, tty bool) error {
+	if len(command) == 0 || command[0] != "mysql" {
+		return c.fakeClient.Exec(ctx, pod, container, command, stdin, stdout, stderr, tty)
+	}
+	c.calls++
+	if c.answer == nil {
+		return errors.Errorf("unexpected query on %s", pod.Name)
+	}
+	if pod.Name != c.answer.pod || !slices.Contains(command, mysql.PodFQDN(c.cr, pod)) {
+		return errors.Errorf("query on %s, want %s: %v", pod.Name, c.answer.pod, command)
+	}
+	if _, err := io.WriteString(stdout, c.answer.stdout); err != nil {
+		return err
+	}
+	return c.answer.err
+}
+
+func TestCaughtUpReplicaKept(t *testing.T) {
+	lagging := func(alias string, lag int64) *orchestrator.Instance {
+		i := fitReplica(alias)
+		i.ReplicationLagSeconds = sql.NullInt64{Int64: lag, Valid: true}
+		return i
+	}
+	stopped := func(alias string) *orchestrator.Instance {
+		i := fitReplica(alias)
+		i.ReplicationSQLThreadRunning = false
+		return i
+	}
+
+	tests := map[string]struct {
+		instances  []*orchestrator.Instance
+		size       int32
+		wantErrMsg string
+	}{
+		"kept replica caught up": {
+			instances: []*orchestrator.Instance{fitReplica("c-mysql-0"), fitReplica("c-mysql-1"), fitReplica("c-mysql-2")},
+			size:      2,
+		},
+		"one kept replica caught up is enough": {
+			instances: []*orchestrator.Instance{fitReplica("c-mysql-0"), lagging("c-mysql-1", 900), fitReplica("c-mysql-2"), fitReplica("c-mysql-3")},
+			size:      3,
+		},
+		"every replica lagging": {
+			instances: []*orchestrator.Instance{fitReplica("c-mysql-0"), lagging("c-mysql-1", 900), stopped("c-mysql-2")},
+			size:      2,
+		},
+		"no replica besides the primary": {
+			instances: []*orchestrator.Instance{fitReplica("c-mysql-0")},
+			size:      2,
+		},
+		"only a removed replica caught up": {
+			instances:  []*orchestrator.Instance{fitReplica("c-mysql-0"), lagging("c-mysql-1", 900), fitReplica("c-mysql-2")},
+			size:       2,
+			wantErrMsg: "only c-mysql-2, which the scale-down removes, is caught up with the primary; c-mysql-1: replication lag 900s exceeds 2m0s",
+		},
+		"every kept replica unfit for a different reason": {
+			instances:  []*orchestrator.Instance{fitReplica("c-mysql-0"), stopped("c-mysql-2"), lagging("c-mysql-1", 900), fitReplica("c-mysql-4"), fitReplica("c-mysql-3")},
+			size:       3,
+			wantErrMsg: "only c-mysql-3, c-mysql-4, which the scale-down removes, is caught up with the primary; c-mysql-1: replication lag 900s exceeds 2m0s; c-mysql-2: replication is not running",
+		},
+		"kept replicas unknown to orchestrator": {
+			instances:  []*orchestrator.Instance{fitReplica("c-mysql-0"), fitReplica("c-mysql-2")},
+			size:       2,
+			wantErrMsg: "only c-mysql-2, which the scale-down removes, is caught up with the primary; orchestrator knows no replica the scale-down keeps",
+		},
+		"instances of another statefulset are ignored": {
+			instances: []*orchestrator.Instance{fitReplica("c-mysql-0"), lagging("c-mysql-1", 900), fitReplica("other-mysql-0")},
+			size:      2,
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			err := caughtUpReplicaKept(tc.instances, "c-mysql", tc.size, "c-mysql-0", 2*time.Minute)
+			if tc.wantErrMsg == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.EqualError(t, err, tc.wantErrMsg)
 		})
 	}
 }

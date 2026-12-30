@@ -327,6 +327,9 @@ func (r *PerconaServerMySQLReconciler) switchOverAndWait(
 		return errors.Is(err, errPrimaryNotChanged)
 	}, func() error {
 		primHost, err := r.getPrimaryHost(ctx, cr)
+		if errors.Is(err, orchestrator.ErrSplitTopology) {
+			return errPrimaryNotChanged
+		}
 		if err != nil {
 			return err
 		}
