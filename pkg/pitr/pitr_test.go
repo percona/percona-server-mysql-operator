@@ -980,6 +980,10 @@ func TestJobName(t *testing.T) {
 		"name with numbers": {restoreName: "restore-123", expected: "pitr-restore-restore-123"},
 		"single word name":  {restoreName: "restore", expected: "pitr-restore-restore"},
 		"name with dots":    {restoreName: "restore.v1", expected: "pitr-restore-restore.v1"},
+		"long name": {
+			restoreName: "restore-cron-ps-cluster1-s3-us-west-20261230000000-372f8",
+			expected:    "pitr-restore-restore-cron-ps-cluster1-s3-us-west-20261-796752e0",
+		},
 	}
 
 	for name, tt := range tests {

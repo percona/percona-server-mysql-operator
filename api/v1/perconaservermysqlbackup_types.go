@@ -26,6 +26,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/validation"
 
 	"github.com/percona/percona-server-mysql-operator/pkg/config"
 	"github.com/percona/percona-server-mysql-operator/pkg/naming"
@@ -360,7 +361,7 @@ func init() {
 
 // Labels returns a standardized set of labels for the PerconaServerMySQLBackup custom resource.
 func (b *PerconaServerMySQLBackup) Labels(name, component string) map[string]string {
-	return naming.Labels(name, b.Name, "percona-server-backup", component)
+	return naming.Labels(name, naming.TruncateNameWithHash(b.Name, validation.LabelValueMaxLength, "-"), "percona-server-backup", component)
 }
 
 // Hash returns FNV hash of the PerconaServerMySQLBackup UID

@@ -1060,7 +1060,7 @@ func TestReconcileDeadlineReleasesLease(t *testing.T) {
 			objects := []client.Object{backup, cluster, lease}
 			var job *batchv1.Job
 			if tt.initialState == apiv1.BackupSuspended {
-				jobName := xtrabackup.JobNamespacedName(backup)
+				jobName := xtrabackup.JobNamespacedName(cluster, backup)
 				job = &batchv1.Job{
 					Name: jobName.Name, Namespace: jobName.Namespace,
 					Spec: batchv1.JobSpec{Suspend: new(true)},
@@ -1119,7 +1119,7 @@ func TestBackupStateFollowsJobSuspension(t *testing.T) {
 	cluster.Spec.MySQL.ClusterType = apiv1.ClusterTypeGR
 	cluster.Spec.Backup.Enabled = true
 
-	jobName := xtrabackup.JobNamespacedName(backup)
+	jobName := xtrabackup.JobNamespacedName(cluster, backup)
 	job := &batchv1.Job{
 		Name: jobName.Name, Namespace: jobName.Namespace,
 		Status: batchv1.JobStatus{Active: 1},
@@ -1162,6 +1162,51 @@ func TestBackupStateFollowsJobSuspension(t *testing.T) {
 	assert.False(t, *actualJob.Spec.Suspend)
 }
 
+func TestLongBackupNamesDoNotShareJob(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, apiv1.AddToScheme(scheme))
+
+	const namespace = "test-ns"
+	prefix := strings.Repeat("a", 60)
+	finished, err := readDefaultCRBackup(prefix+"-1", namespace)
+	require.NoError(t, err)
+	finished.Status.State = apiv1.BackupSucceeded
+	backup, err := readDefaultCRBackup(prefix+"-2", namespace)
+	require.NoError(t, err)
+	backup.Status.State = apiv1.BackupStarting
+
+	cluster, err := readDefaultCR(backup.Spec.ClusterName, namespace)
+	require.NoError(t, err)
+	cluster.Spec.Backup.Enabled = true
+
+	jobName := xtrabackup.JobNamespacedName(cluster, finished)
+	job := &batchv1.Job{
+		Name: jobName.Name, Namespace: jobName.Namespace,
+		Status: batchv1.JobStatus{Conditions: []batchv1.JobCondition{{
+			Type:   batchv1.JobComplete,
+			Status: corev1.ConditionTrue,
+		}}},
+	}
+
+	cl := fake.NewClientBuilder().WithScheme(scheme).
+		WithObjects(finished, backup, cluster, job).
+		WithStatusSubresource(finished, backup, cluster, job).
+		Build()
+	r := PerconaServerMySQLBackupReconciler{
+		Client:        cl,
+		Scheme:        scheme,
+		ServerVersion: &platform.ServerVersion{Platform: platform.Kubernetes},
+	}
+
+	_, err = r.Reconcile(t.Context(), reconcile.Request{NamespacedName: client.ObjectKeyFromObject(backup)})
+	require.NoError(t, err)
+
+	actual := new(apiv1.PerconaServerMySQLBackup)
+	require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(backup), actual))
+	assert.Equal(t, apiv1.BackupStarting, actual.Status.State)
+}
+
 func TestRunningBackupDoesNotAcquireLease(t *testing.T) {
 	scheme := runtime.NewScheme()
 	require.NoError(t, clientgoscheme.AddToScheme(scheme))
@@ -1179,7 +1224,7 @@ func TestRunningBackupDoesNotAcquireLease(t *testing.T) {
 	cluster.Spec.MySQL.ClusterType = apiv1.ClusterTypeGR
 	cluster.Spec.Backup.Enabled = true
 
-	jobName := xtrabackup.JobNamespacedName(backup)
+	jobName := xtrabackup.JobNamespacedName(cluster, backup)
 	job := &batchv1.Job{
 		Name: jobName.Name, Namespace: jobName.Namespace,
 		Status: batchv1.JobStatus{Conditions: []batchv1.JobCondition{{

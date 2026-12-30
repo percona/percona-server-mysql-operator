@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/utils/ptr"
 
 	apiv1 "github.com/percona/percona-server-mysql-operator/api/v1"
@@ -643,6 +644,56 @@ func TestRestoreJob(t *testing.T) {
 				Value: "/etc/mysql/vault-keyring-secret/keyring_vault.cnf",
 			},
 		}, getEnv())
+	})
+}
+
+func TestJobNames(t *testing.T) {
+	jobNames := func(crVersion, name string) map[string]string {
+		cluster := &apiv1.PerconaServerMySQL{Spec: apiv1.PerconaServerMySQLSpec{CRVersion: crVersion}}
+		backup := &apiv1.PerconaServerMySQLBackup{Name: name, Spec: apiv1.PerconaServerMySQLBackupSpec{StorageName: "s3-us-west"}}
+		restore := &apiv1.PerconaServerMySQLRestore{Name: name}
+		return map[string]string{
+			"backup":  JobName(cluster, backup),
+			"delete":  DeleteJobName(backup),
+			"restore": RestoreJobName(cluster, restore),
+			"prepare": PrepareJobName(restore),
+		}
+	}
+
+	t.Run("short names are kept", func(t *testing.T) {
+		for _, crVersion := range []string{"1.3.0", "1.4.0"} {
+			assert.Equal(t, map[string]string{
+				"backup":  "xb-backup1-s3-us-west",
+				"delete":  "xb-delete-backup1",
+				"restore": "xb-restore-backup1",
+				"prepare": "prepare-backup1",
+			}, jobNames(crVersion, "backup1"))
+		}
+	})
+
+	t.Run("long names are valid and stay different", func(t *testing.T) {
+		seen := make(map[string]string)
+		for _, name := range []string{
+			// Two schedules of one cluster that started a backup in the same second.
+			"cron-ps-cluster1-prod-s3-us-west-daily-20261230000000-37218",
+			"cron-ps-cluster1-prod-s3-us-west-daily-20261230000000-81904",
+			strings.Repeat("a", 70) + "-1",
+			strings.Repeat("a", 70) + "-2",
+			strings.Repeat("a.", 40) + "b",
+		} {
+			for job, jobName := range jobNames("1.4.0", name) {
+				assert.Empty(t, validation.IsDNS1123Subdomain(jobName), "%s job of %s", job, name)
+				assert.Empty(t, validation.IsValidLabelValue(jobName), "%s job of %s", job, name)
+				assert.Empty(t, seen[jobName], "%s job of %s", job, name)
+				seen[jobName] = name
+			}
+		}
+	})
+
+	t.Run("older clusters keep the names of backup and restore jobs", func(t *testing.T) {
+		names := jobNames("1.3.0", "cron-ps-cluster1-prod-s3-us-west-daily-20261230000000-37218")
+		assert.Equal(t, "xb-cron-ps-cluster1-prod-s3-us-west-daily-20261230000000-37218", names["backup"])
+		assert.Equal(t, "xb-restore-cron-ps-cluster1-prod-s3-us-west-daily-2026123000000", names["restore"])
 	})
 }
 

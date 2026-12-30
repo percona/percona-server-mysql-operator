@@ -1,6 +1,7 @@
 package v1
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -8,6 +9,8 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	"github.com/percona/percona-server-mysql-operator/pkg/naming"
 )
 
 func TestPerconaServerMySQLBackup_GetSourceRole(t *testing.T) {
@@ -886,4 +889,18 @@ func TestPerconaServerMySQLBackup_IsCompressed(t *testing.T) {
 			assert.Equal(t, tt.expected, status.Compressed)
 		})
 	}
+}
+
+func TestLongNameLabels(t *testing.T) {
+	name := strings.Repeat("a", 70)
+	instance := strings.Repeat("a", 54) + "-0f5c6c4e"
+
+	backup := &PerconaServerMySQLBackup{Name: name}
+	restore := &PerconaServerMySQLRestore{Name: name}
+	assert.Equal(t, instance, backup.Labels("xtrabackup", "backup")[naming.LabelInstance])
+	assert.Equal(t, instance, restore.Labels("xtrabackup", "restore")[naming.LabelInstance])
+
+	backup.Name, restore.Name = "backup1", "restore1"
+	assert.Equal(t, "backup1", backup.Labels("xtrabackup", "backup")[naming.LabelInstance])
+	assert.Equal(t, "restore1", restore.Labels("xtrabackup", "restore")[naming.LabelInstance])
 }

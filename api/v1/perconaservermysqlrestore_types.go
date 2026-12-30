@@ -18,6 +18,7 @@ package v1
 
 import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/validation"
 
 	"github.com/percona/percona-server-mysql-operator/pkg/naming"
 )
@@ -132,5 +133,5 @@ func init() {
 
 // Labels returns a standardized set of labels for the PerconaServerMySQLRestore custom resource.
 func (r *PerconaServerMySQLRestore) Labels(name, component string) map[string]string {
-	return naming.Labels(name, r.Name, "percona-server-restore", component)
+	return naming.Labels(name, naming.TruncateNameWithHash(r.Name, validation.LabelValueMaxLength, "-"), "percona-server-restore", component)
 }
