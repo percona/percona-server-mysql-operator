@@ -266,7 +266,7 @@ create_default_cnf() {
 	# group_replication_* keys are unknown during "mysqld --initialize" and
 	# would make initialization fail. Rewrite them to loose_ so mysqld
 	# silently ignores them when the plugin is absent.
-	sed -i -E 's/^([[:space:]]*)group_replication_/\1loose_group_replication_/' $CFG
+	sed -i -E 's/^([[:space:]]*)group[-_]replication[-_]/\1loose_group_replication_/' $CFG
 }
 
 load_group_replication_plugin() {

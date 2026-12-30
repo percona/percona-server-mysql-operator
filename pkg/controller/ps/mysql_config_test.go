@@ -301,6 +301,29 @@ func TestReconcileMySQLConfig(t *testing.T) {
 			expectedConfig:    `{"max_connections":"200","sql_mode":"STRICT_TRANS_TABLES"}`,
 		},
 		{
+			// my.cnf takes either spelling, SET GLOBAL only underscores.
+			desc:              "options written with dashes are applied",
+			state:             apiv1.StateReady,
+			currentConfig:     "[mysqld]\nmax-connections=300\nloose-sql-mode=STRICT_TRANS_TABLES\n",
+			lastAppliedConfig: `{"max-connections":"200"}`,
+			expectedStmts: []string{
+				"SET GLOBAL max_connections=300",
+				"SET GLOBAL sql_mode='STRICT_TRANS_TABLES'",
+			},
+			expectedConfig: `{"loose-sql-mode":"STRICT_TRANS_TABLES","max-connections":"300"}`,
+		},
+		{
+			// The user's value replaces the generated one, in any spelling, and
+			// neither counts as removed: that would restart mysql.
+			desc:              "dashed option overrides the generated one without a restart",
+			state:             apiv1.StateReady,
+			currentConfig:     "[mysqld]\nmax-connections=300\n",
+			autoConfig:        "\nmax_connections=85",
+			lastAppliedConfig: `{"max-connections":"200","max_connections":"85"}`,
+			expectedStmts:     []string{"SET GLOBAL max_connections=300"},
+			expectedConfig:    `{"max-connections":"300"}`,
+		},
+		{
 			// Only the key whose value moved may be applied - not re-applying
 			// untouched keys is the whole point of the last-applied annotation.
 			desc:              "only changed keys are applied",
