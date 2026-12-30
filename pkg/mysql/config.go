@@ -77,9 +77,10 @@ func IsLooseVariable(key string) bool {
 	return loosePrefix.MatchString(key)
 }
 
-// CanonicalVariableName strips the loose prefix.
+// CanonicalVariableName strips the loose prefix and spells the name with
+// underscores: my.cnf takes max-connections too, SET GLOBAL does not.
 func CanonicalVariableName(key string) string {
-	return loosePrefix.ReplaceAllString(key, "")
+	return config.UnderscoreName(loosePrefix.ReplaceAllString(key, ""))
 }
 
 // GetAutoTuneParams derives innodb_buffer_pool_size, innodb_buffer_pool_chunk_size
@@ -110,7 +111,7 @@ func GetAutoTuneParams(cr *apiv1.PerconaServerMySQL, q *resource.Quantity) (stri
 		poolSize += (instances * chunkSize) - poolSize%(instances*chunkSize)
 	}
 
-	conf := cr.Spec.MySQL.Configuration
+	conf := config.UnderscoreName(cr.Spec.MySQL.Configuration)
 	if !strings.Contains(conf, "innodb_buffer_pool_size") {
 		poolSizeVal := strconv.FormatInt(poolSize, 10)
 		autotuneParams += "\ninnodb_buffer_pool_size=" + poolSizeVal
@@ -408,35 +409,38 @@ func GetConfig(
 		return config.EmptySection, nil
 	}
 
-	for i, part := range parts {
-		parts[i] = withMySQLdSection(part)
-	}
-
-	merged := strings.Join(parts, "\n")
-	section, err := config.ParseSection(io.NopCloser(strings.NewReader(merged)), "mysqld")
+	merged, err := config.NewSection(config.NewSectionOpts{SectionName: "mysqld"})
 	if err != nil {
-		return config.EmptySection, errors.Wrap(err, "parse config section")
+		return config.EmptySection, errors.Wrap(err, "create config section")
 	}
 
-	dropAliasedKeys(section)
+	for _, part := range parts {
+		section, err := config.ParseSection(io.NopCloser(strings.NewReader(withMySQLdSection(part))), "mysqld")
+		if err != nil {
+			return config.EmptySection, errors.Wrap(err, "parse config section")
+		}
 
-	result := config.Section{Section: *section}
-	return result, nil
+		for _, k := range section.Keys() {
+			if err := overrideKey(&merged.Section, k); err != nil {
+				return config.EmptySection, errors.Wrapf(err, "merge key %s", k.Name())
+			}
+		}
+	}
+
+	return *merged, nil
 }
 
-// dropAliasedKeys keeps the last key per canonical variable name. Parts are
-// merged user configuration last, so the surviving key is the user's.
-func dropAliasedKeys(section *ini.Section) {
-	lastByCanonical := make(map[string]string, len(section.Keys()))
+// overrideKey sets key in section in place of every key with the same canonical
+// variable name. Parts are merged user configuration last, so the surviving key
+// is the user's.
+func overrideKey(section *ini.Section, key *ini.Key) error {
 	for _, k := range section.Keys() {
-		lastByCanonical[CanonicalVariableName(k.Name())] = k.Name()
-	}
-
-	for _, k := range section.Keys() {
-		if lastByCanonical[CanonicalVariableName(k.Name())] != k.Name() {
+		if CanonicalVariableName(k.Name()) == CanonicalVariableName(key.Name()) {
 			section.DeleteKey(k.Name())
 		}
 	}
+	_, err := section.NewKey(key.Name(), key.Value())
+	return err
 }
 
 func withMySQLdSection(part string) string {

@@ -171,6 +171,19 @@ func TestGetConfig(t *testing.T) {
 			want:       map[string]string{"loose_max_connections": "100"},
 		},
 		{
+			desc:       "a dashed key in the configmap overrides the auto-config key",
+			autoConfig: new("\nmax_connections=85"),
+			configMap:  new("[mysqld]\nmax-connections=100\n"),
+			want:       map[string]string{"max-connections": "100"},
+		},
+		{
+			desc:       "the secret overrides the configmap in another spelling",
+			autoConfig: new("\nmax_connections=85"),
+			configMap:  new("[mysqld]\nmax-connections=300\n"),
+			secret:     new("[mysqld]\nmax_connections=500\n"),
+			want:       map[string]string{"max_connections": "500"},
+		},
+		{
 			desc:       "the secret overrides a loose key set by the auto-config",
 			autoConfig: new("\nloose_group_replication_member_expel_timeout=5"),
 			secret:     new("[mysqld]\ngroup_replication_member_expel_timeout=99\n"),
@@ -1019,6 +1032,11 @@ func TestGetAutoTuneParams(t *testing.T) {
 			configuration: "[mysqld]\ninnodb_buffer_pool_size=1G\n",
 			memory:        "1Gi",
 			want:          "\nmax_connections=85",
+		},
+		"user-set params written with dashes are kept as well": {
+			configuration: "[mysqld]\ninnodb-buffer-pool-size=1G\nmax-connections=1000\n",
+			memory:        "1Gi",
+			want:          "",
 		},
 		"user-set chunk size keeps the calculated pool size": {
 			configuration: "[mysqld]\ninnodb_buffer_pool_chunk_size=64M\n",

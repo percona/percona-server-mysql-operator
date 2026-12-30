@@ -129,6 +129,16 @@ func TestChanged(t *testing.T) {
 			b:    mysqldSection(t, "[mysqld]\nskip-name-resolve=off\n"),
 			want: []string{"skip-name-resolve"},
 		},
+		"compares a key with its other spelling": {
+			a:    mysqldSection(t, "[mysqld]\nkey-one=new\nkey-two=2\n"),
+			b:    mysqldSection(t, "[mysqld]\nkey_one=old\nkey_two=2\n"),
+			want: []string{"key-one"},
+		},
+		"prefers the same spelling when b has both": {
+			a:    mysqldSection(t, "[mysqld]\nkey-one=1\n"),
+			b:    mysqldSection(t, "[mysqld]\nkey_one=2\nkey-one=1\n"),
+			want: []string{},
+		},
 		"returns empty when a has no keys": {
 			a:    emptySection(t),
 			b:    mysqldSection(t, "[mysqld]\nkey_one=1\n"),
@@ -168,6 +178,11 @@ func TestSubtract(t *testing.T) {
 			a:    mysqldSection(t, "[mysqld]\nkey_one=1\n"),
 			b:    mysqldSection(t, "[mysqld]\nkey_one=1\nkey_two=2\n"),
 			want: []string{},
+		},
+		"skips a key that b spells with dashes": {
+			a:    mysqldSection(t, "[mysqld]\nkey_one=1\nkey_two=2\n"),
+			b:    mysqldSection(t, "[mysqld]\nkey-one=1\n"),
+			want: []string{"key_two"},
 		},
 		"returns boolean keys": {
 			a:    mysqldSection(t, "[mysqld]\nskip-name-resolve\n"),
@@ -214,6 +229,16 @@ func TestGetKeyValue(t *testing.T) {
 			input:     "[mysqld]\nmy_option=direct\nloose_my_option=loose\n",
 			option:    "my_option",
 			wantValue: "direct",
+		},
+		"returns value for a key written with dashes": {
+			input:     "[mysqld]\nreplica-parallel-workers=16\n",
+			option:    "replica_parallel_workers",
+			wantValue: "16",
+		},
+		"returns value for a loose- key written with dashes": {
+			input:     "[mysqld]\nloose-group-replication-single-primary-mode=OFF\n",
+			option:    "group_replication_single_primary_mode",
+			wantValue: "OFF",
 		},
 		"returns empty string when key not found": {
 			input:     "[mysqld]\nother_key=val\n",

@@ -3,6 +3,7 @@ package config
 import (
 	"encoding/json"
 	"io"
+	"strings"
 
 	"github.com/go-ini/ini"
 	"github.com/pkg/errors"
@@ -88,11 +89,10 @@ func ParseSection(myCnfFile io.ReadCloser, sectionName string) (*ini.Section, er
 func (a *Section) Changed(b Section) []string {
 	result := []string{}
 	for _, k := range a.Keys() {
-		if !b.HasKey(k.Name()) {
+		bk := findKey(&b.Section, k.Name())
+		if bk == nil {
 			continue
 		}
-
-		bk, _ := b.GetKey(k.Name()) // key not exists is the only error returned, but we already check it first
 		if k.Value() != bk.Value() {
 			result = append(result, k.Name())
 		}
@@ -104,30 +104,41 @@ func (a *Section) Changed(b Section) []string {
 func (a *Section) Subtract(b Section) []string {
 	result := []string{}
 	for _, k := range a.Keys() {
-		if !b.HasKey(k.Name()) {
+		if findKey(&b.Section, k.Name()) == nil {
 			result = append(result, k.Name())
 		}
 	}
 	return result
 }
 
+// UnderscoreName spells an option name with underscores. To mysqld
+// max-connections and max_connections are the same option.
+func UnderscoreName(name string) string {
+	return strings.ReplaceAll(name, "-", "_")
+}
+
+// findKey returns the key with the given name, or the one that only differs in
+// dashes and underscores, or nil.
+func findKey(section *ini.Section, name string) *ini.Key {
+	if key, err := section.GetKey(name); err == nil {
+		return key
+	}
+	for _, key := range section.Keys() {
+		if UnderscoreName(key.Name()) == UnderscoreName(name) {
+			return key
+		}
+	}
+	return nil
+}
+
 // GetKeyValue retrieves the string value of the given option from an ini section.
 func GetKeyValue(myCnf *ini.Section, option string) (string, error) {
-	var key *ini.Key
-	var err error
-
-	if myCnf.HasKey(option) {
-		key, err = myCnf.GetKey(option)
-	} else if myCnf.HasKey("loose_" + option) {
-		key, err = myCnf.GetKey("loose_" + option)
+	key := findKey(myCnf, option)
+	if key == nil {
+		key = findKey(myCnf, "loose_"+option)
 	}
-	if err != nil {
-		return "", errors.Wrapf(err, "get %s", option)
-	}
-
 	if key == nil {
 		return "", nil
 	}
-
 	return key.Value(), nil
 }
