@@ -18,7 +18,7 @@ require (
 	github.com/go-openapi/swag v0.31.0
 	github.com/go-openapi/validate v1.0.6
 	github.com/go-sql-driver/mysql v1.11.0
-	github.com/gocarina/gocsv v0.0.0-20230616125104-99d496ca653d
+	github.com/gocarina/gocsv v1.0.1
 	github.com/golang/mock v1.6.0
 	github.com/google/go-cmp v0.7.0
 	github.com/google/uuid v1.6.0
