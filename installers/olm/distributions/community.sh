@@ -69,6 +69,10 @@ distribution_package_name() {
 	echo -n "${component_name}"
 }
 
+# Community catalogs build the upgrade graph in semver mode: olm.skipRange only
+# adds a shortcut from every older version and never drops a bundle.
 customize_csv() {
-	:
+	yq eval --inplace \
+		'.metadata.annotations["olm.skipRange"] = env(skip_range)' \
+		"$1"
 }

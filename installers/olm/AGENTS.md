@@ -8,7 +8,7 @@ source of truth and update it with any change here.
 - `generate.sh` renders a bundle (CSV, CRDs, metadata) into
   `bundles/<community|certified>` from the files in `deploy/`;
   `distributions/<type>.sh` holds what differs per bundle type (the images,
-  the package name, the CSV changes).
+  the package name, the CSV changes, `olm.skipRange` or `spec.skips`).
 - `build-bundle.sh` builds and pushes bundle images.
 - `build-catalog.sh` downloads previous bundles from the OperatorHub GitHub
   repositories, builds catalog images and applies the CatalogSource.
@@ -32,8 +32,12 @@ catalog through a **Subscription** and **InstallPlans**.
   namespace for experiments, `make deploy/community DEV_REPOSITORY=<you>`, and
   never point dev targets at `percona`. Keep `CONFIRM_PUSH=1` for interactive
   runs.
+- Community bundles set `olm.skipRange`; certified bundles set `spec.skips`
+  and never `olm.skipRange`. The certified catalog uses replaces mode, where a
+  skipRange without replaces drops every older bundle from the channel.
 - Dev catalogs have the layout of the published catalogs: one `stable` channel
-  with every bundle, and `olm.skipRange` in both bundle types. Add other
+  with every bundle, and the same edges as the bundles (`olm.skipRange` for
+  community, `spec.skips` for certified). Add other
   catalog content behind a variable (such as `CATALOG_PREVIOUS_MINORS`) and
   leave the old content when it is unset.
 - Production certified bundles must resolve every Red Hat digest. Do not make

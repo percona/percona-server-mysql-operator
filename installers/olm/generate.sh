@@ -17,6 +17,7 @@ bundle_directory="bundles/${bundle_name}"
 component_name="percona-server-mysql-operator"
 
 relatedImages="[]"
+skips="[]"
 containerImage=""
 distribution_data="{}"
 
@@ -271,6 +272,7 @@ prepare_distribution() {
 
 	containerImage="$(jq -er '.images.operator' <<<"${distribution_data}")"
 	relatedImages="$(jq -c '.relatedImages // []' <<<"${distribution_data}")"
+	skips="$(jq -c '.skips // []' <<<"${distribution_data}")"
 }
 
 build_examples() {
@@ -367,7 +369,10 @@ render_csv() {
 	timestamp="$("$date" -u +"%Y-%m-%dT%H:%M:%SZ")"
 	export name="${CSV_NAME_OVERRIDE:-${component_name}.v${version}}"
 	export name_certified="${CSV_NAME_OVERRIDE:-${component_name}-certified.v${version}}"
+	# The upgrade edges differ per bundle type, so customize_csv sets them:
+	# olm.skipRange (community) or spec.skips (certified).
 	export skip_range="<${version}"
+	export skips
 	export containerImage
 	export relatedImages
 	export deployment
@@ -389,7 +394,6 @@ render_csv() {
 	  .metadata.annotations["alm-examples"] = strenv(examples) |
 	  .metadata.annotations["alm-examples"] style="literal" |
 	  .metadata.annotations["containerImage"] = env(containerImage) |
-	  .metadata.annotations["olm.skipRange"] = env(skip_range) |
 	  .metadata.annotations["createdAt"] = strenv(timestamp) |
 	  .metadata.name = env(name) |
 	  .spec.install.spec.clusterPermissions = env(clusterRules) |

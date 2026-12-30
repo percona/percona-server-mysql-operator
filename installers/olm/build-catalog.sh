@@ -314,17 +314,21 @@ write_catalog_template() {
 # The semver template always generates a channel per minor version: opm falls
 # back to GenerateMinorChannels when both generate options are false. Published
 # catalogs have one channel, so rebuild the channels as a single channel with
-# the edges the bundles declare: olm.skipRange, which both community and
-# certified bundles use and which covers every older version.
+# the edges the bundles declare: olm.skipRange (community) or spec.skips
+# (certified), both covering every older version.
 single_channel_catalog() {
 	jq -s -c \
-		--arg channel "${BUNDLE_PACKAGE_CHANNEL:-stable}" '
+		--arg channel "${BUNDLE_PACKAGE_CHANNEL:-stable}" \
+		--arg type "$BUNDLE_TYPE" '
 		def ver: capture("v(?<a>[0-9]+)\\.(?<b>[0-9]+)\\.(?<c>[0-9]+)$") | [.a, .b, .c] | map(tonumber);
 		(map(select(.schema == "olm.bundle")) | sort_by(.name | ver)) as $bundles
 		| [range(0; $bundles | length) as $i
 			| {name: $bundles[$i].name}
 			+ (if $i > 0 then {replaces: $bundles[$i - 1].name} else {} end)
-			+ {skipRange: ("<" + ($bundles[$i].name | ver | map(tostring) | join(".")))}
+			+ (if $type == "certified"
+				then (if $i > 1 then {skips: [$bundles[0:$i - 1][].name]} else {} end)
+				else {skipRange: ("<" + ($bundles[$i].name | ver | map(tostring) | join(".")))}
+				end)
 		] as $entries
 		| (map(select(.schema != "olm.channel")
 			| if .schema == "olm.package" then .defaultChannel = $channel else . end)
