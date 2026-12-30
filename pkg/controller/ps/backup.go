@@ -121,6 +121,7 @@ func (r *CronRegistry) createBackupJobFunc(ctx context.Context, cl client.Client
 				ClusterName:             cr.Name,
 				StorageName:             backupJob.StorageName,
 				Type:                    backupJob.Type,
+				SourceRole:              backupJob.SourceRole,
 				StartingDeadlineSeconds: cr.Spec.Backup.StartingDeadlineSeconds,
 			},
 		}
@@ -149,7 +150,9 @@ func (r *PerconaServerMySQLReconciler) reconcileScheduledBackup(ctx context.Cont
 		backups[bcp.Name] = bcp
 
 		sch := r.Crons.getBackupJob(bcp)
-		if ok && sch.Schedule == bcp.Schedule && sch.StorageName == bcp.StorageName {
+		// Compare the whole schedule: the cron func captures it, so any change
+		// (e.g. type or sourceRole) requires re-registering the job.
+		if ok && sch.BackupSchedule == bcp {
 			continue
 		}
 

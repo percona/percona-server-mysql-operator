@@ -1647,6 +1647,11 @@ spec:
                           type: string
                         schedule:
                           type: string
+                        sourceRole:
+                          enum:
+                          - primary
+                          - replica
+                          type: string
                         storageName:
                           type: string
                         type:
@@ -1664,6 +1669,11 @@ spec:
                   serviceAccountName:
                     type: string
                   sourcePod:
+                    type: string
+                  sourceRole:
+                    enum:
+                    - primary
+                    - replica
                     type: string
                   startingDeadlineSeconds:
                     format: int64
