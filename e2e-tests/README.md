@@ -120,6 +120,10 @@ full list of variables is the following one:
 * `IMAGE_ROUTER` - Router, `perconalab/percona-mysql-router:main` by default,
 * `IMAGE_TOOLKIT` - Percona Toolkit, `perconalab/percona-toolkit:main` by default,
 
+`MYSQL_AUTOCONFIG_VERSION` sets `spec.mysql.autoConfig.version` in test CRs. By default it is taken
+from the `IMAGE_MYSQL` tag (`8.4.11-11.1` gives `8.4.11`). For tags without a patch version it is
+`<MYSQL_VERSION>.0`, or `8.0.46` for 8.0 (the lowest version autoconfig supports).
+
 Also, you can set `DEBUG_TESTS` environment variable to `1` for more verbose outout.
 
 ### Using automatic clean-up after testing
