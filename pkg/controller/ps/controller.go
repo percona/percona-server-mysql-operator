@@ -81,6 +81,18 @@ type PerconaServerMySQLReconciler struct {
 	CertWaitPoll    time.Duration
 	CertWaitTimeout time.Duration
 
+	// scaleDownChecks remembers, per cluster, the first reconcile that found
+	// an async scale-down safe. A primary that crashed a moment ago still
+	// looks healthy, so one safe-looking reconcile is not enough. For example,
+	// scaling cluster1 from 3 to 2 with cluster1-mysql-0 as the primary:
+	//
+	//	10:00:00 safe, store ns/cluster1 -> {cluster1-mysql-0, 2, 10:00:00}, keep 3
+	//	10:00:05 safe, stored 5s ago, keep 3
+	//	10:00:10 safe, stored 10s ago, cluster1-mysql-0 answers writable, shrink to 2
+	//
+	// A reconcile that finds another primary or size stores a new entry and
+	// starts the wait again; one that finds the scale-down unsafe deletes it.
+	// It lives in memory: an operator restart only starts the wait again.
 	scaleDownChecks sync.Map
 }
 
