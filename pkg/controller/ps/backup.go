@@ -252,7 +252,8 @@ func generateBackupName(cr *apiv1.PerconaServerMySQL, schedule apiv1.BackupSched
 		return s
 	}
 
-	suffix := strconv.FormatUint(uint64(crc32.ChecksumIEEE([]byte(schedule.Schedule))), 32)[:5]
+	// a small checksum has fewer than 5 characters, for example that of "@every 30m"
+	suffix := truncate(strconv.FormatUint(uint64(crc32.ChecksumIEEE([]byte(schedule.Schedule))), 32), 5)
 
 	if cr.CompareVersion("1.0.0") >= 0 {
 		scheduleJson, err := json.Marshal(schedule)
