@@ -138,7 +138,7 @@ func TestSplitCandidate(t *testing.T) {
 	// exiting 0 would let orchestrator promote a replica nobody prepared
 	t.Run("no replica has started", func(t *testing.T) {
 		_, _, err := chooseCandidate(instances, "mysql-1", "", nil)
-		require.ErrorIs(t, err, errNoStartedReplica)
+		require.ErrorIs(t, err, errNoPromotableReplica)
 	})
 
 	t.Run("a replica with problems holding every GTID is the candidate", func(t *testing.T) {

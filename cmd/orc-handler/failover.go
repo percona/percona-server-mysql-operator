@@ -583,7 +583,7 @@ func pickCandidate(ctx context.Context, c *cluster, orcPod *corev1.Pod, source, 
 		return nil, nil, errors.Wrap(err, "get cluster instances")
 	}
 
-	started := make(map[string]bool)
+	promotable := make(map[string]bool)
 	for _, replica := range orchestrator.ReplicasOf(instances, source) {
 		pod, err := c.pod(ctx, replica.Key.Hostname)
 		if apierrors.IsNotFound(errors.Cause(err)) {
@@ -593,10 +593,10 @@ func pickCandidate(ctx context.Context, c *cluster, orcPod *corev1.Pod, source, 
 			return nil, nil, err
 		}
 
-		started[replica.Key.Hostname] = mysqlStarted(pod)
+		promotable[replica.Key.Hostname] = pod.DeletionTimestamp.IsZero() && mysqlStarted(pod)
 	}
 
-	candidate, others, err := chooseCandidate(instances, source, target, started)
+	candidate, others, err := chooseCandidate(instances, source, target, promotable)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -607,11 +607,11 @@ func pickCandidate(ctx context.Context, c *cluster, orcPod *corev1.Pod, source, 
 	return candidate, others, nil
 }
 
-var errNoStartedReplica = errors.New("no replica of the source has started")
+var errNoPromotableReplica = errors.New("no replica of the source has started and is staying")
 
-// chooseCandidate picks the most up to date replica of source among the started
-// ones and returns the other replicas of source apart from it
-func chooseCandidate(instances []*orchestrator.Instance, source, target string, started map[string]bool) (*orchestrator.InstanceKey, []orchestrator.InstanceKey, error) {
+// chooseCandidate picks the most up to date replica of source among the
+// promotable ones and returns the other replicas of source apart from it
+func chooseCandidate(instances []*orchestrator.Instance, source, target string, promotable map[string]bool) (*orchestrator.InstanceKey, []orchestrator.InstanceKey, error) {
 	replicas := orchestrator.ReplicasOf(instances, source)
 
 	var candidate orchestrator.InstanceKey
@@ -621,12 +621,12 @@ func chooseCandidate(instances []*orchestrator.Instance, source, target string, 
 	case len(replicas) > 0:
 		eligible := make([]*orchestrator.Instance, 0, len(replicas))
 		for _, replica := range replicas {
-			if started[replica.Key.Hostname] {
+			if promotable[replica.Key.Hostname] {
 				eligible = append(eligible, replica)
 			}
 		}
 		if len(eligible) == 0 {
-			return nil, nil, errors.Wrapf(errNoStartedReplica, "%d replica(s) of %s", len(replicas), source)
+			return nil, nil, errors.Wrapf(errNoPromotableReplica, "%d replica(s) of %s", len(replicas), source)
 		}
 
 		best, err := orchestrator.MostUpToDate(eligible)

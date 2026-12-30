@@ -25,6 +25,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	cm "github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1"
@@ -79,6 +80,20 @@ type PerconaServerMySQLReconciler struct {
 
 	CertWaitPoll    time.Duration
 	CertWaitTimeout time.Duration
+
+	// scaleDownChecks remembers, per cluster, the first reconcile that found
+	// an async scale-down safe. A primary that crashed a moment ago still
+	// looks healthy, so one safe-looking reconcile is not enough. For example,
+	// scaling cluster1 from 3 to 2 with cluster1-mysql-0 as the primary:
+	//
+	//	10:00:00 safe, store ns/cluster1 -> {cluster1-mysql-0, 2, 10:00:00}, keep 3
+	//	10:00:05 safe, stored 5s ago, keep 3
+	//	10:00:10 safe, stored 10s ago, cluster1-mysql-0 answers writable, shrink to 2
+	//
+	// A reconcile that finds another primary or size stores a new entry and
+	// starts the wait again; one that finds the scale-down unsafe deletes it.
+	// It lives in memory: an operator restart only starts the wait again.
+	scaleDownChecks sync.Map
 }
 
 //+kubebuilder:rbac:groups="",resources=configmaps;services;secrets,verbs=get;list;watch;create;update;patch;delete
@@ -1411,12 +1426,17 @@ func (r *PerconaServerMySQLReconciler) reconcileMySQLServices(ctx context.Contex
 		return errors.Wrap(err, "reconcile proxy svc")
 	}
 
-	exposer := mysql.Exposer(*cr)
+	served, err := r.withServedMySQLSize(ctx, cr)
+	if err != nil {
+		return errors.Wrap(err, "served MySQL size")
+	}
+
+	exposer := mysql.Exposer(*served)
 	if err := r.reconcileServicePerPod(ctx, cr, &exposer); err != nil {
 		return errors.Wrap(err, "reconcile service per pod")
 	}
 
-	if err := r.reconcileAdvertisedAddresses(ctx, cr); err != nil {
+	if err := r.reconcileAdvertisedAddresses(ctx, served); err != nil {
 		return errors.Wrap(err, "reconcile advertised addresses")
 	}
 
@@ -2134,7 +2154,11 @@ func (r *PerconaServerMySQLReconciler) cleanupOutdatedGRPrimaryService(ctx conte
 
 func (r *PerconaServerMySQLReconciler) cleanupMysql(ctx context.Context, cr *apiv1.PerconaServerMySQL) error {
 	if !cr.Spec.Pause {
-		mysqlExposer := mysql.Exposer(*cr)
+		served, err := r.withServedMySQLSize(ctx, cr)
+		if err != nil {
+			return errors.Wrap(err, "served MySQL size")
+		}
+		mysqlExposer := mysql.Exposer(*served)
 		if err := r.cleanupOutdatedServices(ctx, &mysqlExposer, cr.Namespace); err != nil {
 			return errors.Wrap(err, "cleanup MySQL services")
 		}

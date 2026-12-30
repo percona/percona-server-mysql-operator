@@ -48,6 +48,14 @@ func asyncSplitRecoveryAllowed(cr *apiv1.PerconaServerMySQL) (bool, string) {
 }
 
 func (r *PerconaServerMySQLReconciler) recoverAsyncSplitTopology(ctx context.Context, cr *apiv1.PerconaServerMySQL, orc *corev1.Pod) error {
+	// A scale-down on hold keeps the removed pods until there is a primary.
+	// If they all restart meanwhile, none is a primary until we recover, so
+	// we count the pods the StatefulSet serves instead of spec.mysql.size.
+	cr, err := r.withServedMySQLSize(ctx, cr)
+	if err != nil {
+		return errors.Wrap(err, "served MySQL size")
+	}
+
 	if ok, reason := asyncSplitRecoveryAllowed(cr); !ok {
 		logf.FromContext(ctx).Info("Async split recovery not allowed", "reason", reason)
 		return nil

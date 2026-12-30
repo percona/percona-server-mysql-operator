@@ -337,9 +337,8 @@ var _ = Describe("TLS issuer kind handling", Ordered, func() {
 	})
 
 	It("ignores forbidden error when ClusterIssuer lookup is RBAC denied", func(ctx SpecContext) {
-		baseReconciler := reconciler()
-		testReconciler := *baseReconciler
-		testReconciler.Client = &forbiddenClusterIssuerGetClient{Client: baseReconciler.Client}
+		testReconciler := reconciler()
+		testReconciler.Client = &forbiddenClusterIssuerGetClient{Client: testReconciler.Client}
 
 		cr := &apiv1.PerconaServerMySQL{
 			Namespace: namespace,
