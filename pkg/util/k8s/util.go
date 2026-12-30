@@ -237,3 +237,29 @@ func GetOperatorPod(ctx context.Context, cl client.Reader) (*corev1.Pod, error) 
 	}
 	return pod, nil
 }
+
+func ListBackups(
+	ctx context.Context,
+	cl client.Reader,
+	cluster *apiv1.PerconaServerMySQL,
+	filters ...func(backup *apiv1.PerconaServerMySQLBackup) bool,
+) ([]*apiv1.PerconaServerMySQLBackup, error) {
+	backupList := &apiv1.PerconaServerMySQLBackupList{}
+	if err := cl.List(ctx, backupList, client.MatchingFields{
+		"spec.clusterName": cluster.Name,
+	}, client.InNamespace(cluster.Namespace)); err != nil {
+		return nil, errors.Wrap(err, "failed to List backups")
+	}
+	var result []*apiv1.PerconaServerMySQLBackup
+outer:
+	for i := range backupList.Items {
+		bkp := &backupList.Items[i]
+		for _, f := range filters {
+			if !f(bkp) {
+				continue outer
+			}
+		}
+		result = append(result, bkp)
+	}
+	return result, nil
+}

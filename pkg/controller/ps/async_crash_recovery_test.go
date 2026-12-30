@@ -10,6 +10,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
+	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -22,6 +23,7 @@ import (
 	"github.com/percona/percona-server-mysql-operator/pkg/k8s"
 	"github.com/percona/percona-server-mysql-operator/pkg/mysql"
 	"github.com/percona/percona-server-mysql-operator/pkg/mysql/gtid"
+	"github.com/percona/percona-server-mysql-operator/pkg/naming"
 	"github.com/percona/percona-server-mysql-operator/pkg/orchestrator"
 )
 
@@ -113,6 +115,14 @@ type splitFixture struct {
 	builder *fake.ClientBuilder
 }
 
+func (f *splitFixture) addBackup(state apiv1.BackupState) *apiv1.PerconaServerMySQLBackup {
+	b := new(apiv1.PerconaServerMySQLBackup)
+	b.Name, b.Namespace = "backup", f.cr.Namespace
+	b.Spec.ClusterName, b.Status.State = f.cr.Name, state
+	f.builder.WithObjects(b)
+	return b
+}
+
 func newSplitFixture(t *testing.T) *splitFixture {
 	t.Helper()
 	cr, err := readDefaultCR("async", "ns")
@@ -129,7 +139,10 @@ func newSplitFixture(t *testing.T) *splitFixture {
 	orcSTS.Status.ReadyReplicas = 1
 	secret := &corev1.Secret{Name: cr.InternalSecretName(), Namespace: cr.Namespace, Data: map[string][]byte{string(apiv1.UserOperator): []byte("test")}}
 	fc := &splitTopologyCmd{positions: map[string]string{}, sources: map[string]string{}, writable: map[string]bool{}}
-	builder := fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(sts, orcSTS, &orc, secret)
+	builder := fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(sts, orcSTS, &orc, secret).
+		WithIndex(&apiv1.PerconaServerMySQLBackup{}, "spec.clusterName", func(o client.Object) []string {
+			return []string{o.(*apiv1.PerconaServerMySQLBackup).Spec.ClusterName}
+		})
 	var pods []*corev1.Pod
 	for i, pos := range []string{"", asyncUUID + ":1-200", asyncUUID + ":1-300"} {
 		p := readyPod(mysql.PodName(cr, i), cr.Namespace)
@@ -199,11 +212,19 @@ func TestReconcileAsyncSplitTopology(t *testing.T) {
 		{name: "manual recovery", change: func(f *splitFixture) { f.cmd.manual = true }},
 		{name: "active recovery", change: func(f *splitFixture) { f.cmd.recoveries = []orchestrator.Recovery{{IsActive: true}} }},
 		{name: "pending rollout", want: []int{2}, change: func(f *splitFixture) { f.pods[2].Labels[controllerRevisionHash] = "old" }},
-		{name: "backup", change: func(f *splitFixture) {
-			b := new(apiv1.PerconaServerMySQLBackup)
-			b.Name, b.Namespace = "backup", f.cr.Namespace
-			b.Spec.ClusterName, b.Status.State = f.cr.Name, apiv1.BackupRunning
-			f.builder.WithObjects(b)
+		{name: "backup", change: func(f *splitFixture) { f.addBackup(apiv1.BackupRunning) }},
+		// A suspended backup waits for the cluster to be ready, so it must
+		// not keep recovery from making it ready.
+		{name: "suspended backup", want: []int{2}, change: func(f *splitFixture) { f.addBackup(apiv1.BackupSuspended) }},
+		{name: "finished backup", want: []int{2}, change: func(f *splitFixture) { f.addBackup(apiv1.BackupSucceeded) }},
+		{name: "backup of another cluster", want: []int{2}, change: func(f *splitFixture) {
+			b := f.addBackup(apiv1.BackupRunning)
+			b.Spec.ClusterName = "other"
+		}},
+		{name: "restore", change: func(f *splitFixture) {
+			l := new(coordinationv1.Lease)
+			l.Name, l.Namespace = naming.RestoreLeaseName(f.cr.Name), f.cr.Namespace
+			f.builder.WithObjects(l)
 		}},
 		{name: "unreachable", wantErr: "connection refused", change: func(f *splitFixture) { f.cmd.unreachable = name(2) }},
 		{name: "invalid GTID", wantErr: "parse GTIDs", change: func(f *splitFixture) { f.cmd.positions[name(2)] = "invalid" }},

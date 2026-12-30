@@ -19,6 +19,7 @@ import (
 	"github.com/percona/percona-server-mysql-operator/pkg/mysql/gtid"
 	"github.com/percona/percona-server-mysql-operator/pkg/naming"
 	"github.com/percona/percona-server-mysql-operator/pkg/orchestrator"
+	k8sutil "github.com/percona/percona-server-mysql-operator/pkg/util/k8s"
 )
 
 func asyncSplitRecoveryAllowed(cr *apiv1.PerconaServerMySQL) (bool, string) {
@@ -53,8 +54,13 @@ func (r *PerconaServerMySQLReconciler) recoverAsyncSplitTopology(ctx context.Con
 		return nil
 	}
 
-	if running, err := r.isBackupRunning(ctx, cr); err != nil || running {
-		return err
+	if backups, err := k8sutil.ListBackups(ctx, r.Client, cr, func(backup *apiv1.PerconaServerMySQLBackup) bool {
+		return backup.Status.State == apiv1.BackupStarting || backup.Status.State == apiv1.BackupRunning
+	}); err != nil {
+		return errors.Wrap(err, "list backups")
+	} else if len(backups) > 0 {
+		logf.FromContext(ctx).Info("Async split recovery not allowed", "reason", "backups in progress")
+		return nil
 	}
 	if _, err := k8s.GetLease(ctx, r.Client, naming.RestoreLeaseName(cr.Name), cr.Namespace); !k8serrors.IsNotFound(err) {
 		return err // Restore in progress or unable to check the lease.
