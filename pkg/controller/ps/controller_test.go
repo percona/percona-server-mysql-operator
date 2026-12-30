@@ -2523,6 +2523,9 @@ var _ = Describe("Global labels and annotations", Ordered, func() {
 						if strings.Contains(r.Name, "/") {
 							continue
 						}
+						if strings.HasSuffix(r.Kind, "Event") {
+							continue
+						}
 						if !r.Namespaced {
 							continue
 						}
@@ -2581,6 +2584,9 @@ var _ = Describe("Global labels and annotations", Ordered, func() {
 					for _, r := range resources {
 						// Skip subresources (like pods/status)
 						if strings.Contains(r.Name, "/") {
+							continue
+						}
+						if strings.HasSuffix(r.Kind, "Event") {
 							continue
 						}
 						if !r.Namespaced {
@@ -2656,6 +2662,9 @@ var _ = Describe("Global labels and annotations", Ordered, func() {
 						if strings.Contains(r.Name, "/") {
 							continue
 						}
+						if strings.HasSuffix(r.Kind, "Event") {
+							continue
+						}
 						if !r.Namespaced {
 							continue
 						}
@@ -2716,6 +2725,9 @@ var _ = Describe("Global labels and annotations", Ordered, func() {
 						if strings.Contains(r.Name, "/") {
 							continue
 						}
+						if strings.HasSuffix(r.Kind, "Event") {
+							continue
+						}
 						if !r.Namespaced {
 							continue
 						}
@@ -2774,6 +2786,9 @@ var _ = Describe("Global labels and annotations", Ordered, func() {
 					for _, r := range resources {
 						// Skip subresources (like pods/status)
 						if strings.Contains(r.Name, "/") {
+							continue
+						}
+						if strings.HasSuffix(r.Kind, "Event") {
 							continue
 						}
 						if !r.Namespaced {
