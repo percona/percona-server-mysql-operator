@@ -20,7 +20,7 @@ var ErrLeaseAlreadyHeld = errors.New("lease held by another holder")
 type IsHolderStaleFunc func(ctx context.Context, lease *coordv1.Lease) (bool, error)
 
 // +kubebuilder:rbac:groups=coordination.k8s.io,resources=leases,verbs=get;list;watch
-func GetLease(ctx context.Context, client client.Client, leaseName, namespace string) (*coordv1.Lease, error) {
+func GetLease(ctx context.Context, client client.Reader, leaseName, namespace string) (*coordv1.Lease, error) {
 	lease := new(coordv1.Lease)
 	if err := client.Get(ctx, types.NamespacedName{Name: leaseName, Namespace: namespace}, lease); err != nil {
 		return nil, err

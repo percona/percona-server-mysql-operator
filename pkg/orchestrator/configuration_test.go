@@ -206,6 +206,23 @@ func TestConfigMapDataUserConfiguration(t *testing.T) {
 		assert.EqualValues(t, false, cfg["UseSuperReadOnly"])
 	})
 
+	t.Run("replication credentials query is reserved from 1.4.0", func(t *testing.T) {
+		cr := &apiv1.PerconaServerMySQL{}
+		cr.Spec.CRVersion = "1.4.0"
+		cr.Spec.Orchestrator.Configuration = `{"ReplicationCredentialsQuery": "SELECT 'replication', 'pass'"}`
+
+		_, ok := parse(t, cr)["ReplicationCredentialsQuery"]
+		assert.False(t, ok, "reserved key ReplicationCredentialsQuery must not be in the ConfigMap")
+	})
+
+	t.Run("replication credentials query is left alone before 1.4.0", func(t *testing.T) {
+		cr := &apiv1.PerconaServerMySQL{}
+		cr.Spec.CRVersion = "1.3.0"
+		cr.Spec.Orchestrator.Configuration = `{"ReplicationCredentialsQuery": "SELECT 'replication', 'pass'"}`
+
+		assert.Equal(t, "SELECT 'replication', 'pass'", parse(t, cr)["ReplicationCredentialsQuery"])
+	})
+
 	t.Run("failover config is left alone before 1.3.0", func(t *testing.T) {
 		cr := &apiv1.PerconaServerMySQL{}
 		cr.Spec.CRVersion = "1.2.0"
@@ -223,6 +240,79 @@ func TestConfigMapDataUserConfiguration(t *testing.T) {
 		assert.EqualValues(t, 30, cfg["FailMasterPromotionOnLagMinutes"])
 		assert.EqualValues(t, 300, cfg["RecoveryPeriodBlockSeconds"])
 	})
+
+	t.Run("automated recovery is off without autoRecovery", func(t *testing.T) {
+		cr := &apiv1.PerconaServerMySQL{}
+		cr.Spec.CRVersion = "1.4.0"
+		cr.Spec.Orchestrator.Configuration = `{"RecoverMasterClusterFilters": [".*"], "RecoverIntermediateMasterClusterFilters": [".*"]}`
+
+		data, err := ConfigMapData(cr)
+		require.NoError(t, err)
+		// null would replace the baked filters just the same, but say nothing
+		assert.Contains(t, data, `"RecoverMasterClusterFilters":[]`)
+		assert.Contains(t, data, `"RecoverIntermediateMasterClusterFilters":[]`)
+	})
+
+	// orchestrator decodes its config with encoding/json, which matches field
+	// names ignoring case, so another spelling would override the operator's
+	t.Run("operator keys are kept whatever their case in the user configuration", func(t *testing.T) {
+		cr := &apiv1.PerconaServerMySQL{}
+		cr.Spec.CRVersion = "1.4.0"
+		cr.Spec.Orchestrator.Configuration = `{
+			"recoverMasterClusterFilters": [".*"],
+			"RECOVERINTERMEDIATEMASTERCLUSTERFILTERS": [".*"],
+			"failMasterPromotionOnLagMinutes": 30,
+			"replicationCredentialsQuery": "SELECT 'replication', 'pass'",
+			"raftDataDir": "/tmp"
+		}`
+
+		cfg := parse(t, cr)
+		for _, k := range []string{
+			"recoverMasterClusterFilters",
+			"RECOVERINTERMEDIATEMASTERCLUSTERFILTERS",
+			"failMasterPromotionOnLagMinutes",
+			"replicationCredentialsQuery",
+			"raftDataDir",
+		} {
+			_, ok := cfg[k]
+			assert.Falsef(t, ok, "%s must not be in the ConfigMap", k)
+		}
+		assert.Equal(t, []any{}, cfg["RecoverMasterClusterFilters"])
+		assert.Equal(t, []any{}, cfg["RecoverIntermediateMasterClusterFilters"])
+	})
+
+	t.Run("automated recovery follows the baked filters with autoRecovery", func(t *testing.T) {
+		cr := &apiv1.PerconaServerMySQL{}
+		cr.Spec.CRVersion = "1.4.0"
+		cr.Spec.MySQL.AutoRecovery = true
+
+		cfg := parse(t, cr)
+		for _, k := range []string{"RecoverMasterClusterFilters", "RecoverIntermediateMasterClusterFilters"} {
+			_, ok := cfg[k]
+			assert.Falsef(t, ok, "%s must not be in the ConfigMap", k)
+		}
+	})
+
+	t.Run("recovery filters stay user-tunable with autoRecovery", func(t *testing.T) {
+		cr := &apiv1.PerconaServerMySQL{}
+		cr.Spec.CRVersion = "1.4.0"
+		cr.Spec.MySQL.AutoRecovery = true
+		cr.Spec.Orchestrator.Configuration = `{"RecoverMasterClusterFilters": ["cluster1"]}`
+
+		cfg := parse(t, cr)
+		assert.Equal(t, []any{"cluster1"}, cfg["RecoverMasterClusterFilters"])
+	})
+
+	t.Run("recovery filters are left alone before 1.4.0", func(t *testing.T) {
+		cr := &apiv1.PerconaServerMySQL{}
+		cr.Spec.CRVersion = "1.3.0"
+		cr.Spec.Orchestrator.Configuration = `{"RecoverMasterClusterFilters": ["cluster1"]}`
+
+		cfg := parse(t, cr)
+		assert.Equal(t, []any{"cluster1"}, cfg["RecoverMasterClusterFilters"])
+		_, ok := cfg["RecoverIntermediateMasterClusterFilters"]
+		assert.False(t, ok)
+	})
 }
 
 func TestBakedConfigDisablesPromotionLagVeto(t *testing.T) {
@@ -233,6 +323,16 @@ func TestBakedConfigDisablesPromotionLagVeto(t *testing.T) {
 	require.NoError(t, json.Unmarshal(data, &cfg))
 
 	assert.EqualValues(t, 0, cfg["FailMasterPromotionOnLagMinutes"])
+}
+
+func TestBakedConfigKeepsReplicationSSL(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "..", "build", "orchestrator.conf.json"))
+	require.NoError(t, err)
+
+	cfg := map[string]any{}
+	require.NoError(t, json.Unmarshal(data, &cfg))
+
+	assert.Equal(t, "SELECT User_name, User_password, @@ssl_ca FROM mysql.slave_master_info", cfg["ReplicationCredentialsQuery"])
 }
 
 func TestSwitchoverCatchUp(t *testing.T) {
@@ -423,6 +523,28 @@ func TestConfigMapDataRendersFailoverHook(t *testing.T) {
 		assert.GreaterOrEqual(t, forget, 90*time.Minute+time.Hour,
 			"orchestrator forgets the dead primary after this long, and with it the DeadMaster analysis and the forced takeover")
 		assert.EqualValues(t, 3, cfg["UnseenInstanceForgetHours"], "orchestrator takes whole hours, so the value rounds up")
+	})
+
+	t.Run("the dead primary is kept for a manual takeover without autoRecovery", func(t *testing.T) {
+		tests := map[string]struct {
+			version      string
+			autoRecovery bool
+			want         int
+		}{
+			"autoRecovery off":              {"1.4.0", false, 365 * 24},
+			"autoRecovery on":               {"1.4.0", true, 2},
+			"autoRecovery off before 1.4.0": {"1.3.0", false, 2},
+		}
+		for name, tt := range tests {
+			t.Run(name, func(t *testing.T) {
+				cr := &apiv1.PerconaServerMySQL{}
+				cr.Spec.CRVersion = tt.version
+				cr.Spec.MySQL.AutoRecovery = tt.autoRecovery
+				cr.Spec.Orchestrator.Configuration = `{"UnseenInstanceForgetHours": 3}`
+
+				assert.EqualValues(t, tt.want, parse(t, cr)["UnseenInstanceForgetHours"])
+			})
+		}
 	})
 
 	t.Run("spec values are plumbed through", func(t *testing.T) {

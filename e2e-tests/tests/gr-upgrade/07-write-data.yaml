@@ -10,3 +10,38 @@ commands:
       run_mysql \
           "INSERT myDB.myTable (id) VALUES (100501)" \
           "-h $(get_haproxy_svc $(get_cluster_name)) -uroot -proot_password"
+
+      # the upgraded binlog server runs IMAGE_BINLOG_SERVER with the new config sections
+      cluster_name=$(get_cluster_name)
+      kubectl -n "${NAMESPACE}" rollout status sts "${cluster_name}-binlog-server" --timeout=300s
+      image=$(kubectl -n "${NAMESPACE}" get sts "${cluster_name}-binlog-server" \
+          -o jsonpath='{.spec.template.spec.containers[?(@.name=="binlog-server")].image}')
+      if [[ ${image} != "${IMAGE_BINLOG_SERVER}" ]]; then
+          echo "binlog server image is ${image}, expected ${IMAGE_BINLOG_SERVER}"
+          exit 1
+      fi
+      check_binlog_server_config \
+          'has("instance")' \
+          'has("replication_source")'
+
+      # binary logs uploaded before the upgrade must stay in the index and new ones must be added
+      before=$(kubectl get configmap -n "${NAMESPACE}" 03-binlog-index -o jsonpath='{.data.index}')
+      fill_binlog "-h $(get_haproxy_svc ${cluster_name}) -uroot -proot_password"
+
+      retry=0
+      until index=$(get_binlog_server_index "${cluster_name}") \
+          && [[ $(echo "${index}" | grep -c .) -gt $(echo "${before}" | grep -c .) ]]; do
+          sleep 10
+          retry=$((retry + 1))
+          if [[ ${retry} -ge 30 ]]; then
+              echo "binlog server did not upload binary logs after the upgrade"
+              exit 1
+          fi
+      done
+
+      missing=$(echo "${before}" | grep -vxF "${index}" || true)
+      if [[ -n ${missing} ]]; then
+          echo "binary logs uploaded before the upgrade are missing from the index: ${missing}"
+          exit 1
+      fi
+    timeout: 1200

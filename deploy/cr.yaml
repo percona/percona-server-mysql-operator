@@ -188,6 +188,7 @@ spec:
 #        - 10.0.0.0/8
 #      type: ClusterIP
 #    expose:
+#      advertiseExternalAddress: false
 #      allocateLoadBalancerNodePorts: false
 #      annotations:
 #        service.beta.kubernetes.io/aws-load-balancer-backend-protocol: tcp
@@ -852,6 +853,7 @@ spec:
 #        rewriteFileSize: ""
 #        sslMode: ""
 #    sourcePod: ps-cluster1-mysql-1
+#    sourceRole: primary
     image: perconalab/percona-server-mysql-operator:main-backup8.4
     imagePullPolicy: Always
 #    imagePullSecrets:
@@ -861,11 +863,13 @@ spec:
 #      - keep: 0
 #        name: sat-night-backup
 #        schedule: 0 0 * * 6
+#        sourceRole: primary
 #        storageName: s3-us-west
 #        type: full
 #      - keep: 0
 #        name: daily-backup
 #        schedule: 0 0 * * *
+#        sourceRole: replica
 #        storageName: s3
 #        type: incremental
 #    backoffLimit: 6

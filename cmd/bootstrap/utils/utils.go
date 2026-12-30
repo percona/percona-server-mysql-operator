@@ -33,6 +33,39 @@ func GetFQDN(svcName string) (string, error) {
 	return fmt.Sprintf("%s.%s.%s", hostname, svcName, namespace), nil
 }
 
+// GetAdvertisedAddress returns the address this pod announces as report_host.
+// When ADVERTISED_ADDRESS_DIR is set it is the trimmed content of
+// $ADVERTISED_ADDRESS_DIR/$HOSTNAME, and a missing or empty file is an error;
+// otherwise it is fqdn.
+func GetAdvertisedAddress(fqdn string) (string, error) {
+	dir := os.Getenv(naming.EnvMySQLAdvertisedAddressDir)
+	if dir == "" {
+		return fqdn, nil
+	}
+
+	hostname := os.Getenv("HOSTNAME")
+	if hostname == "" {
+		var err error
+		hostname, err = os.Hostname()
+		if err != nil {
+			return "", errors.Wrap(err, "get hostname")
+		}
+	}
+
+	path := filepath.Join(dir, hostname)
+	content, err := os.ReadFile(path)
+	if err != nil {
+		return "", errors.Wrapf(err, "read advertised address from %s", path)
+	}
+
+	addr := strings.TrimSpace(string(content))
+	if addr == "" {
+		return "", errors.Errorf("advertised address in %s is empty", path)
+	}
+
+	return addr, nil
+}
+
 func GetReadTimeout() (uint32, error) {
 	s, ok := os.LookupEnv(naming.EnvBootstrapReadTimeout)
 	if !ok {
@@ -247,15 +280,25 @@ func WaitForMySQLReadyState() error {
 		return errors.New("env var MYSQL_STATE_FILE is required")
 	}
 
+	return waitForMySQLReadyState(stateFilePath, time.Second)
+}
+
+// waitForMySQLReadyState polls the state file until MySQL reports ready.
+// A missing file means MySQL hasn't started yet, not an error: the entrypoint
+// can wait before starting MySQL and the state monitor (for example, for the
+// pod's advertised address), and this runs as the startup probe, which allows
+// a single failure, so failing here would restart the container while it is
+// still waiting.
+func waitForMySQLReadyState(stateFilePath string, interval time.Duration) error {
 	for {
 		mysqlState, err := os.ReadFile(stateFilePath)
-		if err != nil {
+		if err != nil && !os.IsNotExist(err) {
 			return errors.Wrap(err, "read mysql state")
 		}
-		if string(mysqlState) == string(state.MySQLReady) {
+		if err == nil && string(mysqlState) == string(state.MySQLReady) {
 			return nil
 		}
-		time.Sleep(time.Second)
+		time.Sleep(interval)
 	}
 }
 

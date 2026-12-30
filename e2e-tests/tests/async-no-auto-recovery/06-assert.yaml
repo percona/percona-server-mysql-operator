@@ -1,0 +1,40 @@
+apiVersion: kuttl.dev/v1beta1
+kind: TestAssert
+timeout: 300
+commands:
+  - script: |-
+      set -o errexit
+
+      source ../../functions
+
+      cluster=$(get_cluster_name)
+      old=$(cat "${TEMP_DIR}/switchover-primary")
+      new=$(cat "${TEMP_DIR}/switchover-new-primary")
+
+      for reason in FailoverWaiting FailoverBlocked FailoverForced FailoverFailed; do
+          if [[ $(count_events "${cluster}" "${reason}") -gt $(cat "${TEMP_DIR}/switchover-${reason}-before") ]]; then
+              echo "the switchover emitted ${reason}"
+              exit 1
+          fi
+      done
+
+      writable=$(get_cluster_condition "${cluster}" PrimaryWritable)
+      in_progress=$(get_cluster_condition "${cluster}" FailoverInProgress)
+      if [[ ${writable} != "True" || -n ${in_progress} ]]; then
+          kubectl -n "${NAMESPACE}" get ps "${cluster}" -o jsonpath='{.status.conditions}'
+          echo "PrimaryWritable is '${writable}' and FailoverInProgress '${in_progress}' after the switchover, expected True and none"
+          exit 1
+      fi
+
+      # a downtime left behind on the old primary would keep orchestrator from
+      # clearing its read-only after a later restart
+      downtimed=$(run_curl_orc "http://$(get_orc_svc "${cluster}"):3000/api/cluster/${cluster}.${NAMESPACE}/" \
+          | jq -r --arg old "${old}" '.[] | select(.Key.Hostname | split(".")[0] == $old) | .IsDowntimed')
+      if [[ ${downtimed} != "false" ]]; then
+          echo "${old} is downtimed '${downtimed}' after the switchover, expected false"
+          exit 1
+      fi
+
+      check_primary_label "${new}"
+      check_gtids_match_primary "${cluster}"
+      check_orc_topology "${cluster}"

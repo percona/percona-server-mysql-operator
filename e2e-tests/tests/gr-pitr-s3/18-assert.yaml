@@ -1,0 +1,28 @@
+apiVersion: kuttl.dev/v1beta1
+kind: TestAssert
+timeout: 300
+collectors:
+  - type: command
+    command: kubectl logs deployment/percona-server-mysql-operator -n "${OPERATOR_NS:-$NAMESPACE}" --tail=500
+  - type: pod
+    selector: "app.kubernetes.io/component=pitr"
+    tail: 500
+commands:
+  - script: |-
+      set -o errexit
+      set -o pipefail
+      set -o xtrace
+
+      source ../../functions
+
+      cluster_name=$(get_cluster_name)
+      last=$(kubectl -n "${NAMESPACE}" get configmap 18-binlogs-after-purge -o jsonpath='{.data.last}')
+      next=$(kubectl -n "${NAMESPACE}" get configmap 17-purge-binlogs -o jsonpath='{.data.next}')
+
+      # The binlog server is collecting binary logs again after the purge
+      # and the binary logs kept by the purge are still in the index.
+      index=$(get_binlog_server_index "${cluster_name}")
+      echo "${index}"
+      [[ $(echo "${index}" | head -1) == "${next}" ]]
+      [[ $(echo "${index}" | tail -1) != "${last}" ]]
+

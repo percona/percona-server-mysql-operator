@@ -70,7 +70,7 @@ func TestFailoverRoundTrip(t *testing.T) {
 		assert.Equal(t, []string{"binlog.000004", "binlog.000005", "binlog.000006"},
 			stagedNames(t, staging), "the leftover from the earlier run must be gone")
 
-		target, err := updateRelayLogs(logs, "relay-bin.000002", relay.logs(t))
+		target, err := updateRelayLogs(logs, nil, "relay-bin.000002", relay.logs(t))
 		require.NoError(t, err)
 		assert.Equal(t, relay.target, target)
 
@@ -107,7 +107,7 @@ func TestFailoverRoundTrip(t *testing.T) {
 		require.NoError(t, err)
 		assert.Empty(t, empty, "the first log contributes nothing")
 
-		target, err := updateRelayLogs(logs, "relay-bin.000002", relay.logs(t))
+		target, err := updateRelayLogs(logs, nil, "relay-bin.000002", relay.logs(t))
 		require.NoError(t, err)
 
 		after, err := os.ReadFile(target)
@@ -128,7 +128,7 @@ func TestFailoverRoundTrip(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, logs, 1)
 
-		target, err := updateRelayLogs(logs, "relay-bin.000002", relay.logs(t))
+		target, err := updateRelayLogs(logs, nil, "relay-bin.000002", relay.logs(t))
 		require.NoError(t, err)
 
 		after, err := os.ReadFile(target)
@@ -149,7 +149,7 @@ func TestFailoverRoundTrip(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, logs, 1)
 
-		target, err := updateRelayLogs(logs, "relay-bin.000002", relay.logs(t))
+		target, err := updateRelayLogs(logs, nil, "relay-bin.000002", relay.logs(t))
 
 		require.NoError(t, err)
 		assert.Equal(t, "relay-bin.000002", target, "the applier stays in the log it is already in")
@@ -169,7 +169,7 @@ func TestFailoverRoundTrip(t *testing.T) {
 		logs, err := fetchLogsFromSource(t.Context(), newStagingDir(t), src.url, testSourcePassword, "binlog.000006", end, testFetchTimeout)
 		require.NoError(t, err)
 
-		target, err := updateRelayLogs(logs, "relay-bin.000003", relay.logs(t))
+		target, err := updateRelayLogs(logs, nil, "relay-bin.000003", relay.logs(t))
 
 		require.NoError(t, err)
 		assert.Equal(t, "relay-bin.000003", target)
@@ -183,7 +183,7 @@ func TestFailoverRoundTrip(t *testing.T) {
 		logs, err := fetchLogsFromSource(t.Context(), newStagingDir(t), src.url, testSourcePassword, "binlog.000004", src.position, testFetchTimeout)
 		require.NoError(t, err)
 
-		_, err = updateRelayLogs(logs, "relay-bin.000003", relay.logs(t))
+		_, err = updateRelayLogs(logs, nil, "relay-bin.000003", relay.logs(t))
 
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "so no relay log is closed and none can be appended to")
@@ -218,13 +218,13 @@ func TestFailoverRoundTrip(t *testing.T) {
 			name:     "a position past the end of the source log",
 			binlog:   "binlog.000004",
 			position: 99999,
-			wantErr:  "unexpected status: 400",
+			wantErr:  "the source refused the requested position: 400 Bad Request",
 		},
 		{
 			name:     "the requested log was purged from the source",
 			binlog:   "binlog.000001",
 			position: 4,
-			wantErr:  "unexpected status: 404",
+			wantErr:  "the source refused the requested position: 404 Not Found",
 		},
 	}
 
@@ -236,8 +236,7 @@ func TestFailoverRoundTrip(t *testing.T) {
 
 			_, err := fetchLogsFromSource(t.Context(), staging, src.url, testSourcePassword, tt.binlog, tt.position, testFetchTimeout)
 
-			require.Error(t, err)
-			assert.Contains(t, err.Error(), tt.wantErr)
+			require.EqualError(t, err, tt.wantErr)
 
 			leftover, err := os.ReadFile(filepath.Join(staging, "binlog.999999"))
 			require.NoError(t, err)

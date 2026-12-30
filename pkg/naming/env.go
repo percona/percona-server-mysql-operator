@@ -21,4 +21,8 @@ const (
 	EnvBackupsEnabled = "BACKUPS_ENABLED"
 
 	EnvSSLCertFile = "SSL_CERT_FILE"
+
+	// EnvMySQLAdvertisedAddressDir points to the directory holding one file per
+	// pod with the address the pod announces as report_host.
+	EnvMySQLAdvertisedAddressDir = "ADVERTISED_ADDRESS_DIR"
 )

@@ -1957,6 +1957,19 @@ get_primary_from_label() {
 	kubectl -n "${NAMESPACE}" get pods -l mysql.percona.com/primary=true -ojsonpath="{.items[0].metadata.name}"
 }
 
+# check_primary_label fails unless the expected pod is the only one with the
+# primary label; get_primary_from_label can't see a second one
+check_primary_label() {
+	local expected=$1
+	local labeled
+
+	labeled=$(kubectl -n "${NAMESPACE}" get pods -l mysql.percona.com/primary=true -o jsonpath='{.items[*].metadata.name}')
+	if [[ ${labeled} != "${expected}" ]]; then
+		echo "primary label is on '${labeled}', expected only ${expected}"
+		return 1
+	fi
+}
+
 # wait_for_primary waits until the primary label sits on the expected pod, or on
 # any pod other than the one named when the expectation is "changed".
 wait_for_primary() {
@@ -1988,12 +2001,40 @@ wait_for_primary() {
 	return 1
 }
 
+graceful_takeover() {
+	local cluster=$1
+	local pod=$2
+
+	if [[ $(get_primary_from_label 2>/dev/null) == "${pod}" ]]; then
+		return 0
+	fi
+	kubectl -n "${NAMESPACE}" exec "${cluster}-orc-0" -c orchestrator -- sh -c \
+		"curl -s -u \"orchestrator:\$(cat /etc/orchestrator/orchestrator-users-secret/orchestrator)\" localhost:3000/api/graceful-master-takeover-auto/${cluster}.${NAMESPACE}/${pod}.${cluster}-mysql.${NAMESPACE}/3306" \
+		| jq -e '.Code == "OK"'
+}
+
+move_primary_to() {
+	local cluster=$1
+	local pod=$2
+
+	retry 5 10 graceful_takeover "${cluster}" "${pod}"
+	wait_for_primary "${pod}" 300
+}
+
 get_cluster_condition() {
 	local cluster=$1
 	local type=$2
 
 	kubectl -n "${NAMESPACE}" get ps "${cluster}" \
 		-o jsonpath="{.status.conditions[?(@.type==\"${type}\")].status}"
+}
+
+get_cluster_condition_reason() {
+	local cluster=$1
+	local type=$2
+
+	kubectl -n "${NAMESPACE}" get ps "${cluster}" \
+		-o jsonpath="{.status.conditions[?(@.type==\"${type}\")].reason}"
 }
 
 get_primary_from_haproxy() {
@@ -2141,6 +2182,77 @@ check_orc_topology() {
 		sleep 5
 		retry=$((retry + 1))
 	done
+}
+
+# check_replication_ssl fails unless every replica's channel uses SSL and its
+# IO thread is connected. a channel without SSL only authenticates while the
+# source has a cached caching_sha2_password entry for the replication user
+check_replication_ssl() {
+	local cluster=$1
+	local primary pod state retry
+
+	primary=$(get_primary_from_label)
+	for pod in $(get_mysql_pods); do
+		[[ ${pod} == "${primary}" ]] && continue
+
+		retry=0
+		until state=$(run_mysql "SELECT CONCAT(c.SSL_ALLOWED, ' ', s.SERVICE_STATE) FROM performance_schema.replication_connection_configuration c JOIN performance_schema.replication_connection_status s USING (CHANNEL_NAME)" "-h ${pod}.${cluster}-mysql") \
+			&& [[ ${state} == "YES ON" ]]; do
+			if [[ ${retry} -ge 30 ]]; then
+				echo "${pod}: SSL_ALLOWED and IO state are '${state}', expected 'YES ON'"
+				return 1
+			fi
+			sleep 2
+			retry=$((retry + 1))
+		done
+	done
+}
+
+# orc_graceful_takeover moves the primary to the pod the way the operator's
+# switchover does: through orchestrator's raft leader, since a follower proxies
+# the request and gives up on it after ~5s, and with the old primary downtimed,
+# since RecoverNonWriteableMaster would otherwise undo the takeover's read_only
+orc_graceful_takeover() {
+	local cluster=$1
+	local target=$2
+	local primary pod leader res rc=0
+
+	for pod in $(kubectl -n "${NAMESPACE}" get pods -l "app.kubernetes.io/component=orchestrator,app.kubernetes.io/instance=${cluster}" -o jsonpath='{.items[*].metadata.name}'); do
+		if [[ $(kubectl -n "${NAMESPACE}" exec "${pod}" -c orchestrator -- curl -s -u readonly:readonly localhost:3000/api/raft-state) == '"Leader"' ]]; then
+			leader=${pod}
+			break
+		fi
+	done
+	if [[ -z ${leader} ]]; then
+		echo "no orchestrator raft leader"
+		return 1
+	fi
+
+	orc_api() {
+		kubectl -n "${NAMESPACE}" exec "${leader}" -c orchestrator -- sh -c \
+			"curl -s -u orchestrator:\"\$(cat /etc/orchestrator/orchestrator-users-secret/orchestrator)\" localhost:3000/api/$1"
+	}
+
+	primary=$(get_primary_from_label).${cluster}-mysql.${NAMESPACE}
+	res=$(orc_api "begin-downtime/${primary}/3306/percona-server-mysql-operator/graceful-switchover/240s")
+	if [[ $(echo "${res}" | jq -r .Code) != "OK" ]]; then
+		echo "downtime on ${primary} failed: ${res}"
+		return 1
+	fi
+
+	res=$(orc_api "graceful-master-takeover-auto/${cluster}.${NAMESPACE}/${target}.${cluster}-mysql.${NAMESPACE}/3306")
+	if [[ $(echo "${res}" | jq -r .Code) != "OK" ]]; then
+		echo "graceful takeover to ${target} failed: ${res}"
+		rc=1
+	fi
+
+	res=$(orc_api "end-downtime/${primary}/3306")
+	if [[ $(echo "${res}" | jq -r .Code) != "OK" ]]; then
+		echo "ending downtime on ${primary} failed: ${res}"
+		rc=1
+	fi
+
+	return ${rc}
 }
 
 # count_events sums the occurrences of the cluster's events with the reason:
@@ -2346,6 +2458,112 @@ get_primary_from_group_replication() {
 		"SELECT MEMBER_HOST FROM performance_schema.replication_group_members where MEMBER_ROLE='PRIMARY';" \
 		"-h $(get_mysql_router_service $(get_cluster_name)) -P 6446" \
 		| cut -d'.' -f1
+}
+
+# wait_for_succeeded_backups waits until at least one ps-backup in the namespace
+# is Succeeded and prints the names of all Succeeded backups.
+wait_for_succeeded_backups() {
+	local timeout=${1:-400}
+	local waited=0
+	local names
+
+	while [[ ${waited} -lt ${timeout} ]]; do
+		names=$(kubectl -n "${NAMESPACE}" get ps-backup \
+			-o jsonpath='{.items[?(@.status.state=="Succeeded")].metadata.name}')
+		if [[ -n ${names} ]]; then
+			echo "${names}"
+			return 0
+		fi
+		sleep 5
+		waited=$((waited + 5))
+	done
+
+	echo "timed out after ${timeout}s waiting for a Succeeded backup" >&2
+	kubectl -n "${NAMESPACE}" get ps-backup >&2 || true
+	return 1
+}
+
+# check_backup_source_role verifies that the backup was taken from a pod with
+# the expected role (primary or replica) based on the primary pod label.
+check_backup_source_role() {
+	local backup_name=$1
+	local expected_role=$2
+
+	local source_pod primary_pod
+	source_pod=$(kubectl -n "${NAMESPACE}" get ps-backup "${backup_name}" -o jsonpath='{.status.backupSource}' | cut -d'.' -f1)
+	primary_pod=$(get_primary_from_label)
+
+	if [[ -z ${source_pod} || -z ${primary_pod} ]]; then
+		echo "backup ${backup_name}: source pod '${source_pod}' or primary pod '${primary_pod}' is empty"
+		return 1
+	fi
+
+	case "${expected_role}" in
+		primary)
+			if [[ ${source_pod} != "${primary_pod}" ]]; then
+				echo "backup ${backup_name} was taken from ${source_pod}, expected primary ${primary_pod}"
+				return 1
+			fi
+			;;
+		replica)
+			if [[ ${source_pod} == "${primary_pod}" ]]; then
+				echo "backup ${backup_name} was taken from primary ${primary_pod}, expected a replica"
+				return 1
+			fi
+			;;
+		*)
+			echo "unknown backup source role: ${expected_role}"
+			return 1
+			;;
+	esac
+}
+
+# check_backup_ran_on_primary verifies that xtrabackup was actually executed on
+# the primary pod and nowhere else. The sidecar writes the xtrabackup/xbcloud
+# output to /var/log/xtrabackup/<backup-name>.log (emptyDir) only on the pod
+# that ran the backup, so exactly one pod, the primary, must have that file.
+# For async clusters it also checks xtrabackup's own --safe-slave-backup output,
+# which reports that the backed up host is not a replica.
+check_backup_ran_on_primary() {
+	local backup_name=$1
+	local cluster_name=${2:-$(get_cluster_name)}
+	local log_file="/var/log/xtrabackup/${backup_name}.log"
+
+	local primary_pod
+	primary_pod=$(get_primary_from_label)
+	if [[ -z ${primary_pod} ]]; then
+		echo "primary pod not found"
+		return 1
+	fi
+
+	local pods ran_on=()
+	pods=$(kubectl -n "${NAMESPACE}" get pods \
+		-l "$(pod_selector "${cluster_name}" database)" \
+		-o jsonpath='{.items[*].metadata.name}')
+	for pod in ${pods}; do
+		if kubectl -n "${NAMESPACE}" exec "${pod}" -c xtrabackup -- test -f "${log_file}"; then
+			ran_on+=("${pod}")
+		fi
+	done
+
+	if [[ ${#ran_on[@]} -ne 1 || ${ran_on[0]} != "${primary_pod}" ]]; then
+		echo "backup ${backup_name} ran on [${ran_on[*]}], expected only on primary ${primary_pod}"
+		return 1
+	fi
+
+	if ! kubectl -n "${NAMESPACE}" exec "${primary_pod}" -c xtrabackup -- grep -q 'completed OK!' "${log_file}"; then
+		echo "xtrabackup did not complete successfully on ${primary_pod}"
+		kubectl -n "${NAMESPACE}" exec "${primary_pod}" -c xtrabackup -- tail -n 50 "${log_file}" || true
+		return 1
+	fi
+
+	if [[ $(kubectl -n "${NAMESPACE}" get ps "${cluster_name}" -o jsonpath='{.spec.mysql.clusterType}') == "async" ]]; then
+		if ! kubectl -n "${NAMESPACE}" exec "${primary_pod}" -c xtrabackup -- grep -Eqi 'host is not a (slave|replica)' "${log_file}"; then
+			echo "xtrabackup on ${primary_pod} did not report a non-replica host"
+			kubectl -n "${NAMESPACE}" exec "${primary_pod}" -c xtrabackup -- grep -Ei 'slave|replica' "${log_file}" || true
+			return 1
+		fi
+	fi
 }
 
 verify_certificate_sans() {
@@ -2777,26 +2995,59 @@ latest_operator_version_in_vs() {
 	echo ${latest}
 }
 
+mysql_version_in_vs() {
+	local versions=$1
+
+	local available=$(echo "${versions}" \
+		| jq -r '.versions[].matrix.mysql | keys[]' \
+		| sed -E 's/^([0-9]+\.[0-9]+).*/\1/' \
+		| sort -Vu)
+
+	if echo "${available}" | grep -qx "${MYSQL_VERSION}"; then
+		echo "${MYSQL_VERSION}"
+		return
+	fi
+
+	echo "${available}" | tail -n 1
+}
+
 get_cr_with_latest_versions_in_vs() {
 	local operator_version=$(latest_operator_version_in_vs)
 	local git_tag="v${operator_version}"
 	local versions=$(curl -s https://check.percona.com/versions/v1/ps-operator/${operator_version})
 
+	local mysql_version=$(mysql_version_in_vs "${versions}")
+	if [[ ${mysql_version} != "${MYSQL_VERSION}" ]]; then
+		echo "operator ${operator_version} ships no MySQL ${MYSQL_VERSION} images" >&2
+		exit 1
+	fi
+
 	local image_mysql=$(echo ${versions} \
-		| jq -r '.versions[].matrix.mysql | with_entries(select(.key | startswith("'${MYSQL_VERSION}'"))) | .[] | select(.status=="available") | .imagePath' \
-		| sort -r \
+		| jq -r '.versions[].matrix.mysql | with_entries(select(.key | startswith("'${mysql_version}'"))) | .[] | select(.status=="available") | .imagePath' \
+		| sort -Vr \
 		| head -n 1)
 	local image_backup=$(echo ${versions} \
-		| jq -r '.versions[].matrix.backup | with_entries(select(.key | startswith("'${MYSQL_VERSION}'"))) | .[].imagePath' \
-		| sort -r \
+		| jq -r '.versions[].matrix.backup | with_entries(select(.key | startswith("'${mysql_version}'"))) | .[].imagePath' \
+		| sort -Vr \
+		| head -n 1)
+	local image_router=$(echo ${versions} \
+		| jq -r '.versions[].matrix.router | with_entries(select(.key | startswith("'${mysql_version}'"))) | .[].imagePath' \
+		| sort -Vr \
 		| head -n 1)
 
 	local image_orchestrator=$(echo ${versions} | jq -r '.versions[].matrix.orchestrator[].imagePath' | head -n 1)
-	local image_router=$(echo ${versions} | jq -r '.versions[].matrix.orchestrator[].imagePath' | head -n 1)
 	local image_toolkit=$(echo ${versions} | jq -r '.versions[].matrix.toolkit[].imagePath' | head -n 1)
 	local image_haproxy=$(echo ${versions} | jq -r '.versions[].matrix.haproxy[].imagePath' | head -n 1)
 	local image_pmm_client=$(echo ${versions} | jq -r '.versions[].matrix.pmm[].imagePath' | head -n 1)
 	local image_binlog_server=$(echo ${versions} | jq -r '.versions[].matrix.binlogServer[].imagePath' | head -n 1)
+
+	local var
+	for var in image_mysql image_backup image_orchestrator image_router image_toolkit image_haproxy image_pmm_client image_binlog_server; do
+		if [[ -z ${!var} ]]; then
+			echo "failed to get ${var/image_/} image for operator ${operator_version} (MySQL ${mysql_version}) from the version service" >&2
+			exit 1
+		fi
+	done
 
 	curl "https://raw.githubusercontent.com/percona/percona-server-mysql-operator/${git_tag}/deploy/cr.yaml" \
 		-o ${TEMP_DIR}/cr.yaml
@@ -3049,21 +3300,66 @@ run_s3_command() {
 		aws_args+=(--endpoint-url "$endpoint")
 	fi
 
-	local output=$(
-		kubectl run -n "${NAMESPACE}" -i --rm "aws-cli-$(date +%s%N)" \
-			--image=perconalab/awscli \
-			--restart=Never \
-			--env="AWS_ACCESS_KEY_ID=${accessKey}" \
-			--env="AWS_SECRET_ACCESS_KEY=${secretKey}" \
-			--env="AWS_DEFAULT_REGION=${region}" \
-			--env="PYTHONWARNINGS=ignore" \
-			-- \
-			aws --no-verify-ssl "${aws_args[@]}" "$@" \
-			2>/dev/null | grep -v '^pod '
-	)
+	# "kubectl run -i" loses the output when the command exits before kubectl
+	# attaches, so wait for the pod to finish and read its logs instead.
+	local pod="aws-cli-$(date +%s%N)"
+	kubectl run -n "${NAMESPACE}" "${pod}" \
+		--image=perconalab/awscli \
+		--restart=Never \
+		--env="AWS_ACCESS_KEY_ID=${accessKey}" \
+		--env="AWS_SECRET_ACCESS_KEY=${secretKey}" \
+		--env="AWS_DEFAULT_REGION=${region}" \
+		--env="PYTHONWARNINGS=ignore" \
+		--command -- \
+		sh -c '"$@" 2>/dev/null' sh aws --no-verify-ssl "${aws_args[@]}" "$@" \
+		>/dev/null
+
+	local phase i
+	for i in $(seq 1 120); do
+		phase=$(kubectl -n "${NAMESPACE}" get pod "${pod}" -o jsonpath='{.status.phase}' 2>/dev/null)
+		[[ ${phase} == "Succeeded" || ${phase} == "Failed" ]] && break
+		sleep 1
+	done
+
+	local output=$(kubectl -n "${NAMESPACE}" logs "${pod}" 2>/dev/null)
+	kubectl -n "${NAMESPACE}" delete pod "${pod}" --wait=false >/dev/null 2>&1
 	set -x
 
 	echo "$output"
+}
+
+# Runs an aws cli command against the S3 storage of the cluster's binlog server.
+binlog_server_s3_command() {
+	local cluster=$1
+	shift
+
+	local storage
+	storage=$(kubectl -n "${NAMESPACE}" get ps "${cluster}" -o json | jq -c '.spec.backup.pitr.binlogServer.storage.s3')
+
+	run_s3_command \
+		"$(echo "${storage}" | jq -r '.credentialsSecret')" \
+		"$(echo "${storage}" | jq -r '.region')" \
+		"$(echo "${storage}" | jq -r '.endpointUrl')" \
+		"$@"
+}
+
+# Prints the S3 URL of the binlog server storage: s3://<bucket>/<prefix>
+binlog_server_s3_url() {
+	local cluster=$1
+
+	kubectl -n "${NAMESPACE}" get ps "${cluster}" -o json \
+		| jq -r '.spec.backup.pitr.binlogServer.storage.s3 | "s3://\(.bucket)" + ((.prefix // "" | sub("/+$"; "")) as $p | if $p == "" then "" else "/" + $p end)'
+}
+
+# Prints binary log names from the binlog server index, one per line.
+# Binary log names in the index are unique, so duplicates are dropped.
+get_binlog_server_index() {
+	local cluster=$1
+
+	binlog_server_s3_command "${cluster}" s3 cp "$(binlog_server_s3_url "${cluster}")/binlog.index" - \
+		| $sed -e 's#^\./##' \
+		| (grep -E '^[A-Za-z0-9][A-Za-z0-9._-]*$' || :) \
+		| awk '!seen[$0]++'
 }
 
 s3_count_files() {

@@ -1,0 +1,35 @@
+apiVersion: kuttl.dev/v1beta1
+kind: TestStep
+commands:
+  - script: |-
+      set -o errexit
+      set -o xtrace
+
+      source ../../functions
+
+      primary=$(get_primary_from_label)
+      held=$(get_mysql_pods | grep -v "^${primary}$" | tail -1)
+      echo "${held}" > "${TEMP_DIR}/restart-all-held"
+
+      for pod in $(get_mysql_pods); do
+          kubectl -n "${NAMESPACE}" get pod "${pod}" \
+              -o jsonpath='{.status.containerStatuses[?(@.name=="mysql")].restartCount}' \
+              > "${TEMP_DIR}/restart-all-${pod}-restarts"
+          kubectl -n "${NAMESPACE}" exec "${pod}" -c mysql -- sh -c 'cat /var/lib/mysql/bootstrap.log 2>/dev/null | wc -c' \
+              > "${TEMP_DIR}/restart-all-${pod}-log-size"
+      done
+
+      kubectl -n "${NAMESPACE}" exec "${held}" -c mysql -- touch /var/lib/mysql/sleep-forever
+      trap 'kubectl -n "${NAMESPACE}" exec "${held}" -c mysql -- rm -f /var/lib/mysql/sleep-forever || true' EXIT
+
+      for pod in $(get_mysql_pods); do
+          kubectl -n "${NAMESPACE}" exec "${pod}" -c mysql -- pkill -TERM -x mysqld &
+      done
+      wait
+
+      sleep 60
+
+      until kubectl -n "${NAMESPACE}" exec "${held}" -c mysql -- rm -f /var/lib/mysql/sleep-forever; do
+          sleep 5
+      done
+    timeout: 300

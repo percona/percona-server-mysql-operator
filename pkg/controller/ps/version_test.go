@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"reflect"
 	"testing"
 
@@ -713,4 +714,45 @@ func (vs *fakeVS) Start(t *testing.T) error {
 	}()
 
 	return nil
+}
+
+func TestTelemetryEnabled(t *testing.T) {
+	tests := map[string]struct {
+		value      *string
+		want       bool
+		wantErrMsg string
+	}{
+		"unset":                 {value: nil, want: true},
+		"empty":                 {value: new(""), want: true},
+		"blank":                 {value: new("  "), want: true},
+		"true":                  {value: new("true"), want: false},
+		"True":                  {value: new("True"), want: false},
+		"TRUE":                  {value: new("TRUE"), want: false},
+		"1":                     {value: new("1"), want: false},
+		"padded true":           {value: new(" true "), want: false},
+		"false":                 {value: new("false"), want: true},
+		"False":                 {value: new("False"), want: true},
+		"0":                     {value: new("0"), want: true},
+		"invalid keeps enabled": {value: new("yes"), want: true, wantErrMsg: `invalid DISABLE_TELEMETRY value "yes", telemetry stays enabled`},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("DISABLE_TELEMETRY", "")
+			if tt.value == nil {
+				require.NoError(t, os.Unsetenv("DISABLE_TELEMETRY"))
+			} else {
+				t.Setenv("DISABLE_TELEMETRY", *tt.value)
+			}
+
+			assert.Equal(t, tt.want, telemetryEnabled())
+
+			err := ValidateTelemetryEnv()
+			if tt.wantErrMsg != "" {
+				assert.EqualError(t, err, tt.wantErrMsg)
+				return
+			}
+			assert.NoError(t, err)
+		})
+	}
 }

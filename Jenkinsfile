@@ -1,6 +1,7 @@
 region="us-central1-b"
 testUrlPrefix="https://percona-jenkins-artifactory-public.s3.amazonaws.com/cloud-ps-operator"
 tests=[]
+imageBuildFailed=false
 
 void createCluster(String CLUSTER_SUFFIX) {
     withCredentials([string(credentialsId: 'GCP_PROJECT_ID', variable: 'GCP_PROJECT'), file(credentialsId: 'gcloud-key-file', variable: 'CLIENT_SECRET_FILE')]) {
@@ -546,18 +547,28 @@ pipeline {
                         docker_tag_file='results/docker/TAG'
                         mkdir -p $(dirname ${docker_tag_file})
                         echo ${DOCKER_TAG} > "${docker_tag_file}"
+                        build_status=0
                             sg docker -c "
+                                set -e
+                                trap 'docker logout' EXIT
                                 echo '\$PASS' | docker login -u '\$USER' --password-stdin
                                 export RELEASE=0
                                 export IMAGE=\$DOCKER_TAG
                                 ./e2e-tests/build
-                                docker logout
-                            "
+                            " || build_status=$?
                         sudo rm -rf build
+                        exit $build_status
                     '''
                 }
                 stash includes: 'results/docker/TAG', name: 'IMAGE'
                 archiveArtifacts 'results/docker/TAG'
+            }
+            post {
+                failure {
+                    script {
+                        imageBuildFailed = true
+                    }
+                }
             }
         }
         stage('GoLicenseDetector test') {
@@ -570,6 +581,7 @@ pipeline {
                 sh """
                     mkdir -p $WORKSPACE/src/github.com/percona
                     ln -s $WORKSPACE $WORKSPACE/src/github.com/percona/percona-server-mysql-operator
+                    GO_IMAGE_TAG=\$(grep '^go ' $WORKSPACE/go.mod | cut -d' ' -f2)
                     sg docker -c "
                         docker run \
                             --rm \
@@ -577,7 +589,7 @@ pipeline {
                             -w /go/src/github.com/percona/percona-server-mysql-operator \
                             -e GOFLAGS='-buildvcs=false' \
                             -e GO111MODULE=on \
-                            golang:1.27 sh -c '
+                            golang:\${GO_IMAGE_TAG} sh -c '
                                 go install github.com/google/go-licenses@latest;
                                 /go/bin/go-licenses csv github.com/percona/percona-server-mysql-operator/cmd/manager \
                                     | cut -d , -f 3 \
@@ -599,6 +611,7 @@ pipeline {
                 sh '''
                     mkdir -p $WORKSPACE/src/github.com/percona
                     ln -s $WORKSPACE $WORKSPACE/src/github.com/percona/percona-server-mysql-operator
+                    GO_IMAGE_TAG=$(grep '^go ' $WORKSPACE/go.mod | cut -d' ' -f2)
                     sg docker -c "
                         docker run \
                             --rm \
@@ -606,7 +619,7 @@ pipeline {
                             -w /go/src/github.com/percona/percona-server-mysql-operator \
                             -e GOFLAGS='-buildvcs=false' \
                             -e GO111MODULE=on \
-                            golang:1.27 sh -c 'go build -v -o percona-server-mysql-operator github.com/percona/percona-server-mysql-operator/cmd/manager'
+                            golang:${GO_IMAGE_TAG} sh -c 'go build -v -o percona-server-mysql-operator github.com/percona/percona-server-mysql-operator/cmd/manager'
                     "
                 '''
 
@@ -823,14 +836,26 @@ pipeline {
                                 comment.delete()
                             }
                         }
-                        makeReport()
-                        junit testResults: '*.xml', healthScaleFactor: 1.0
-                        archiveArtifacts '*.xml'
+                        if (imageBuildFailed) {
+                            pullRequest.comment("❌ Docker image build failed, e2e tests were not run. See the build log: ${env.BUILD_URL}console\r\n\r\ncommit: ${env.CHANGE_URL}/commits/${env.GIT_COMMIT}")
+                        } else {
+                            makeReport()
+                            junit testResults: '*.xml', healthScaleFactor: 1.0
+                            archiveArtifacts '*.xml'
 
-                        unstash 'IMAGE'
-                        def IMAGE = sh(returnStdout: true, script: "cat results/docker/TAG").trim()
-                        TestsReport = TestsReport + "\r\n\r\ncommit: ${env.CHANGE_URL}/commits/${env.GIT_COMMIT}\r\nimage: `${IMAGE}`\r\n"
-                        pullRequest.comment(TestsReport)
+                            def imageLine
+                            try {
+                                unstash 'IMAGE'
+                                imageLine = "image: `" + sh(returnStdout: true, script: "cat results/docker/TAG").trim() + "`"
+                            } catch (org.jenkinsci.plugins.workflow.steps.FlowInterruptedException exc) {
+                                throw exc
+                            } catch (exc) {
+                                echo "Failed to unstash the image tag: ${exc.message}"
+                                imageLine = "image: not available"
+                            }
+                            TestsReport = TestsReport + "\r\n\r\ncommit: ${env.CHANGE_URL}/commits/${env.GIT_COMMIT}\r\n${imageLine}\r\n"
+                            pullRequest.comment(TestsReport)
+                        }
                     }
                     deleteOldClusters("$CLUSTER_NAME")
                     sh """

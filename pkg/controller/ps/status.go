@@ -185,7 +185,7 @@ func (r *PerconaServerMySQLReconciler) reconcileCRStatus(ctx context.Context, cr
 			}
 		}
 
-		if cr.PiTREnabled() && status.BinlogServer.State != apiv1.StateReady {
+		if cr.PiTREnabled() && !cr.BinlogPurgeInProgress() && status.BinlogServer.State != apiv1.StateReady {
 			status.State = apiv1.StateInitializing
 		}
 

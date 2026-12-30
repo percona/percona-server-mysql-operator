@@ -129,6 +129,7 @@ func printBackup() error {
 			IncrementalBaseBackupName: new("some-backup"),
 			StorageName:               "minio",
 			SourcePod:                 defaults.SourcePod,
+			SourceRole:                apiv1.BackupSourceRolePrimary,
 			StartingDeadlineSeconds:   new(int64(0)),
 			SuspendedDeadlineSeconds:  new(int64(0)),
 		},
@@ -188,7 +189,7 @@ func printRestore() error {
 					},
 				},
 				Type: apiv1.PITRDate,
-				Date: "2024-11-18T11:10:48Z",
+				Date: "2024-11-18 11:10:48",
 				GTID: "a3e5ff70-83e2-11ef-8e57-7a62caf7e1e3:1-36",
 				KeyringSecret: &apiv1.BinlogServerKeyringSecretSelector{
 					Name: "my-binlog-server-keyring-secret",

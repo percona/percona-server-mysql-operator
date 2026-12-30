@@ -12,3 +12,19 @@ commands:
           "-h $(get_haproxy_svc $(get_cluster_name)) -uroot -proot_password")
 
       kubectl create configmap -n "${NAMESPACE}" 03-read-data --from-literal=data="${data}"
+
+      # the binlog server of the previous release uploads binary logs
+      cluster_name=$(get_cluster_name)
+      fill_binlog "-h $(get_haproxy_svc ${cluster_name}) -uroot -proot_password"
+
+      retry=0
+      until index=$(get_binlog_server_index "${cluster_name}") && [[ $(echo "${index}" | grep -c .) -ge 2 ]]; do
+          sleep 10
+          retry=$((retry + 1))
+          if [[ ${retry} -ge 30 ]]; then
+              echo "binlog server did not upload binary logs before the upgrade"
+              exit 1
+          fi
+      done
+      kubectl create configmap -n "${NAMESPACE}" 03-binlog-index --from-literal=index="${index}"
+    timeout: 900

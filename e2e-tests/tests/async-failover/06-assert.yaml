@@ -17,9 +17,12 @@ commands:
           exit 1
       fi
 
-      blocked=$(get_cluster_condition "${cluster}" AsyncFailoverBlocked)
-      if [[ ${blocked} != "True" ]]; then
-          echo "AsyncFailoverBlocked is '${blocked}' while the cluster has no primary, expected True"
+      writable=$(get_cluster_condition "${cluster}" PrimaryWritable)
+      reason=$(get_cluster_condition_reason "${cluster}" PrimaryWritable)
+      in_progress=$(get_cluster_condition "${cluster}" FailoverInProgress)
+      if [[ ${writable} != "False" || ${reason} != "FailoverAborted" || -n ${in_progress} ]]; then
+          kubectl -n "${NAMESPACE}" get ps "${cluster}" -o jsonpath='{.status.conditions}'
+          echo "PrimaryWritable is '${writable}/${reason}' and FailoverInProgress '${in_progress}' while the failover is blocked, expected False/FailoverAborted and none"
           exit 1
       fi
 

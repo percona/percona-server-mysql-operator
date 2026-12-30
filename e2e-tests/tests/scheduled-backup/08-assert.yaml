@@ -15,3 +15,15 @@ commands:
         echo "Waiting successful backup with storage $storage_name"
         sleep 5
       done
+
+      # The storage-1 schedule has no sourceRole, so backups default to the primary.
+      source ../../functions
+      for name in $(kubectl get ps-backup -n "$NAMESPACE" -o json \
+        | jq -r --arg storage "$storage_name" '
+          .items[]
+          | select(.spec.storageName == $storage)
+          | select(.status.state == "Succeeded")
+          | .metadata.name'); do
+        check_backup_source_role "$name" primary || exit 1
+      done
+

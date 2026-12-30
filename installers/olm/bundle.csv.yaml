@@ -114,7 +114,7 @@ spec:
 
     * Fully automated minor version updates (Smart Update)
 
-    * Support MySQL versions 8.0 and 8.4
+    * Support MySQL versions 8.0, 8.4 and 9.7
 
     ### Before You Start
 

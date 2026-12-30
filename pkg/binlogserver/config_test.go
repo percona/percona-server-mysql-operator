@@ -1,6 +1,7 @@
 package binlogserver
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -163,6 +164,101 @@ func TestGetConfigurationEncryptionValidation(t *testing.T) {
 			require.ErrorContains(t, err, tt.expectedError)
 			assert.Nil(t, keyringCfg)
 			assert.Nil(t, encryptionCfg)
+		})
+	}
+}
+
+func TestGetConfigurationInstanceAndReplicationSource(t *testing.T) {
+	objs := func(cr *apiv1.PerconaServerMySQL) []client.Object {
+		return []client.Object{
+			&corev1.Secret{
+				Name: "s3-creds-secret", Namespace: "ns",
+				Data: map[string][]byte{
+					secret.CredentialsAWSAccessKey: []byte("access-key"),
+					secret.CredentialsAWSSecretKey: []byte("secret-key"),
+				},
+			},
+			&corev1.Secret{
+				Name: cr.InternalSecretName(), Namespace: "ns",
+				Data: map[string][]byte{
+					string(apiv1.UserReplication): []byte("replication-pass"),
+				},
+			},
+		}
+	}
+
+	tests := map[string]struct {
+		crVersion string
+		sslMode   string
+		expected  *ReplicationSource
+	}{
+		"ssl enabled": {
+			sslMode: "verify_identity",
+			expected: &ReplicationSource{
+				Port:                   ReplicationSourcePort,
+				ServerID:               100,
+				ServerUUID:             "168842d6-49c7-5eed-a19c-565130b459bd",
+				ReadTimeout:            30,
+				WriteTimeout:           30,
+				RequireSecureTransport: true,
+				SSL: &ReplicationSourceSSL{
+					Cert: "/etc/mysql/mysql-tls-secret/tls.crt",
+					Key:  "/etc/mysql/mysql-tls-secret/tls.key",
+				},
+				Authentication: ReplicationSourceAuthentication{
+					User:     "replication",
+					Password: "e27858cf49778532fe7fad48e84020dbd872b7f924b033235f67deb3054e5495",
+					Plugin:   "caching_sha2_password",
+				},
+			},
+		},
+		"ssl disabled": {
+			sslMode: "disabled",
+			expected: &ReplicationSource{
+				Port:         ReplicationSourcePort,
+				ServerID:     100,
+				ServerUUID:   "168842d6-49c7-5eed-a19c-565130b459bd",
+				ReadTimeout:  30,
+				WriteTimeout: 30,
+				Authentication: ReplicationSourceAuthentication{
+					User:     "replication",
+					Password: "e27858cf49778532fe7fad48e84020dbd872b7f924b033235f67deb3054e5495",
+					Plugin:   "caching_sha2_password",
+				},
+			},
+		},
+		"crVersion before 1.4.0": {
+			crVersion: "1.3.0",
+			sslMode:   "verify_identity",
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			cr := newTestCR("cluster", "ns")
+			if tt.crVersion != "" {
+				cr.Spec.CRVersion = tt.crVersion
+			}
+			spec := cr.Spec.Backup.PiTR.BinlogServer
+			spec.SSLMode = tt.sslMode
+			spec.SetDefaults()
+
+			cfg, err := GetConfiguration(t.Context(), newConfigTestClient(t, objs(cr)...), cr, spec)
+			require.NoError(t, err)
+
+			if tt.expected == nil {
+				assert.Nil(t, cfg.Instance)
+				assert.Nil(t, cfg.ReplicationSource)
+
+				data, err := json.Marshal(cfg)
+				require.NoError(t, err)
+				assert.NotContains(t, string(data), `"instance"`)
+				assert.NotContains(t, string(data), `"replication_source"`)
+				return
+			}
+
+			assert.Equal(t, &Instance{LocalSettingsPath: BufferMountPath}, cfg.Instance)
+			assert.Equal(t, tt.expected, cfg.ReplicationSource)
 		})
 	}
 }

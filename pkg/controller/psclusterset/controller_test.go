@@ -18,6 +18,7 @@ import (
 	"github.com/stretchr/testify/require"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -1266,4 +1267,19 @@ func TestReconciler_reconcileErrorCondition(t *testing.T) {
 			tc.asserts(t, observed)
 		})
 	}
+}
+
+func TestClustersetRole(t *testing.T) {
+	pcs := &apiv1.PerconaServerMySQLClusterSet{Name: "cs", Namespace: "ns"}
+
+	role := clustersetRole(pcs)
+
+	assert.Equal(t, "cs-clusterset", role.Name)
+	assert.Equal(t, "ns", role.Namespace)
+	assert.Equal(t, []rbacv1.PolicyRule{
+		{APIGroups: []string{""}, Resources: []string{"pods"}, Verbs: []string{"get", "list"}},
+		{APIGroups: []string{""}, Resources: []string{"pods/exec"}, Verbs: []string{"get", "create"}},
+		{APIGroups: []string{""}, Resources: []string{"secrets"}, Verbs: []string{"get"}},
+		{APIGroups: []string{apiv1.GroupVersion.Group}, Resources: []string{"perconaservermysqlclustersets"}, Verbs: []string{"get"}},
+	}, role.Rules)
 }

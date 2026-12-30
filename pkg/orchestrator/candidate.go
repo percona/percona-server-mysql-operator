@@ -1,6 +1,14 @@
 package orchestrator
 
-import "sort"
+import (
+	"cmp"
+	"slices"
+	"strings"
+
+	"github.com/pkg/errors"
+
+	"github.com/percona/percona-server-mysql-operator/pkg/mysql/gtid"
+)
 
 // ReplicasOf returns the instances replicating from host.
 func ReplicasOf(instances []*Instance, host string) []*Instance {
@@ -15,50 +23,99 @@ func ReplicasOf(instances []*Instance, host string) []*Instance {
 	return replicas
 }
 
-// BestCandidate returns the replica best suited for promotion, whichever
-// instance it currently replicates from. It is the pick for a promotion forced
-// by hand, where the old primary may be gone from the topology already.
-func BestCandidate(instances []*Instance) (InstanceKey, bool) {
-	replicas := make([]*Instance, 0, len(instances))
+var ErrDivergedReplicas = errors.New("no replica holds every transaction of the others")
 
-	for _, instance := range instances {
-		if instance.MasterKey.Hostname != "" {
-			replicas = append(replicas, instance)
+// MostUpToDate returns the replica with the least to catch up on.
+func MostUpToDate(replicas []*Instance) (InstanceKey, error) {
+	if len(replicas) == 0 {
+		return InstanceKey{}, errors.New("no replicas to rank")
+	}
+
+	tier := replicas
+
+	sets := make(map[*Instance]gtid.Set, len(tier))
+	for _, replica := range tier {
+		set, err := gtid.Parse(replica.ExecutedGtidSet)
+		if err != nil {
+			return InstanceKey{}, errors.Wrapf(err, "parse executed GTID set of %s", replica.Key.Hostname)
+		}
+		sets[replica] = set
+	}
+
+	clean := make(map[*Instance]gtid.Set, len(tier))
+	errant := make(map[*Instance]bool, len(tier))
+	for _, replica := range tier {
+		own, err := errantTransactions(replica, sets, tier)
+		if err != nil {
+			return InstanceKey{}, err
+		}
+		clean[replica] = sets[replica].Subtract(own)
+		errant[replica] = !own.IsEmpty()
+	}
+
+	complete := make([]*Instance, 0, len(tier))
+	for _, candidate := range tier {
+		holdsAll := true
+		for _, peer := range tier {
+			if peer != candidate && !clean[peer].IsSubsetOf(clean[candidate]) {
+				holdsAll = false
+				break
+			}
+		}
+		if holdsAll {
+			complete = append(complete, candidate)
 		}
 	}
 
-	if len(replicas) == 0 {
-		return InstanceKey{}, false
+	if len(complete) == 0 {
+		hosts := make([]string, 0, len(tier))
+		for _, replica := range tier {
+			hosts = append(hosts, replica.Key.Hostname)
+		}
+		return InstanceKey{}, errors.Wrapf(ErrDivergedReplicas, "%v", hosts)
 	}
 
-	return MostUpToDate(replicas), true
+	return slices.MinFunc(complete, func(a, b *Instance) int {
+		return cmp.Or(
+			cmp.Compare(rank(errant[a]), rank(errant[b])),
+			cmp.Compare(rank(len(a.Problems) > 0), rank(len(b.Problems) > 0)),
+			comparePromotion(a, b),
+		)
+	}).Key, nil
 }
 
-// MostUpToDate returns the replica with the least to catch up on.
-func MostUpToDate(replicas []*Instance) InstanceKey {
-	sort.SliceStable(replicas, func(i, j int) bool {
-		return betterCandidate(replicas[i], replicas[j])
-	})
+const _maxGNO = "9223372036854775806"
 
-	return replicas[0].Key
+func errantTransactions(replica *Instance, sets map[*Instance]gtid.Set, tier []*Instance) (gtid.Set, error) {
+	if replica.ServerUUID == "" {
+		return gtid.Set{}, nil
+	}
+
+	own, err := gtid.Parse(replica.ServerUUID + ":1-" + _maxGNO)
+	if err != nil {
+		return nil, errors.Wrapf(err, "parse server UUID of %s", replica.Key.Hostname)
+	}
+
+	others := make(gtid.Set)
+	for _, peer := range tier {
+		if peer != replica {
+			others.AddSet(sets[peer])
+		}
+	}
+
+	return sets[replica].Intersect(own).Subtract(others), nil
 }
 
-func betterCandidate(a, b *Instance) bool {
-	if (len(a.Problems) == 0) != (len(b.Problems) == 0) {
-		return len(a.Problems) == 0
+func rank(worse bool) int {
+	if worse {
+		return 1
 	}
-
-	if a.ExecBinlogCoordinates != b.ExecBinlogCoordinates {
-		return ahead(a.ExecBinlogCoordinates, b.ExecBinlogCoordinates)
-	}
-
-	return a.Key.Hostname < b.Key.Hostname
+	return 0
 }
 
-func ahead(a, b BinlogCoordinates) bool {
-	if a.LogFile != b.LogFile {
-		return a.LogFile > b.LogFile
-	}
-
-	return a.LogPos > b.LogPos
+func comparePromotion(a, b *Instance) int {
+	return cmp.Or(
+		b.ExecBinlogCoordinates.compare(a.ExecBinlogCoordinates),
+		strings.Compare(a.Key.Hostname, b.Key.Hostname),
+	)
 }

@@ -3,7 +3,6 @@ package ps
 import (
 	"context"
 	"fmt"
-	"strings"
 
 	"github.com/pkg/errors"
 	corev1 "k8s.io/api/core/v1"
@@ -45,11 +44,18 @@ func (r *PerconaServerMySQLReconciler) reconcileGRMySQLPrimaryLabel(ctx context.
 		return errors.Wrap(err, "get topology")
 	}
 
-	primaryPodName, err := podNameFromFQDN(top.Primary)
-	if err != nil {
-		logger.Error(err, "get primary pod name")
+	if top.Primary == "" {
+		return nil
 	}
-	if primaryPodName == "" {
+
+	advertised, err := r.advertisedAddresses(ctx, cr)
+	if err != nil {
+		return errors.Wrap(err, "get advertised addresses")
+	}
+
+	primaryPodName, ok := mysql.PodNameFromMemberAddress(cr, top.Primary, advertised)
+	if !ok {
+		logger.Error(errors.Errorf("no pod matches address %q", top.Primary), "get primary pod name")
 		return nil
 	}
 
@@ -91,14 +97,6 @@ func (r *PerconaServerMySQLReconciler) reconcileGRMySQLPrimaryLabel(ctx context.
 	return nil
 }
 
-func podNameFromFQDN(fqdn string) (string, error) {
-	hh := strings.Split(fqdn, ".")
-	if len(hh) == 0 {
-		return "", errors.New("can't parse FQDN")
-	}
-	return hh[0], nil
-}
-
 // removePrimaryLabel removes the primary label from a pod
 func (r *PerconaServerMySQLReconciler) removePrimaryLabel(ctx context.Context, pod *corev1.Pod) error {
 	return k8sretry.RetryOnConflict(k8sretry.DefaultRetry, func() error {
@@ -123,6 +121,41 @@ func (r *PerconaServerMySQLReconciler) removePrimaryLabel(ctx context.Context, p
 
 		return nil
 	})
+}
+
+// ensurePrimaryLabel makes the pod named primary the only one with the primary
+// label. A hook that failed half-way can leave the label on the old primary.
+func (r *PerconaServerMySQLReconciler) ensurePrimaryLabel(ctx context.Context, pods []corev1.Pod, primary string) error {
+	log := logf.FromContext(ctx)
+
+	var primaryPod *corev1.Pod
+	for i := range pods {
+		if pods[i].Name == primary {
+			primaryPod = &pods[i]
+			break
+		}
+	}
+	if primaryPod == nil {
+		return nil
+	}
+
+	for i := range pods {
+		if pods[i].Name == primary || pods[i].Labels[naming.LabelMySQLPrimary] != "true" {
+			continue
+		}
+
+		log.Info("Removing primary label", "pod", pods[i].Name, "primary", primary)
+		if err := r.removePrimaryLabel(ctx, &pods[i]); err != nil {
+			return errors.Wrapf(err, "remove primary label from %s", pods[i].Name)
+		}
+	}
+
+	if primaryPod.Labels[naming.LabelMySQLPrimary] == "true" {
+		return nil
+	}
+
+	log.Info("Labeling primary pod", "primary", primary)
+	return r.assignPrimaryLabel(ctx, primaryPod)
 }
 
 // assignPrimaryLabel assigns the primary label to a pod

@@ -42,7 +42,7 @@ func TestEnsureService(t *testing.T) {
 			cr: &apiv1.PerconaServerMySQL{
 				Name:      "test-cr",
 				Namespace: "default",
-				UID:       "test-uid",
+				UID:       types.UID("test-uid"),
 				Spec:      apiv1.PerconaServerMySQLSpec{},
 			},
 			svc: &corev1.Service{
@@ -71,7 +71,7 @@ func TestEnsureService(t *testing.T) {
 			cr: &apiv1.PerconaServerMySQL{
 				Name:      "test-cr",
 				Namespace: "default",
-				UID:       "test-uid",
+				UID:       types.UID("test-uid"),
 				Spec: apiv1.PerconaServerMySQLSpec{
 					IgnoreAnnotations: []string{"ignore.me"},
 				},
@@ -104,7 +104,7 @@ func TestEnsureService(t *testing.T) {
 			cr: &apiv1.PerconaServerMySQL{
 				Name:      "test-cr",
 				Namespace: "default",
-				UID:       "test-uid",
+				UID:       types.UID("test-uid"),
 				Spec:      apiv1.PerconaServerMySQLSpec{},
 			},
 			svc: &corev1.Service{
@@ -155,7 +155,7 @@ func TestEnsureService(t *testing.T) {
 			cr: &apiv1.PerconaServerMySQL{
 				Name:      "test-cr",
 				Namespace: "default",
-				UID:       "test-uid",
+				UID:       types.UID("test-uid"),
 				Spec:      apiv1.PerconaServerMySQLSpec{},
 			},
 			svc: &corev1.Service{
@@ -198,7 +198,7 @@ func TestEnsureService(t *testing.T) {
 			cr: &apiv1.PerconaServerMySQL{
 				Name:      "test-cr",
 				Namespace: "default",
-				UID:       "test-uid",
+				UID:       types.UID("test-uid"),
 				Spec: apiv1.PerconaServerMySQLSpec{
 					IgnoreAnnotations: []string{"ignore.annotation"},
 				},
@@ -245,7 +245,7 @@ func TestEnsureService(t *testing.T) {
 			cr: &apiv1.PerconaServerMySQL{
 				Name:      "test-cr",
 				Namespace: "default",
-				UID:       "test-uid",
+				UID:       types.UID("test-uid"),
 				Spec: apiv1.PerconaServerMySQLSpec{
 					IgnoreLabels: []string{"ignore.label"},
 				},
@@ -367,7 +367,6 @@ func TestEqualMetadata(t *testing.T) {
 						"test-fin-1",
 					},
 
-					SelfLink:        "selflink1",
 					UID:             "uid1",
 					ResourceVersion: "resourceVer1",
 					Generation:      1,
@@ -404,7 +403,6 @@ func TestEqualMetadata(t *testing.T) {
 						"test-fin-1",
 					},
 
-					SelfLink:        "selflink2",
 					UID:             "uid2",
 					ResourceVersion: "resourceVer2",
 					Generation:      2,
@@ -570,7 +568,7 @@ func TestEnsureObjectWithHash(t *testing.T) {
 	cr := &apiv1.PerconaServerMySQL{
 		Name:      "test-cr",
 		Namespace: "default",
-		UID:       "test-uid",
+		UID:       types.UID("test-uid"),
 		Spec: apiv1.PerconaServerMySQLSpec{
 			CRVersion: version.Version(),
 		},
@@ -625,7 +623,7 @@ func TestEnsureObjectWithHash(t *testing.T) {
 					APIVersion:         "ps.percona.com/v1",
 					Kind:               "PerconaServerMySQL",
 					Name:               "test-cr",
-					UID:                "test-uid",
+					UID:                types.UID("test-uid"),
 					Controller:         new(true),
 					BlockOwnerDeletion: new(true),
 				},
@@ -679,7 +677,7 @@ func TestEnsureObjectWithHash(t *testing.T) {
 					APIVersion:         "ps.percona.com/v1",
 					Kind:               "PerconaServerMySQL",
 					Name:               "test-cr",
-					UID:                "test-uid",
+					UID:                types.UID("test-uid"),
 					Controller:         new(true),
 					BlockOwnerDeletion: new(true),
 				},
@@ -962,4 +960,53 @@ func captureStdout(t *testing.T, fn func()) string {
 	out, err := io.ReadAll(r)
 	require.NoError(t, err)
 	return string(out)
+}
+
+func TestIsPodReady(t *testing.T) {
+	cond := func(typ corev1.PodConditionType, s corev1.ConditionStatus) corev1.PodCondition {
+		return corev1.PodCondition{Type: typ, Status: s}
+	}
+
+	tests := map[string]struct {
+		phase      corev1.PodPhase
+		conditions []corev1.PodCondition
+		want       bool
+	}{
+		"ready": {
+			phase:      corev1.PodRunning,
+			conditions: []corev1.PodCondition{cond(corev1.PodReady, corev1.ConditionTrue), cond(corev1.ContainersReady, corev1.ConditionTrue)},
+			want:       true,
+		},
+		"no PodReady reported": {
+			phase:      corev1.PodRunning,
+			conditions: []corev1.PodCondition{cond(corev1.ContainersReady, corev1.ConditionTrue)},
+			want:       true,
+		},
+		"on a lost node": {
+			phase:      corev1.PodRunning,
+			conditions: []corev1.PodCondition{cond(corev1.PodReady, corev1.ConditionFalse), cond(corev1.ContainersReady, corev1.ConditionTrue)},
+		},
+		"containers not ready": {
+			phase:      corev1.PodRunning,
+			conditions: []corev1.PodCondition{cond(corev1.PodReady, corev1.ConditionTrue), cond(corev1.ContainersReady, corev1.ConditionFalse)},
+		},
+		"no conditions reported": {
+			phase: corev1.PodRunning,
+		},
+		"no ContainersReady reported": {
+			phase:      corev1.PodRunning,
+			conditions: []corev1.PodCondition{cond(corev1.PodReady, corev1.ConditionTrue)},
+		},
+		"not running": {
+			phase:      corev1.PodPending,
+			conditions: []corev1.PodCondition{cond(corev1.PodReady, corev1.ConditionTrue), cond(corev1.ContainersReady, corev1.ConditionTrue)},
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			pod := corev1.Pod{Status: corev1.PodStatus{Phase: tt.phase, Conditions: tt.conditions}}
+			assert.Equal(t, tt.want, IsPodReady(pod))
+		})
+	}
 }

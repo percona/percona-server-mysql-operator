@@ -1,0 +1,37 @@
+apiVersion: kuttl.dev/v1beta1
+kind: TestAssert
+timeout: 420
+commands:
+  - script: |-
+      set -o errexit
+
+      source ../../functions
+
+      cluster=$(get_cluster_name)
+      restarted=$(cat "${TEMP_DIR}/manual-recovery-restarted")
+
+      kubectl -n "${NAMESPACE}" wait pod "${restarted}" --for=condition=Ready --timeout=300s
+
+      offset=$(($(cat "${TEMP_DIR}/manual-recovery-log-size-before") + 1))
+      log=$(kubectl -n "${NAMESPACE}" exec "${restarted}" -c mysql -- sh -c "tail -c +${offset} /var/lib/mysql/bootstrap.log")
+      if ! echo "${log}" | grep -q "is unreachable"; then
+          echo "${restarted} bootstrapped without skipping an unreachable peer:"
+          echo "${log}"
+          exit 1
+      fi
+      if echo "${log}" | grep -q "bootstrap failed"; then
+          echo "${restarted} failed a bootstrap attempt before succeeding:"
+          echo "${log}"
+          exit 1
+      fi
+
+      run_mysql "INSERT myDB.myTable (id) VALUES (101100)" "-h $(get_haproxy_svc "${cluster}")"
+      retry=0
+      until [[ $(run_mysql "SELECT COUNT(*) FROM myDB.myTable WHERE id = 101100" "-h ${restarted}.${cluster}-mysql") == "1" ]]; do
+          if [[ ${retry} -ge 24 ]]; then
+              echo "${restarted} never received row 101100"
+              exit 1
+          fi
+          sleep 5
+          retry=$((retry + 1))
+      done

@@ -7,6 +7,7 @@ import (
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/utils/ptr"
 
 	apiv1 "github.com/percona/percona-server-mysql-operator/api/v1"
@@ -448,4 +449,27 @@ func TestPodService(t *testing.T) {
 			assert.Equal(t, cr.Spec.Orchestrator.Expose.InternalTrafficPolicy, service.Spec.InternalTrafficPolicy)
 		})
 	}
+}
+
+func TestRBAC(t *testing.T) {
+	cr := &apiv1.PerconaServerMySQL{Name: "cluster", Namespace: "ns"}
+	cr.SetGroupVersionKind(apiv1.GroupVersion.WithKind("PerconaServerMySQL"))
+	const name = "percona-server-mysql-operator-orchestrator"
+
+	role, binding, sa := RBAC(cr)
+
+	assert.Equal(t, name, role.Name)
+	assert.Equal(t, "ns", role.Namespace)
+	assert.Equal(t, []rbacv1.PolicyRule{
+		{APIGroups: []string{""}, Resources: []string{"pods"}, Verbs: []string{"get", "list", "patch"}},
+		{APIGroups: []string{""}, Resources: []string{"pods/exec"}, Verbs: []string{"get", "create"}},
+		{APIGroups: []string{apiv1.GroupVersion.Group}, Resources: []string{"perconaservermysqls"}, Verbs: []string{"get"}},
+		{APIGroups: []string{""}, Resources: []string{"events"}, Verbs: []string{"create"}},
+	}, role.Rules)
+
+	assert.Equal(t, name, sa.Name)
+	assert.Equal(t, "ns", sa.Namespace)
+
+	assert.Equal(t, rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: name}, binding.RoleRef)
+	assert.Equal(t, []rbacv1.Subject{{Kind: "ServiceAccount", Name: name}}, binding.Subjects)
 }

@@ -27,7 +27,7 @@ commands:
           | yq eval '.spec.mysql.clusterType="group-replication"' - \
           | yq eval '.spec.proxy.router.enabled=false' - \
           | yq eval '.spec.proxy.haproxy.enabled=true' - \
-          | yq eval '.spec.backup.pitr.enabled=false' - \
+          | yq eval '.spec.backup.pitr.enabled=true' - \
           | yq eval '.spec.backup.pitr.binlogServer.storage.s3.bucket="operator-testing"' - \
           | yq eval '.spec.backup.pitr.binlogServer.storage.s3.prefix="binlogs"' - \
           | yq eval '.spec.backup.pitr.binlogServer.storage.s3.credentialsSecret="s3-secret"' - \
@@ -39,4 +39,5 @@ commands:
           | yq eval '.spec.backup.pitr.binlogServer.readTimeout=10' - \
           | yq eval '.spec.backup.pitr.binlogServer.writeTimeout=10' - \
           | yq eval '.spec.backup.pitr.binlogServer.idleTime=3' - \
+          | yq eval '.spec.backup.pitr.binlogServer.rewriteFileSize="16K"' - \
           | kubectl -n "${NAMESPACE}" apply -f -

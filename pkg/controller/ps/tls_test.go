@@ -355,6 +355,105 @@ var _ = Describe("TLS issuer kind handling", Ordered, func() {
 
 		Expect(testReconciler.checkTLSIssuer(ctx, cr)).To(Succeed())
 	})
+
+	It("updates certificate issuerRef when switching from ClusterIssuer to Issuer", func(ctx SpecContext) {
+		const crName = "tls-kind-switch"
+		const ns = "tls-kind-switch"
+
+		cr, err := readDefaultCR(crName, ns)
+		Expect(err).NotTo(HaveOccurred())
+		cr.Spec.TLS = &apiv1.TLSSpec{
+			IssuerConf: &cmmeta.IssuerReference{
+				Name:  clusterIssuerName,
+				Kind:  cm.ClusterIssuerKind,
+				Group: "cert-manager.io",
+			},
+		}
+
+		nsObj := &corev1.Namespace{Name: ns}
+		Expect(k8sClient.Create(ctx, nsObj)).To(Succeed())
+		DeferCleanup(func(cleanupCtx SpecContext) {
+			_ = k8sClient.Delete(cleanupCtx, nsObj)
+		})
+
+		Expect(k8sClient.Create(ctx, cr)).To(Succeed())
+
+		// There is no cert-manager controller in envtest, so waitForCert never
+		// observes a Ready certificate. Keep the wait short and expect an error.
+		r := reconciler()
+		r.CertWaitPoll = 100 * time.Millisecond
+		r.CertWaitTimeout = 500 * time.Millisecond
+
+		err = r.ensureTLSSecret(ctx, cr)
+		Expect(err).To(HaveOccurred())
+
+		cert := &cm.Certificate{}
+		certNN := types.NamespacedName{Name: cr.Name + "-ssl", Namespace: ns}
+		Eventually(func(g Gomega) {
+			err := k8sClient.Get(ctx, certNN, cert)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(cert.Spec.IssuerRef.Name).To(Equal(clusterIssuerName))
+			g.Expect(cert.Spec.IssuerRef.Kind).To(Equal(cm.ClusterIssuerKind))
+			g.Expect(cert.Spec.IssuerRef.Group).To(Equal("cert-manager.io"))
+		}, 5*time.Second, 200*time.Millisecond).Should(Succeed())
+
+		// Simulate the secret cert-manager issues for the ClusterIssuer-backed
+		// Certificate. It is not owned by the CR and carries ClusterIssuer
+		// annotations, which is what made the operator treat it as user-provided.
+		sslSecret := &corev1.Secret{
+			Name:      cr.Spec.SSLSecretName,
+			Namespace: ns,
+			Labels: map[string]string{
+				cm.PartOfCertManagerControllerLabelKey: "true",
+			},
+			Annotations: map[string]string{
+				cm.CertificateNameKey:       cr.Name + "-ssl",
+				cm.IssuerNameAnnotationKey:  clusterIssuerName,
+				cm.IssuerKindAnnotationKey:  cm.ClusterIssuerKind,
+				cm.IssuerGroupAnnotationKey: "cert-manager.io",
+			},
+			Type: corev1.SecretTypeTLS,
+			Data: map[string][]byte{
+				corev1.TLSCertKey:       []byte("dummy"),
+				corev1.TLSPrivateKeyKey: []byte("dummy"),
+			},
+		}
+		Expect(k8sClient.Create(ctx, sslSecret)).To(Succeed())
+
+		nsIssuer := &cm.Issuer{
+			Name: issuerName, Namespace: ns,
+			Spec: cm.IssuerSpec{
+				IssuerConfig: cm.IssuerConfig{SelfSigned: &cm.SelfSignedIssuer{}},
+			},
+		}
+		Expect(k8sClient.Create(ctx, nsIssuer)).To(Succeed())
+		DeferCleanup(func(cleanupCtx SpecContext) {
+			_ = k8sClient.Delete(cleanupCtx, nsIssuer)
+		})
+
+		latest := &apiv1.PerconaServerMySQL{}
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: crName, Namespace: ns}, latest)).To(Succeed())
+		latest.Spec.TLS.IssuerConf = &cmmeta.IssuerReference{
+			Name:  issuerName,
+			Kind:  cm.IssuerKind,
+			Group: "cert-manager.io",
+		}
+		Expect(k8sClient.Update(ctx, latest)).To(Succeed())
+
+		// The existing ClusterIssuer-issued secret must not be treated as
+		// user-created: ensureTLSSecret has to proceed to cert-manager (and fail
+		// in waitForCert) instead of returning early with nil.
+		err = r.ensureTLSSecret(ctx, latest)
+		Expect(err).To(HaveOccurred())
+
+		Eventually(func(g Gomega) {
+			err := k8sClient.Get(ctx, certNN, cert)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(cert.Spec.IssuerRef.Name).To(Equal(issuerName))
+			g.Expect(cert.Spec.IssuerRef.Kind).To(Equal(cm.IssuerKind))
+			g.Expect(cert.Spec.IssuerRef.Group).To(Equal("cert-manager.io"))
+		}, 5*time.Second, 200*time.Millisecond).Should(Succeed())
+	})
 })
 
 type forbiddenClusterIssuerGetClient struct {

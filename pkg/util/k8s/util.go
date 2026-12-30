@@ -90,7 +90,7 @@ func GetRunningBackup(
 	return nil, nil
 }
 
-func IsRestoreActive(ctx context.Context, cl client.Client, restoreName, namespace string) (bool, error) {
+func IsRestoreActive(ctx context.Context, cl client.Reader, restoreName, namespace string) (bool, error) {
 	if restoreName == "" {
 		return false, nil
 	}

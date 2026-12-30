@@ -89,6 +89,10 @@ func main() {
 
 	setupLog.Info("Build info", "GitCommit", GitCommit, "BuildTime", BuildTime)
 
+	if ps.ValidateTelemetryEnv() != nil {
+		setupLog.Info("Invalid DISABLE_TELEMETRY value, telemetry stays enabled", "value", os.Getenv("DISABLE_TELEMETRY"))
+	}
+
 	ctx := ctrl.SetupSignalHandler()
 
 	options, err := configureOptions(metricsAddrFlag, probeAddrFlag, enableLeaderElectionFlag)
@@ -139,6 +143,7 @@ func main() {
 		Recorder:      mgr.GetEventRecorderFor("ps-controller"),
 		ClientCmd:     cliCmd,
 		Crons:         ps.NewCronRegistry(),
+		APIReader:     mgr.GetAPIReader(),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "ps-controller")
 		os.Exit(1)
@@ -160,6 +165,7 @@ func main() {
 		ServerVersion:    serverVersion,
 		ClientCmd:        cliCmd,
 		NewStorageClient: storage.NewClient,
+		APIReader:        mgr.GetAPIReader(),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "PerconaServerMySQLRestore")
 		os.Exit(1)
