@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -454,6 +455,11 @@ func mysqlPod(name, ip string) *corev1.Pod {
 	}
 }
 
+func markTerminating(pod *corev1.Pod) {
+	pod.DeletionTimestamp = new(metav1.Now())
+	pod.Finalizers = []string{"test"}
+}
+
 func clusterPods() []*corev1.Pod {
 	return []*corev1.Pod{
 		newOrcPod(),
@@ -538,6 +544,7 @@ func TestClusterFailover(t *testing.T) {
 	tests := map[string]struct {
 		instances   []*orchestrator.Instance
 		noneStarted bool
+		terminating bool
 		worker      func(pod string, args []string) error
 		failed      []string
 		wantErr     error
@@ -584,7 +591,12 @@ func TestClusterFailover(t *testing.T) {
 		},
 		"no replica has started": {
 			noneStarted: true,
-			wantErr:     errNoStartedReplica,
+			wantErr:     errNoPromotableReplica,
+			wantCalls:   []string{clusterEndpoint},
+		},
+		"every replica is being deleted": {
+			terminating: true,
+			wantErr:     errNoPromotableReplica,
 			wantCalls:   []string{clusterEndpoint},
 		},
 	}
@@ -607,6 +619,11 @@ func TestClusterFailover(t *testing.T) {
 			if tt.noneStarted {
 				for _, pod := range pods[2:] {
 					pod.Status.ContainerStatuses[0].Started = new(false)
+				}
+			}
+			if tt.terminating {
+				for _, pod := range pods[2:] {
+					markTerminating(pod)
 				}
 			}
 			c := testCluster(t, api, pods)
@@ -635,6 +652,22 @@ func TestClusterFailover(t *testing.T) {
 
 		require.Greater(t, len(api.calls), 1)
 		assert.InDelta(t, 30*time.Minute, workerBudget(t, api.calls[1]), float64(time.Minute))
+	})
+
+	t.Run("the most up to date replica is being deleted", func(t *testing.T) {
+		api := testOrcAPI()
+		pods := clusterPods()
+		markTerminating(pods[2])
+		c := testCluster(t, api, pods)
+
+		require.NoError(t, c.failover(t.Context(), testGate(t), deadSource, "", time.Now().Add(time.Hour), apiv1.FailoverPolicyAbort))
+
+		require.Len(t, api.calls, 5)
+		assert.True(t, strings.HasPrefix(api.calls[1], "worker cluster1-mysql-2 -source "+deadSource+" -timeout "), api.calls[1])
+		assert.Equal(t, []string{
+			"api/register-candidate/" + bestReplica + "/3306/must_not",
+			"api/register-candidate/" + otherReplica + "/3306/prefer",
+		}, api.calls[3:])
 	})
 
 	t.Run("the source pod is gone and the budget is spent waiting for it", func(t *testing.T) {

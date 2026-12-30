@@ -144,7 +144,7 @@ Nothing in the hook makes the source writable. Once the recovery is abandoned an
 
 ## Orchestrating the failover via Orchestrator's hooks
 
-Orchestrator runs the `cmd/orc-handler` binary for failover in `PreFailoverProcesses` hook. The hook only runs in the current raft leader. `orc-handler` is responsible for picking a suitable candidate for failover and running `cmd/failover` in the candidate's `mysql` container through the Kubernetes exec API (the same API `kubectl exec` uses, called directly from `orc-handler`).
+Orchestrator runs the `cmd/orc-handler` binary for failover in `PreFailoverProcesses` hook. The hook only runs in the current raft leader. `orc-handler` is responsible for picking a suitable candidate for failover and running `cmd/failover` in the candidate's `mysql` container through the Kubernetes exec API (the same API `kubectl exec` uses, called directly from `orc-handler`). It picks the most up-to-date replica of the source among those whose `mysql` container passed its startup probe and whose pod isn't being deleted. A scale-down that lands just before the primary fails deletes the highest-ordinal replica within a second or two, so that pod can't be promoted, even when it is the most up to date. Its transactions came from the source, so the salvage still recovers them onto the candidate it picks instead.
 
 `cmd/orc-handler` picks a replica as the failover target from the replicas of failed primary according to:
 1. Replica should have no problems reported by Orchestrator
