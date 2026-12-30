@@ -35,6 +35,7 @@ import (
 	"github.com/pkg/errors"
 
 	"github.com/percona/percona-server-mysql-operator/pkg/binlogserver"
+	"github.com/percona/percona-server-mysql-operator/pkg/util"
 )
 
 // maxMessageLength keeps the result within the termination message limit (4096 bytes).
@@ -147,7 +148,7 @@ func purge(ctx context.Context, gate *purgeGate, run runFn, configPath, to, befo
 	fail := func(err error) binlogserver.PurgeResult {
 		return binlogserver.PurgeResult{
 			Status:  binlogserver.PurgeStatusError,
-			Message: truncate(err.Error()),
+			Message: util.Truncate(err.Error(), maxMessageLength),
 		}
 	}
 
@@ -172,7 +173,7 @@ func purge(ctx context.Context, gate *purgeGate, run runFn, configPath, to, befo
 	if errors.Is(err, binlogserver.ErrBinlogNotFound) {
 		// Reported like the operator's own check of the request, which is
 		// skipped if the binary logs can't be listed before the purge.
-		return binlogserver.PurgeResult{Status: binlogserver.PurgeStatusInvalidRequest, Message: truncate(err.Error())}
+		return binlogserver.PurgeResult{Status: binlogserver.PurgeStatusInvalidRequest, Message: util.Truncate(err.Error(), maxMessageLength)}
 	}
 	if err != nil {
 		return fail(err)
@@ -199,7 +200,7 @@ func purge(ctx context.Context, gate *purgeGate, run runFn, configPath, to, befo
 	result := binlogserver.PurgeResult{
 		UpTo:    upTo,
 		Purged:  len(resp.Result),
-		Message: truncate(resp.Message),
+		Message: util.Truncate(resp.Message, maxMessageLength),
 	}
 	if len(resp.Result) > 0 {
 		result.First = resp.Result[0].Name
@@ -264,11 +265,4 @@ func runBinlogServer(ctx context.Context, args ...string) (string, error) {
 	cmd.Stderr = os.Stderr
 	err := cmd.Run()
 	return stdout.String(), err
-}
-
-func truncate(s string) string {
-	if len(s) <= maxMessageLength {
-		return s
-	}
-	return s[:maxMessageLength] + "..."
 }

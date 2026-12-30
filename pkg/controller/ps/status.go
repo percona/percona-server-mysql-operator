@@ -230,6 +230,24 @@ func (r *PerconaServerMySQLReconciler) reconcileCRStatus(ctx context.Context, cr
 				r.Recorder.Event(cr, corev1.EventTypeWarning, "FullClusterCrashDetected", "Full cluster crash detected")
 			}
 
+			if podName, failure := mysqlBootstrapFailure(pods); failure != nil {
+				msg := fmt.Sprintf("pod %s failed to bootstrap: %s", podName, failure.Message)
+				if !meta.IsStatusConditionTrue(status.Conditions, apiv1.ConditionBootstrapFailed) {
+					log.Info("MySQL bootstrap failed", "pod", podName, "reason", failure.Reason, "message", failure.Message)
+					r.Recorder.Event(cr, corev1.EventTypeWarning, apiv1.ConditionBootstrapFailed, msg)
+				}
+				meta.SetStatusCondition(&status.Conditions, metav1.Condition{
+					Type:               apiv1.ConditionBootstrapFailed,
+					Status:             metav1.ConditionTrue,
+					Reason:             failure.Reason,
+					Message:            msg,
+					ObservedGeneration: cr.Generation,
+				})
+				status.State = apiv1.StateError
+			} else {
+				meta.RemoveStatusCondition(&status.Conditions, apiv1.ConditionBootstrapFailed)
+			}
+
 			if ok, err := r.isAwaitingExtBootstrap(ctx, cr); err != nil {
 				return errors.Wrap(err, "check if awaiting external bootstrap")
 			} else if ok {
@@ -242,6 +260,8 @@ func (r *PerconaServerMySQLReconciler) reconcileCRStatus(ctx context.Context, cr
 			} else {
 				meta.RemoveStatusCondition(&status.Conditions, apiv1.ConditionAwaitingExternalBootstrap)
 			}
+		} else {
+			meta.RemoveStatusCondition(&status.Conditions, apiv1.ConditionBootstrapFailed)
 		}
 
 		status.Host, err = appHost(ctx, r.Client, cr)
