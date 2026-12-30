@@ -121,8 +121,10 @@ func (r *PerconaServerMySQLReconciler) reconcileCRStatus(ctx context.Context, cr
 				if !ready {
 					mysqlStatus.State = apiv1.StateInitializing
 
-					log.Info(fmt.Sprintf("Async replication not ready: %s", msg))
-					r.Recorder.Event(cr, corev1.EventTypeNormal, "AsyncReplicationNotReady", msg)
+					log.V(1).Info("Async replication is not ready", "reason", msg)
+					if status.MySQL.State != apiv1.StateInitializing {
+						r.Recorder.Event(cr, corev1.EventTypeNormal, "AsyncReplicationNotReady", msg)
+					}
 				}
 			}
 		}
@@ -255,7 +257,7 @@ func (r *PerconaServerMySQLReconciler) reconcileCRStatus(ctx context.Context, cr
 		}
 
 		if !loadBalancersReady {
-			log.Info("Not all load balancers are ready, setting state to initializing")
+			log.V(1).Info("Not all load balancers are ready")
 			status.State = apiv1.StateInitializing
 		}
 
@@ -354,7 +356,7 @@ func (r *PerconaServerMySQLReconciler) isAwaitingExtBootstrap(ctx context.Contex
 func (r *PerconaServerMySQLReconciler) isGRReady(ctx context.Context, cr *apiv1.PerconaServerMySQL) (bool, error) {
 	log := logf.FromContext(ctx).WithName("groupReplicationStatus")
 	if cr.Status.MySQL.Ready != cr.Spec.MySQL.Size {
-		log.Info("Not all MySQL pods are ready", "ready", cr.Status.MySQL.Ready, "expected", cr.Spec.MySQL.Size)
+		log.V(1).Info("Not all MySQL pods are ready", "ready", cr.Status.MySQL.Ready, "expected", cr.Spec.MySQL.Size)
 		return false, nil
 	}
 
@@ -401,15 +403,15 @@ func (r *PerconaServerMySQLReconciler) isGRReady(ctx context.Context, cr *apiv1.
 	var onlineMembers int32
 	for _, member := range status.DefaultReplicaSet.Topology {
 		for _, instErr := range member.InstanceErrors {
-			log.WithName(member.Address).Info(instErr)
+			log.Info("Member reports instance error", "member", member.Address, "error", instErr)
 			if strings.Contains(instErr, "rescan") {
-				log.Info("Cluster rescan is needed")
+				log.V(1).Info("Cluster rescan is needed", "member", member.Address)
 				rescanNeeded = true
 			}
 		}
 
 		if member.MemberState != innodbcluster.MemberStateOnline {
-			log.WithName(member.Address).Info("Member is not ONLINE", "state", member.MemberState)
+			log.Info("Member is not ONLINE", "member", member.Address, "state", member.MemberState)
 			continue
 		}
 
@@ -426,7 +428,7 @@ func (r *PerconaServerMySQLReconciler) isGRReady(ctx context.Context, cr *apiv1.
 	}
 
 	if onlineMembers < cr.Spec.MySQL.Size {
-		log.Info("Not all members are online", "online", onlineMembers, "size", cr.Spec.MySQL.Size)
+		log.V(1).Info("Not all members are online", "online", onlineMembers, "size", cr.Spec.MySQL.Size)
 		return false, nil
 	}
 
@@ -436,7 +438,7 @@ func (r *PerconaServerMySQLReconciler) isGRReady(ctx context.Context, cr *apiv1.
 		innodbcluster.ClusterStatusOKNoTolerance,
 		innodbcluster.ClusterStatusOKNoTolerancePartial:
 	default:
-		log.Info("Cluster status is not OK", "status", status.DefaultReplicaSet.Status)
+		log.V(1).Info("Cluster status is not OK", "status", status.DefaultReplicaSet.Status)
 		return false, nil
 	}
 
