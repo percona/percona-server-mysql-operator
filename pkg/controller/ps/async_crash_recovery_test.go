@@ -22,6 +22,7 @@ import (
 	"github.com/percona/percona-server-mysql-operator/pkg/k8s"
 	"github.com/percona/percona-server-mysql-operator/pkg/mysql"
 	"github.com/percona/percona-server-mysql-operator/pkg/mysql/gtid"
+	"github.com/percona/percona-server-mysql-operator/pkg/naming"
 	"github.com/percona/percona-server-mysql-operator/pkg/orchestrator"
 )
 
@@ -74,6 +75,7 @@ type splitTopologyCmd struct {
 	recoveries  []orchestrator.Recovery
 	manual      bool
 	unreachable string
+	cleared     []string // pods whose awaited-source marker was removed
 }
 
 func (f *splitTopologyCmd) Exec(_ context.Context, pod *corev1.Pod, _ string, cmd []string, _ io.Reader, out, _ io.Writer, _ bool) error {
@@ -86,6 +88,9 @@ func (f *splitTopologyCmd) Exec(_ context.Context, pod *corev1.Pod, _ string, cm
 		return json.NewEncoder(out).Encode(f.instances)
 	case strings.Contains(q, "api/audit-recovery"):
 		return json.NewEncoder(out).Encode(f.recoveries)
+	case strings.Contains(q, "rm -f "+naming.AwaitedSourceFile):
+		f.cleared = append(f.cleared, pod.Name)
+		return nil
 	case strings.Contains(q, "no-bootstrap"):
 		if f.manual {
 			_, err := io.WriteString(out, "/var/lib/mysql/no-bootstrap")
@@ -153,8 +158,9 @@ func TestReconcileAsyncSplitTopology(t *testing.T) {
 		change  func(*splitFixture)
 		want    []int
 		wantErr string
+		cleared []int
 	}{
-		{name: "recover", want: []int{2}},
+		{name: "recover", want: []int{2}, cleared: []int{0, 1, 2}},
 		{name: "tie", want: []int{1}, change: func(f *splitFixture) { f.cmd.positions[name(1)] = f.cmd.positions[name(2)] }},
 		{name: "all tied", want: []int{0}, change: func(f *splitFixture) {
 			f.cmd.positions[name(0)] = f.cmd.positions[name(2)]
@@ -242,6 +248,27 @@ func TestReconcileAsyncSplitTopology(t *testing.T) {
 			}
 			pods, err := k8s.PodsByLabels(ctx, cl, mysql.MatchLabels(cr), cr.Namespace)
 			require.NoError(t, err)
+			// A restarted pod must not come back waiting for a source that
+			// is not part of the cluster any more.
+			left := map[string]bool{}
+			for _, p := range pods {
+				left[p.Name] = true
+			}
+			for _, p := range f.pods {
+				if !left[p.Name] {
+					require.Contains(t, fc.cleared, p.Name, "%s restarted with its marker", p.Name)
+				}
+			}
+			if len(fc.cleared) > 0 {
+				require.Less(t, len(pods), len(f.pods), "markers removed though no pod was restarted")
+			}
+			if tc.cleared != nil {
+				var want []string
+				for _, i := range tc.cleared {
+					want = append(want, name(i))
+				}
+				require.ElementsMatch(t, want, fc.cleared)
+			}
 			if tc.want == nil {
 				require.Len(t, pods, 3)
 				return
