@@ -179,3 +179,39 @@ func TestEnsureNodeIsPrimary(t *testing.T) {
 		})
 	}
 }
+
+func TestRelocateBelow(t *testing.T) {
+	replica := InstanceKey{Hostname: "mysql-0.mysql.ns", Port: 3306}
+	primary := InstanceKey{Hostname: "mysql-2.mysql.ns", Port: 3306}
+	route := "relocate/mysql-0.mysql.ns/3306/mysql-2.mysql.ns/3306"
+
+	tests := map[string]struct {
+		answer    string
+		wantErr   error
+		wantErrIn string
+	}{
+		"relocated":      {answer: `{"Code":"OK","Message":"Instance relocated"}`},
+		"refused":        {answer: `{"Code":"ERROR","Message":"mysql-0 cannot replicate from mysql-2"}`, wantErrIn: "mysql-0 cannot replicate from mysql-2"},
+		"empty response": {answer: "", wantErr: ErrEmptyResponse},
+		"unauthorized":   {answer: `{"Code":"ERROR","Message":"Unauthorized"}`, wantErr: ErrUnauthorized},
+		"exec fails":     {answer: execFails, wantErrIn: "curl timed out"},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			cmd := &orcRoutes{answers: map[string][]string{route: {tc.answer}}}
+
+			err := RelocateBelow(t.Context(), cmd, &corev1.Pod{}, replica, primary)
+
+			assert.Equal(t, []string{route}, cmd.calls)
+			switch {
+			case tc.wantErr != nil:
+				require.ErrorIs(t, err, tc.wantErr)
+			case tc.wantErrIn != "":
+				require.ErrorContains(t, err, tc.wantErrIn)
+			default:
+				require.NoError(t, err)
+			}
+		})
+	}
+}

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"slices"
 	"testing"
 
 	"github.com/pkg/errors"
@@ -867,6 +868,34 @@ func TestSwitchOverAsync(t *testing.T) {
 		require.ErrorContains(t, err, "Desired replica is lagging")
 		require.Len(t, recorder.Events, 1)
 		assert.Contains(t, <-recorder.Events, eventSwitchoverFailed)
+	})
+
+	// an earlier takeover that failed after orchestrator moved the siblings
+	// below its target left the sibling there
+	t.Run("stray replica is moved below the primary before the takeover", func(t *testing.T) {
+		primaryInst := writablePrimary(primary.Name)
+		sibling := mysql.PodName(cr, 2)
+		clusterResp, err := json.Marshal([]*orchestrator.Instance{
+			primaryInst,
+			replicaOf(target.Name, primaryInst),
+			replicaOf(sibling, fitReplica(target.Name)),
+		})
+		require.NoError(t, err)
+
+		cli := fake.NewClientBuilder().WithScheme(s).WithObjects(makeOrcPod(true)).Build()
+		scripts := append([]fakeClientScript{raftLeaderScript}, takeoverScripts(takeoverResp)...)
+		scripts[2].stdout = clusterResp
+		relocate := fakeClientScript{
+			cmd:    orcURL(fmt.Sprintf("api/relocate/%s/%d/%s/%d", sibling, mysql.DefaultPort, primary.Name, mysql.DefaultPort)),
+			stdout: downtimeResp,
+		}
+		scripts = slices.Insert(scripts, 3, relocate)
+		fc := &fakeClient{scripts: append(scripts, endDowntime)}
+
+		got, err := newReconciler(cli, fc).switchOverAsync(t.Context(), cr, primary, []corev1.Pod{*target})
+		require.NoError(t, err)
+		assert.Equal(t, target.Name, got.Name)
+		assert.Equal(t, len(fc.scripts), fc.execCount)
 	})
 }
 

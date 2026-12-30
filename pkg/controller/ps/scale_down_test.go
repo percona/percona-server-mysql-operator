@@ -62,12 +62,53 @@ func TestAsyncSwitchoverTarget(t *testing.T) {
 		return i
 	}
 
+	primary := func(alias string) *orchestrator.Instance {
+		i := fitReplica(alias)
+		i.ReplicationIOThreadRunning, i.ReplicationSQLThreadRunning = false, false
+		return i
+	}
+	below := func(alias string, source *orchestrator.Instance) *orchestrator.Instance {
+		i := fitReplica(alias)
+		i.MasterKey = source.Key
+		return i
+	}
+	lagging := func(i *orchestrator.Instance, lag int64) *orchestrator.Instance {
+		i.ReplicationLagSeconds = sql.NullInt64{Int64: lag, Valid: true}
+		return i
+	}
+	p2 := primary("c-mysql-2")
+
 	tests := map[string]struct {
+		primary   string
 		pods      []corev1.Pod
 		instances []*orchestrator.Instance
 		want      string
 		wantErrIn string
 	}{
+		"replica of the primary": {
+			primary:   p2.Alias,
+			pods:      []corev1.Pod{readyPod("c-mysql-0", "ns")},
+			instances: []*orchestrator.Instance{p2, below("c-mysql-0", p2)},
+			want:      "c-mysql-0",
+		},
+		"replica of another replica is skipped": {
+			primary:   p2.Alias,
+			pods:      []corev1.Pod{readyPod("c-mysql-0", "ns"), readyPod("c-mysql-1", "ns")},
+			instances: []*orchestrator.Instance{p2, below("c-mysql-0", fitReplica("c-mysql-1")), lagging(below("c-mysql-1", p2), 20)},
+			want:      "c-mysql-1",
+		},
+		"only a replica of another replica": {
+			primary:   p2.Alias,
+			pods:      []corev1.Pod{readyPod("c-mysql-0", "ns")},
+			instances: []*orchestrator.Instance{p2, below("c-mysql-0", fitReplica("c-mysql-1"))},
+			wantErrIn: "c-mysql-0: replicates from c-mysql-1, not the primary",
+		},
+		"primary unknown to orchestrator skips the source check": {
+			primary:   p2.Alias,
+			pods:      []corev1.Pod{readyPod("c-mysql-0", "ns")},
+			instances: []*orchestrator.Instance{below("c-mysql-0", fitReplica("c-mysql-1"))},
+			want:      "c-mysql-0",
+		},
 		"least lagging fit replica": {
 			pods:      []corev1.Pod{readyPod("c-mysql-0", "ns"), readyPod("c-mysql-1", "ns")},
 			instances: []*orchestrator.Instance{withLag("c-mysql-0", 30), withLag("c-mysql-1", 2)},
@@ -107,7 +148,7 @@ func TestAsyncSwitchoverTarget(t *testing.T) {
 
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
-			got, err := asyncSwitchoverTarget(tc.pods, tc.instances, 2*time.Minute)
+			got, err := asyncSwitchoverTarget(tc.primary, tc.pods, tc.instances, 2*time.Minute)
 			if tc.want == "" {
 				require.ErrorIs(t, err, errNoFitReplica)
 				assert.ErrorContains(t, err, tc.wantErrIn)

@@ -2249,6 +2249,24 @@ orc_graceful_takeover() {
 	return ${rc}
 }
 
+orc_relocate() {
+	local cluster=$1
+	local replica=$2
+	local below=$3
+
+	kubectl -n "${NAMESPACE}" exec "${cluster}-orc-0" -c orchestrator -- sh -c \
+		"curl -s -u \"orchestrator:\$(cat /etc/orchestrator/orchestrator-users-secret/orchestrator)\" localhost:3000/api/relocate/${replica}.${cluster}-mysql.${NAMESPACE}/3306/${below}.${cluster}-mysql.${NAMESPACE}/3306" \
+		| jq -e '.Code == "OK"'
+}
+
+get_orc_source() {
+	local cluster=$1
+	local pod=$2
+
+	run_curl_orc "http://$(get_orc_svc "${cluster}"):3000/api/instance/${pod}.${cluster}-mysql.${NAMESPACE}/3306" \
+		| jq -r '.MasterKey.Hostname | split(".")[0]'
+}
+
 # count_events sums the occurrences of the cluster's events with the reason:
 # an identical repeat only bumps an Event's count
 count_events() {

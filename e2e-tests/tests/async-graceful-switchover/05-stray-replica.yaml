@@ -1,0 +1,21 @@
+apiVersion: kuttl.dev/v1beta1
+kind: TestStep
+commands:
+  - script: |-
+      set -o errexit
+      set -o xtrace
+
+      source ../../functions
+
+      cluster=$(get_cluster_name)
+
+      wait_cluster_consistency_async "${cluster}" 3 3
+
+      primary=$(get_primary_from_label)
+      replicas=($(get_mysql_pods | grep -vx "${primary}" | sort))
+      echo "${replicas[0]}" >"${TEMP_DIR}/stray"
+      echo "${replicas[1]}" >"${TEMP_DIR}/intermediate"
+
+      retry 5 5 orc_relocate "${cluster}" "${replicas[0]}" "${replicas[1]}"
+      run_mysql "STOP REPLICA SQL_THREAD" "-h ${replicas[1]}.${cluster}-mysql"
+    timeout: 120

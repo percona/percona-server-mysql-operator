@@ -628,6 +628,22 @@ func ForgetInstance(ctx context.Context, cliCmd clientcmd.Client, pod *corev1.Po
 	return orcResp.Error()
 }
 
+func RelocateBelow(ctx context.Context, cliCmd clientcmd.Client, pod *corev1.Pod, key, below InstanceKey) error {
+	url := fmt.Sprintf("api/relocate/%s/%d/%s/%d", key.Hostname, key.Port, below.Hostname, below.Port)
+
+	var res, errb bytes.Buffer
+	if err := exec(ctx, cliCmd, pod, url, &res, &errb); err != nil {
+		return err
+	}
+
+	orcResp := new(orcResponse)
+	if err := unmarshalOrcResponse(res.Bytes(), orcResp); err != nil {
+		return err
+	}
+
+	return orcResp.Error()
+}
+
 func BeginDowntime(
 	ctx context.Context,
 	cliCmd clientcmd.Client,
