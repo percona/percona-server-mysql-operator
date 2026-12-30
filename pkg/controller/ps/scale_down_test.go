@@ -335,6 +335,13 @@ func TestSafeMySQLReplicas(t *testing.T) {
 			wantExecs:    2,
 			wantReplicas: 2,
 		},
+		"kept pod missing while a removed pod runs keeps the current size": {
+			objects: func(cr *apiv1.PerconaServerMySQL) []client.Object {
+				return append(pods(cr, 0, 2), stsWith(cr, 2, 2))
+			},
+			wantReplicas: 3,
+			wantEvent:    "Warning ScaleDownWaiting Keeping 3 MySQL pods instead of 2: 1 of the 2 pods to keep exist",
+		},
 		"terminating pod is not held": {
 			objects: func(cr *apiv1.PerconaServerMySQL) []client.Object {
 				return append(pods(cr, 0, 1), terminatingPod(cr, 2), stsWith(cr, 2, 3))
@@ -412,8 +419,14 @@ func TestSafeMySQLReplicas(t *testing.T) {
 func TestCleanupMysqlKeepsServicesOfHeldPods(t *testing.T) {
 	tests := map[string]struct {
 		stsReplicas *int32
+		pods        []int
 		want        []string
 	}{
+		"scale-down lowered while a kept pod is missing: the running removed pod's Service stays": {
+			stsReplicas: new(int32(2)),
+			pods:        []int{0, 2},
+			want:        []string{"test-cluster-mysql-0", "test-cluster-mysql-1", "test-cluster-mysql-2"},
+		},
 		"scale-down held: the removed pod's Service stays": {
 			stsReplicas: new(int32(3)),
 			want:        []string{"test-cluster-mysql-0", "test-cluster-mysql-1", "test-cluster-mysql-2"},
@@ -448,6 +461,11 @@ func TestCleanupMysqlKeepsServicesOfHeldPods(t *testing.T) {
 					Spec:      appsv1.StatefulSetSpec{Replicas: tc.stsReplicas},
 				})
 			}
+			for _, i := range tc.pods {
+				p := readyPod(mysql.PodName(cr, i), cr.Namespace)
+				p.Labels = mysql.MatchLabels(cr)
+				objs = append(objs, &p)
+			}
 
 			s := newScheme(t)
 			cli := fake.NewClientBuilder().WithScheme(s).WithObjects(objs...).Build()
@@ -470,10 +488,18 @@ func TestWithServedMySQLSize(t *testing.T) {
 	tests := map[string]struct {
 		stsReplicas *int32
 		stsRunning  int32
+		pods        []int
+		terminating []int
 		want        int32
 		wantSame    bool
 	}{
 		"statefulset lowered while the removed pod still runs": {stsReplicas: new(int32(2)), stsRunning: 3, want: 3},
+		"removed pod runs while a kept pod is missing": {
+			stsReplicas: new(int32(2)), stsRunning: 2, pods: []int{0, 2}, want: 3,
+		},
+		"terminating removed pod is not served": {
+			stsReplicas: new(int32(2)), stsRunning: 2, pods: []int{0}, terminating: []int{2}, want: 2, wantSame: true,
+		},
 		"no statefulset":                  {want: 2, wantSame: true},
 		"statefulset at the spec":         {stsReplicas: new(int32(2)), want: 2, wantSame: true},
 		"statefulset below the spec":      {stsReplicas: new(int32(1)), want: 2, wantSame: true},
@@ -493,6 +519,18 @@ func TestWithServedMySQLSize(t *testing.T) {
 					Spec:      appsv1.StatefulSetSpec{Replicas: tc.stsReplicas},
 					Status:    appsv1.StatefulSetStatus{Replicas: tc.stsRunning},
 				})
+			}
+			for _, i := range tc.pods {
+				p := readyPod(mysql.PodName(cr, i), cr.Namespace)
+				p.Labels = mysql.MatchLabels(cr)
+				objs = append(objs, &p)
+			}
+			for _, i := range tc.terminating {
+				p := readyPod(mysql.PodName(cr, i), cr.Namespace)
+				p.Labels = mysql.MatchLabels(cr)
+				p.DeletionTimestamp = new(metav1.Now())
+				p.Finalizers = []string{"test"}
+				objs = append(objs, &p)
 			}
 			s := newScheme(t)
 			r := &PerconaServerMySQLReconciler{Client: fake.NewClientBuilder().WithScheme(s).WithObjects(objs...).Build(), Scheme: s}

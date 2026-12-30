@@ -202,6 +202,12 @@ func TestReconcileAsyncSplitTopology(t *testing.T) {
 			f.sts.Spec.Replicas = new(int32(3))
 			f.pods = f.pods[:2]
 		}},
+		{name: "scale-down lowered while a kept pod is missing", change: func(f *splitFixture) {
+			f.cr.Spec.MySQL.Size = 2
+			f.sts.Spec.Replicas = new(int32(2))
+			f.sts.Status.Replicas = 2
+			f.pods = []*corev1.Pod{f.pods[0], f.pods[2]}
+		}},
 		{name: "scale-down to one on hold", want: []int{1}, change: func(f *splitFixture) {
 			f.cr.Spec.MySQL.Size = 1
 			f.sts.Spec.Replicas = new(int32(2))

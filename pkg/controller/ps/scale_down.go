@@ -37,10 +37,6 @@ func (r *PerconaServerMySQLReconciler) safeMySQLReplicas(ctx context.Context, cr
 		return 0, errors.Wrap(err, "get statefulset")
 	}
 
-	if ptr.Deref(sts.Spec.Replicas, 0) <= size && sts.Status.Replicas <= size {
-		return size, nil
-	}
-
 	pods, err := k8s.PodsByLabels(ctx, r.Client, mysql.MatchLabels(cr), cr.Namespace)
 	if err != nil {
 		return 0, errors.Wrap(err, "get pods")
@@ -135,7 +131,12 @@ func (r *PerconaServerMySQLReconciler) withServedMySQLSize(ctx context.Context, 
 		return nil, errors.Wrap(err, "get statefulset")
 	}
 
-	replicas := max(ptr.Deref(sts.Spec.Replicas, 0), sts.Status.Replicas)
+	pods, err := k8s.PodsByLabels(ctx, r.Client, mysql.MatchLabels(cr), cr.Namespace)
+	if err != nil {
+		return nil, errors.Wrap(err, "get pods")
+	}
+
+	replicas := max(ptr.Deref(sts.Spec.Replicas, 0), sts.Status.Replicas, podsInUse(pods, sts.Name))
 	if replicas <= cr.MySQLSpec().Size {
 		return cr, nil
 	}
