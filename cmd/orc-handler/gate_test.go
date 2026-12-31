@@ -443,7 +443,7 @@ func TestGateFirstSeen(t *testing.T) {
 		g := testGate(t)
 
 		for _, bad := range []string{"", ".", "..", "a/b"} {
-			_, _, err := g.markSeen(bad, testTimeout, testPolicy)
+			_, _, err := g.markSeen(bad, testTimeout, testPolicy, "")
 			require.Error(t, err, "markSeen(%q)", bad)
 
 			_, _, err = g.firstSeen(bad)
@@ -460,13 +460,19 @@ func TestParseSeen(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, mark, got)
 
+	pinned := mark
+	pinned.sourceUUID = "fcc71086-fadd-11f1-98b4-a8a159366a35"
+	got, err = parseSeen(pinned.String())
+	require.NoError(t, err)
+	assert.Equal(t, pinned, got)
+
 	tests := map[string]struct {
 		content string
 		want    string
 	}{
 		"first seen only": {
 			content: "2026-12-09T10:00:00Z",
-			want:    "want 3 fields, got 1",
+			want:    "want 3 or 4 fields, got 1",
 		},
 		"bad timeout": {
 			content: "2026-12-09T10:00:00Z forever Abort",
@@ -489,6 +495,59 @@ func TestParseSeen(t *testing.T) {
 	}
 }
 
+// The first attempt runs while the failed primary is unreachable, so the
+// server_uuid orchestrator reports then is the one its transactions carry.
+// A later attempt can see the pod that replaced it.
+func TestGateMarkSeenPinsSourceUUID(t *testing.T) {
+	const (
+		old   = "fcc71086-fadd-11f1-98b4-a8a159366a35"
+		fresh = "11805791-fade-11f1-bd7e-a8a159366a35"
+	)
+	g := testGate(t)
+
+	first, isFirst, err := g.markSeen(source, testTimeout, testPolicy, old)
+	require.NoError(t, err)
+	require.True(t, isFirst)
+	assert.Equal(t, old, first.sourceUUID)
+
+	later, isFirst, err := g.markSeen(source, testTimeout, testPolicy, fresh)
+	require.NoError(t, err)
+	require.False(t, isFirst)
+	assert.Equal(t, old, later.sourceUUID)
+}
+
+func TestGateMarkSeenPinsSourceUUIDLate(t *testing.T) {
+	const uuid = "fcc71086-fadd-11f1-98b4-a8a159366a35"
+	g := testGate(t)
+
+	first, _, err := g.markSeen(source, testTimeout, testPolicy, "")
+	require.NoError(t, err)
+	assert.Empty(t, first.sourceUUID)
+
+	later, isFirst, err := g.markSeen(source, testTimeout, testPolicy, uuid)
+	require.NoError(t, err)
+	assert.False(t, isFirst)
+	assert.Equal(t, uuid, later.sourceUUID)
+
+	stored, ok, err := g.firstSeen(source)
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.Equal(t, uuid, stored.sourceUUID)
+	assert.True(t, first.first.Equal(stored.first), "pinning must not move the clock")
+}
+
+func TestGatePinSourceUUIDLeavesAClearedMarkAlone(t *testing.T) {
+	g := testGate(t)
+	markSeen(t, g, source)
+	require.NoError(t, g.clearSeen(source))
+
+	require.NoError(t, g.pinSourceUUID(source, "fcc71086-fadd-11f1-98b4-a8a159366a35"))
+
+	_, ok, err := g.firstSeen(source)
+	require.NoError(t, err)
+	assert.False(t, ok)
+}
+
 func TestGateRefreshSeen(t *testing.T) {
 	t.Run("bumps the mark without restarting the clock", func(t *testing.T) {
 		g := testGate(t)
@@ -507,7 +566,7 @@ func TestGateRefreshSeen(t *testing.T) {
 	t.Run("keeping the mark stops it going idle during a long attempt", func(t *testing.T) {
 		g := testGate(t)
 		g.idle = keptClaimIdle
-		first, _, err := g.markSeen(source, testTimeout, testPolicy)
+		first, _, err := g.markSeen(source, testTimeout, testPolicy, "")
 		require.NoError(t, err)
 
 		stop := g.keepSeen(t.Context(), source)
@@ -585,7 +644,7 @@ func TestGateNotifyOnce(t *testing.T) {
 func markSeen(t *testing.T, g *gate, source string) {
 	t.Helper()
 
-	_, _, err := g.markSeen(source, testTimeout, testPolicy)
+	_, _, err := g.markSeen(source, testTimeout, testPolicy, "")
 	require.NoError(t, err)
 }
 

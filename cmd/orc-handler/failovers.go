@@ -23,14 +23,24 @@ func runFailovers(_ context.Context, _ []string) error {
 	}
 
 	for _, source := range slices.Sorted(maps.Keys(timed)) {
-		line := source + " " + timed[source].mark.String()
-		if timed[source].candidate != "" {
-			line += " " + timed[source].candidate
-		}
-		fmt.Println(line)
+		fmt.Println(failoverLine(source, timed[source]))
 	}
 
 	return nil
+}
+
+// failoverLine is read by orchestrator.ParseFailovers. It leaves out the
+// server_uuid, which the operator would take for the candidate.
+func failoverLine(source string, f timedFailover) string {
+	mark := f.mark
+	mark.sourceUUID = ""
+
+	line := source + " " + mark.String()
+	if f.candidate != "" {
+		line += " " + f.candidate
+	}
+
+	return line
 }
 
 // timedFailover is what the hook keeps about a source it is timing

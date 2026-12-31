@@ -245,16 +245,25 @@ type seen struct {
 	first   time.Time
 	timeout time.Duration
 	policy  apiv1.FailoverPolicy
+	// sourceUUID is the failed primary's server_uuid, empty if unknown. The
+	// first attempt that reads one pins it: a later one may see the pod that
+	// replaced it
+	sourceUUID string
 }
 
 func (s seen) String() string {
-	return fmt.Sprintf("%s %s %s", s.first.Format(time.RFC3339Nano), s.timeout, s.policy)
+	mark := fmt.Sprintf("%s %s %s", s.first.Format(time.RFC3339Nano), s.timeout, s.policy)
+	if s.sourceUUID != "" {
+		mark += " " + s.sourceUUID
+	}
+
+	return mark
 }
 
 func parseSeen(content string) (seen, error) {
 	fields := strings.Fields(content)
-	if len(fields) != 3 {
-		return seen{}, errors.Errorf("want 3 fields, got %d", len(fields))
+	if len(fields) != 3 && len(fields) != 4 {
+		return seen{}, errors.Errorf("want 3 or 4 fields, got %d", len(fields))
 	}
 
 	first, err := time.Parse(time.RFC3339Nano, fields[0])
@@ -275,7 +284,12 @@ func parseSeen(content string) (seen, error) {
 		return seen{}, errors.Errorf("unknown policy %q", policy)
 	}
 
-	return seen{first: first, timeout: timeout, policy: policy}, nil
+	mark := seen{first: first, timeout: timeout, policy: policy}
+	if len(fields) == 4 {
+		mark.sourceUUID = fields[3]
+	}
+
+	return mark, nil
 }
 
 // firstSeen returns the first-seen mark of this source
@@ -333,12 +347,18 @@ func (g *gate) readSeen(source string) (mark seen, ok, stale bool, err error) {
 // timeout and policy; later ones leave the mark alone and only keep it from
 // going idle, which matters because an attempt may spend most of the budget
 // waiting before it gives up
-func (g *gate) markSeen(source string, timeout time.Duration, policy apiv1.FailoverPolicy) (seen, bool, error) {
+func (g *gate) markSeen(source string, timeout time.Duration, policy apiv1.FailoverPolicy, sourceUUID string) (seen, bool, error) {
 	mark, ok, err := g.firstSeen(source)
 	if err != nil {
 		return seen{}, false, err
 	}
 	if ok {
+		if mark.sourceUUID == "" && sourceUUID != "" {
+			mark.sourceUUID = sourceUUID
+			if err := g.pinSourceUUID(source, sourceUUID); err != nil {
+				return seen{}, false, err
+			}
+		}
 		return mark, false, g.touch(seenDir, source)
 	}
 
@@ -347,9 +367,31 @@ func (g *gate) markSeen(source string, timeout time.Duration, policy apiv1.Failo
 		return seen{}, false, err
 	}
 
-	mark = seen{first: time.Now(), timeout: timeout, policy: policy}
+	mark = seen{first: time.Now(), timeout: timeout, policy: policy, sourceUUID: sourceUUID}
 
 	return mark, true, g.write(seenDir, source, []byte(mark.String()))
+}
+
+// pinSourceUUID adds the server_uuid to a mark written without one. It appends
+// to the existing file, so a clear racing it cannot bring the old clock back.
+func (g *gate) pinSourceUUID(source, sourceUUID string) error {
+	path, err := g.markPath(seenDir, source)
+	if err != nil {
+		return err
+	}
+
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o644)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return errors.Wrapf(err, "open %s", path)
+	}
+	defer f.Close() //nolint:errcheck
+
+	_, err = f.WriteString(" " + sourceUUID)
+
+	return errors.Wrapf(err, "write %s", path)
 }
 
 // recordCandidate stores the replica an attempt picked to promote and reports

@@ -365,6 +365,121 @@ func TestSetFailoverConditionsNamesTheDeadline(t *testing.T) {
 	}
 }
 
+func TestPendingFailover(t *testing.T) {
+	const (
+		host0 = "cluster1-mysql-0"
+		host1 = "cluster1-mysql-1"
+	)
+	own := orchestrator.Failover{Timeout: time.Minute}
+	other := orchestrator.Failover{Timeout: time.Hour}
+	alive := &orchestrator.Instance{Key: orchestrator.InstanceKey{Hostname: host1}, IsLastCheckValid: true, ReadOnly: true}
+	dead := &orchestrator.Instance{Key: orchestrator.InstanceKey{Hostname: host1}}
+
+	tests := map[string]struct {
+		primary      *orchestrator.Instance
+		failovers    map[string]orchestrator.Failover
+		want         orchestrator.Failover
+		wantReplaced string
+	}{
+		"nothing is timed": {primary: alive},
+		"the primary's own failover": {
+			primary:   dead,
+			failovers: map[string]orchestrator.Failover{host1: own},
+			want:      own,
+		},
+		"the primary's own failover comes first": {
+			primary:   alive,
+			failovers: map[string]orchestrator.Failover{host0: other, host1: own},
+			want:      own,
+		},
+		"a replica that restarted as the primary waits for the old one's": {
+			primary:      alive,
+			failovers:    map[string]orchestrator.Failover{host0: other},
+			want:         other,
+			wantReplaced: host0,
+		},
+		"a dead primary does not": {
+			primary:   dead,
+			failovers: map[string]orchestrator.Failover{host0: other},
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			got, replaced := pendingFailover(tt.failovers, tt.primary)
+
+			assert.Equal(t, tt.want, got)
+			assert.Equal(t, tt.wantReplaced, replaced)
+		})
+	}
+}
+
+// a replica that restarted mid-failover elected itself, and the hook keeps it
+// read-only for the old primary's failover
+func TestSetFailoverConditionsReplacedPrimary(t *testing.T) {
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	const aborted = "The cluster has no writable primary: the transactions stranded on cluster1-mysql-0 could not be" +
+		" recovered within 5m0s. cluster1-mysql-1 restarted as a primary meanwhile and may lack them, so it stays read-only."
+
+	observe := func(age time.Duration, policy apiv1.FailoverPolicy) failoverObservation {
+		return failoverObservation{
+			primary: &orchestrator.Instance{
+				Key: orchestrator.InstanceKey{Hostname: "cluster1-mysql-1"}, Alias: "cluster1-mysql-0", IsLastCheckValid: true, ReadOnly: true,
+			},
+			failover: orchestrator.Failover{
+				FirstSeen: now.Add(-age), Timeout: 5 * time.Minute, Policy: policy, Candidate: "cluster1-mysql-2",
+			},
+			replaced:  "cluster1-mysql-0",
+			seenKnown: true,
+		}
+	}
+
+	t.Run("names the old primary before the timeout", func(t *testing.T) {
+		var conds []metav1.Condition
+
+		setFailoverConditions(&conds, 1, observe(4*time.Minute, apiv1.FailoverPolicyAbort), now)
+
+		pw := meta.FindStatusCondition(conds, apiv1.ConditionPrimaryWritable)
+		require.NotNil(t, pw)
+		assert.Equal(t, reasonRecovering, pw.Reason)
+		fip := meta.FindStatusCondition(conds, apiv1.ConditionFailoverInProgress)
+		require.NotNil(t, fip)
+		assert.Equal(t, "Recovering the transactions stranded on cluster1-mysql-0 before cluster1-mysql-2 is promoted."+
+			" The cluster has no writable primary until that is done or until 2026-12-22T12:01:00Z, when the Abort policy applies.", fip.Message)
+	})
+
+	// nothing promotes at the timeout here, whatever the policy
+	for _, policy := range []apiv1.FailoverPolicy{apiv1.FailoverPolicyAbort, apiv1.FailoverPolicyForce} {
+		t.Run("aborts at the timeout under "+string(policy), func(t *testing.T) {
+			var conds []metav1.Condition
+
+			setFailoverConditions(&conds, 1, observe(5*time.Minute, policy), now)
+
+			pw := meta.FindStatusCondition(conds, apiv1.ConditionPrimaryWritable)
+			require.NotNil(t, pw)
+			assert.Equal(t, metav1.ConditionFalse, pw.Status)
+			assert.Equal(t, reasonFailoverAborted, pw.Reason)
+			assert.Equal(t, aborted, pw.Message)
+			assert.Nil(t, meta.FindStatusCondition(conds, apiv1.ConditionFailoverInProgress))
+		})
+	}
+
+	t.Run("keeps its message while orchestrator cannot be read", func(t *testing.T) {
+		var conds []metav1.Condition
+		obs := observe(6*time.Minute, apiv1.FailoverPolicyAbort)
+		setFailoverConditions(&conds, 1, obs, now)
+
+		for _, unread := range []failoverObservation{{}, {primary: obs.primary}, {primary: obs.primary, seenKnown: true}} {
+			setFailoverConditions(&conds, 1, unread, now)
+
+			pw := meta.FindStatusCondition(conds, apiv1.ConditionPrimaryWritable)
+			require.NotNil(t, pw)
+			assert.Equal(t, reasonFailoverAborted, pw.Reason)
+			assert.Equal(t, aborted, pw.Message)
+		}
+	})
+}
+
 func TestFailoverConditionsDropAsyncFailoverBlocked(t *testing.T) {
 	cr, err := readDefaultCR("async-failover", "upgraded")
 	require.NoError(t, err)
@@ -1267,7 +1382,7 @@ func TestForcePromoteCandidate(t *testing.T) {
 
 // Only the leader runs the hook, so only its mark is the hook's clock; a pod
 // on a lost node, ContainersReady but not PodReady, is never asked.
-func TestFailoverOfReadsFromLeader(t *testing.T) {
+func TestTimedFailoversReadsFromLeader(t *testing.T) {
 	cr, err := readDefaultCR("async-failover", "leader")
 	require.NoError(t, err)
 
@@ -1308,7 +1423,8 @@ func TestFailoverOfReadsFromLeader(t *testing.T) {
 		ClientCmd: cmd,
 	}
 
-	got, known := r.failoverOf(t.Context(), cr, "leader-mysql-0")
+	failovers, known := r.timedFailovers(t.Context(), cr)
+	got := failovers["leader-mysql-0"]
 	require.True(t, known)
 	assert.True(t, first.Equal(got.FirstSeen))
 	assert.Equal(t, 2*time.Hour, got.Timeout)

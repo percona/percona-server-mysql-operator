@@ -36,6 +36,10 @@ func FailoverStream(secret SecretFunc) http.Handler {
 	}
 }
 
+// ServerUUIDHeader carries the server_uuid of the datadir the logs come from,
+// so the replica can tell a re-provisioned source from the one it lost
+const ServerUUIDHeader = "X-Server-Uuid"
+
 type StreamConfig struct {
 	BinaryLog string `json:"binary_log"`
 	Position  int64  `json:"position"`
@@ -162,6 +166,24 @@ func (h *FailoverHandler) copyFirstBinlogToTar(logName string, position int64, w
 	return nil
 }
 
+// serverUUID reads the server_uuid mysqld generated for the datadir, empty if
+// it cannot be read
+func (h *FailoverHandler) serverUUID() string {
+	content, err := os.ReadFile(path.Join(h.DataDir, "auto.cnf"))
+	if err != nil {
+		log.Printf("WARNING: not reporting the server_uuid: %v", err)
+		return ""
+	}
+
+	for line := range strings.Lines(string(content)) {
+		if uuid, ok := strings.CutPrefix(strings.TrimSpace(line), "server-uuid="); ok {
+			return uuid
+		}
+	}
+
+	return ""
+}
+
 func (h *FailoverHandler) authorized(req *http.Request) (bool, error) {
 	return checkBasicAuth(req, apiv1.UserOperator, h.Password)
 }
@@ -221,6 +243,9 @@ func (h *FailoverHandler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
+	if uuid := h.serverUUID(); uuid != "" {
+		w.Header().Set(ServerUUIDHeader, uuid)
+	}
 	w.Header().Set("Content-Type", "application/x-tar")
 	tw := tar.NewWriter(w)
 

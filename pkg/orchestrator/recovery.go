@@ -159,10 +159,11 @@ func Failovers(ctx context.Context, cliCmd clientcmd.Client, pod *corev1.Pod) (m
 		return nil, errors.Wrapf(err, "run %s, stdout: %s, stderr: %s", c, outb.String(), errb.String())
 	}
 
-	return parseFailovers(outb.String())
+	return ParseFailovers(outb.String())
 }
 
-func parseFailovers(out string) (map[string]Failover, error) {
+// ParseFailovers reads what `orc-handler failovers` prints.
+func ParseFailovers(out string) (map[string]Failover, error) {
 	failovers := make(map[string]Failover)
 	for line := range strings.SplitSeq(out, "\n") {
 		fields := strings.Fields(line)
