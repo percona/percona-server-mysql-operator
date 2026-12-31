@@ -22,6 +22,17 @@ const (
 	// backups, which leaves nothing to recover the stranded transactions from
 	// and Orchestrator promotes a replica on its own.
 	EventFailoverUnprotected = "FailoverUnprotected"
+
+	// EventPodCreated is emitted when the operator creates a mysql pod that
+	// the StatefulSet holds back.
+	EventPodCreated = "MySQLPodCreated"
+	// EventPodCreateFailed is emitted once when the operator can't create such
+	// a pod, for example because of a quota, and again only if the pod has
+	// come back in between.
+	EventPodCreateFailed = "MySQLPodCreateFailed"
+	// EventFinishedPodDeleted is emitted when the operator deletes such a pod
+	// after it failed or completed, for example after an eviction.
+	EventFinishedPodDeleted = "MySQLFinishedPodDeleted"
 )
 
 const (

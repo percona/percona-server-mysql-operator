@@ -1,0 +1,68 @@
+apiVersion: kuttl.dev/v1beta1
+kind: TestStep
+commands:
+  - script: |-
+      set -o errexit
+      set -o xtrace
+
+      source ../../functions
+
+      cluster=$(get_cluster_name)
+      down="${cluster}-mysql-0"
+      deleted="${cluster}-mysql-1"
+
+      wait_cluster_consistency_gr "${cluster}" 3 3
+
+      retry=0
+      until [[ $(kubectl -n "${NAMESPACE}" get ps "${cluster}" -o jsonpath='{.status.startedMySQLPods}') == "3" ]]; do
+          if [[ ${retry} -ge 12 ]]; then
+              echo "the operator never marked ${cluster}-mysql as started"
+              exit 1
+          fi
+          sleep 5
+          retry=$((retry + 1))
+      done
+
+      # an image that can't be pulled keeps the pod down until it is restored
+      image=$(kubectl -n "${NAMESPACE}" get pod "${down}" -o jsonpath='{.spec.containers[?(@.name=="mysql")].image}')
+      trap 'kubectl -n "${NAMESPACE}" set image "pod/${down}" mysql="${image}" || true' EXIT
+      kubectl -n "${NAMESPACE}" set image "pod/${down}" mysql=perconalab/nope:nope
+      kubectl -n "${NAMESPACE}" exec "${down}" -c mysql -- sh -c 'kill 1'
+      kubectl -n "${NAMESPACE}" wait --for=condition=Ready=false "pod/${down}" --timeout=120s
+
+      # with the other two online the group keeps its quorum when one leaves
+      retry=0
+      until [[ $(run_mysql "SELECT COUNT(*) FROM performance_schema.replication_group_members WHERE MEMBER_STATE='ONLINE'" "-h ${cluster}-mysql-2.${cluster}-mysql") == "2" ]]; do
+          if [[ ${retry} -ge 24 ]]; then
+              echo "the group never settled on two online members"
+              exit 1
+          fi
+          sleep 5
+          retry=$((retry + 1))
+      done
+
+      uid=$(kubectl -n "${NAMESPACE}" get pod "${deleted}" -o jsonpath='{.metadata.uid}')
+      kubectl -n "${NAMESPACE}" delete pod "${deleted}"
+
+      retry=0
+      until new_uid=$(kubectl -n "${NAMESPACE}" get pod "${deleted}" -o jsonpath='{.metadata.uid}' 2>/dev/null) \
+          && [[ -n ${new_uid} && ${new_uid} != "${uid}" ]]; do
+          if [[ ${retry} -ge 24 ]]; then
+              echo "nothing recreated ${deleted} while ${down} was down"
+              kubectl -n "${NAMESPACE}" get pods
+              exit 1
+          fi
+          sleep 5
+          retry=$((retry + 1))
+      done
+      check_created_by_operator "${deleted}"
+      kubectl -n "${NAMESPACE}" wait --for=condition=Ready "pod/${deleted}" --timeout=300s
+
+      if [[ $(kubectl -n "${NAMESPACE}" get pod "${down}" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}') != "False" ]]; then
+          echo "${down} came back too early, the step did not exercise the operator"
+          exit 1
+      fi
+
+      kubectl -n "${NAMESPACE}" set image "pod/${down}" mysql="${image}"
+      wait_cluster_consistency_gr "${cluster}" 3 3
+    timeout: 900

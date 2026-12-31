@@ -250,6 +250,8 @@ func (r *PerconaServerMySQLReconciler) recoverClustersetReplicaCluster(
 
 	if err := writeStatus(ctx, r.Client, client.ObjectKeyFromObject(cr), func(status *apiv1.PerconaServerMySQLStatus) error {
 		meta.RemoveStatusCondition(&status.Conditions, apiv1.ConditionInnoDBClusterBootstrapped)
+		// the group is dissolved, only a pod that starts alone creates a new one
+		status.StartedMySQLPods = 0
 		return nil
 	}); err != nil {
 		return errors.Wrap(err, "write status condition")

@@ -1122,6 +1122,9 @@ type PerconaServerMySQLStatus struct { // INSERT ADDITIONAL STATUS FIELD - defin
 	Host               string                              `json:"host"`
 	InnoDBClusterName  string                              `json:"innodbClusterName,omitempty"`
 	StorageAutoscaling map[string]StorageAutoscalingStatus `json:"storageAutoscaling,omitempty"`
+	// StartedMySQLPods is how many MySQL pods, counted from ordinal 0, have been
+	// ready together since the cluster last started from zero pods.
+	StartedMySQLPods int32 `json:"startedMySQLPods,omitempty"`
 }
 
 type UserSecretKeySelector struct {

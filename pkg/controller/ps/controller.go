@@ -25,6 +25,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	cm "github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1"
@@ -79,6 +80,10 @@ type PerconaServerMySQLReconciler struct {
 
 	CertWaitPoll    time.Duration
 	CertWaitTimeout time.Duration
+
+	// failedPodCreates holds the mysql pods whose failed creation has already
+	// been reported in an event.
+	failedPodCreates sync.Map
 }
 
 //+kubebuilder:rbac:groups="",resources=configmaps;services;secrets,verbs=get;list;watch;create;update;patch;delete
@@ -668,6 +673,11 @@ func (r *PerconaServerMySQLReconciler) doReconcile(
 	if err := r.validate(ctx, cr); err != nil {
 		return errors.Wrap(err, "failed to validate")
 	}
+	// comes first: the steps below can fail or block while the primary is gone.
+	// they still have to run if the pod is refused, e.g. by a quota
+	if err := r.reconcileMissingMySQLPods(ctx, cr); err != nil {
+		log.Error(err, "failed to reconcile missing mysql pods")
+	}
 	if err := r.reconcileFullClusterCrash(ctx, cr); err != nil {
 		return errors.Wrap(err, "failed to check full cluster crash")
 	}
@@ -961,6 +971,11 @@ func (r *PerconaServerMySQLReconciler) reconcileClusterTypeChange(
 		}
 	default:
 		return errors.Errorf("unsupported cluster type: %s", observedType)
+	}
+
+	// the new cluster has to start in order, but the PVCs of the old one stay
+	if err := r.setStartedMySQLPods(ctx, cr, 0); err != nil {
+		return err
 	}
 
 	// Delete mysql pods

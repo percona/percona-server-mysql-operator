@@ -2267,6 +2267,20 @@ count_events() {
 		| awk '{ n += ($1 == "" ? 1 : $1) } END { print n + 0 }'
 }
 
+# check_created_by_operator fails if the StatefulSet controller created the pod;
+# the operator's event is no proof, events are rate limited per object
+check_created_by_operator() {
+	local pod=$1
+	local managers
+
+	managers=$(kubectl -n "${NAMESPACE}" get pod "${pod}" --show-managed-fields -o json \
+		| jq -r '[.metadata.managedFields[] | select(.subresource == null) | .manager] | unique | join(" ")')
+	if [[ -z ${managers} || " ${managers} " == *" kube-controller-manager "* ]]; then
+		echo "the operator did not create ${pod}, its field managers are '${managers}'"
+		return 1
+	fi
+}
+
 # start_writable_sampler counts the writable mysql pods once per pass over them
 # into ${TEMP_DIR}/writable-samples, until stop_writable_sampler or the deadline;
 # a pod that cannot be queried counts as read-only
