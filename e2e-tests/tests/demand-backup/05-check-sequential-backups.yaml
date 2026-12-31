@@ -27,3 +27,17 @@ commands:
         echo "Backup Jobs overlapped"
         exit 1
       fi
+  - script: |-
+      set -o errexit
+      set -o xtrace
+
+      source ../../functions
+
+      # Without sourceRole/sourcePod backups are taken from the primary by default,
+      # including after the primary moved in step 03.
+      check_backup_source_role demand-backup primary
+      check_backup_source_role demand-backup-second primary
+
+      # Verify xtrabackup itself ran on the primary pod, not only the status field.
+      check_backup_ran_on_primary demand-backup
+      check_backup_ran_on_primary demand-backup-second

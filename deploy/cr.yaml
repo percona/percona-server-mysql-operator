@@ -778,7 +778,7 @@ spec:
       enabled: false
 #      binlogServer:
 #        size: 1
-#        image: perconalab/percona-binlog-server:0.4.1
+#        image: perconalab/percona-binlog-server:latest
 #        imagePullPolicy: Always
 #        imagePullSecrets:
 #          - name: my-secret-1
@@ -853,6 +853,7 @@ spec:
 #        rewriteFileSize: ""
 #        sslMode: ""
 #    sourcePod: ps-cluster1-mysql-1
+#    sourceRole: primary
     image: perconalab/percona-server-mysql-operator:main-backup8.4
     imagePullPolicy: Always
 #    imagePullSecrets:
@@ -862,11 +863,13 @@ spec:
 #      - keep: 0
 #        name: sat-night-backup
 #        schedule: 0 0 * * 6
+#        sourceRole: primary
 #        storageName: s3-us-west
 #        type: full
 #      - keep: 0
 #        name: daily-backup
 #        schedule: 0 0 * * *
+#        sourceRole: replica
 #        storageName: s3
 #        type: incremental
 #    backoffLimit: 6

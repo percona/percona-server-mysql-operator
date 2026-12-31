@@ -317,6 +317,8 @@ release: manifests
 		-e "/^  pmm:/,/^    image:/{s#image: .*#image: $(IMAGE_PMM_CLIENT)#}" \
 		-e "/^  logcollector:/,/^    image:/{s#image: .*#image: $(IMAGE_LOG_COLLECTOR)#}" \
 		deploy/cr.yaml
+	MYSQL_VER_FULL=$$(grep -m1 '^    image:' deploy/cr.yaml | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+'); \
+	$(SED) -i -e "/^    autoConfig:/,/^      version:/{s#version: .*#version: $$MYSQL_VER_FULL#}" deploy/cr.yaml
 	$(SED) -i \
 		-e "/^#      binlogServer:/,/^#        image:/{s|^#        image: .*|#        image: $(IMAGE_BINLOG_SERVER)|}" \
 		deploy/backup/restore.yaml
@@ -342,13 +344,15 @@ after-release: update-version manifests after-release-versions
 		-e "/^    haproxy:/,/^      image:/{s#image: .*#image: perconalab/percona-server-mysql-operator:main-haproxy#}" \
 		-e "/^    router:/,/^      image:/{s#image: .*#image: perconalab/percona-server-mysql-operator:main-router8.4#}" \
 		-e "/^  orchestrator:/,/^    image:/{s#image: .*#image: perconalab/percona-server-mysql-operator:main-orchestrator#}" \
-		-e "/^#      binlogServer:/,/^#        image:/{s|^#        image: .*|#        image: perconalab/percona-binlog-server:0.4.1|}" \
+		-e "/^#      binlogServer:/,/^#        image:/{s|^#        image: .*|#        image: perconalab/percona-binlog-server:latest|}" \
 		-e "/^  backup:/,/^    image:/{s#^    image: .*#    image: perconalab/percona-server-mysql-operator:main-backup8.4#}" \
 		-e "/^  toolkit:/,/^    image:/{s#image: .*#image: perconalab/percona-server-mysql-operator:main-toolkit#}" \
 		-e "/initContainer:/,/image:/{s#image: .*#image: perconalab/percona-server-mysql-operator:main#}" \
 		-e "/^  pmm:/,/^    image:/{s#image: .*#image: perconalab/pmm-client:3-dev-latest#}" \
 		-e "/^  logcollector:/,/^    image:/{s#image: .*#image: perconalab/fluentbit:main-logcollector#}" \
 		deploy/cr.yaml
+	MYSQL_VER=$$(echo "$(IMAGE_MYSQL84)" | $(SED) 's/.*://' | grep -Eo '[0-9]+\.[0-9]+' | head -1).0; \
+	$(SED) -i -e "/^    autoConfig:/,/^      version:/{s#version: .*#version: $$MYSQL_VER#}" deploy/cr.yaml
 		$(SED) -i \
 		-e "/^spec:/,/^  crVersion:/{s/crVersion: .*/crVersion: $(NEXT_VER)/}" \
 		-e "/^  mysql:/,/^    image:/{s#image: .*#image: perconalab/percona-server-mysql-operator:main-psmysql8.4#}" \
@@ -368,7 +372,7 @@ after-release: update-version manifests after-release-versions
 		-e "s|$(IMAGE_OPERATOR)|perconalab/percona-server-mysql-operator:main|g" \
 		pkg/controller/ps/suite_test.go
 	$(SED) -i \
-		-e "/^#      binlogServer:/,/^#        image:/{s|^#        image: .*|#        image: perconalab/percona-binlog-server:0.4.1|}" \
+		-e "/^#      binlogServer:/,/^#        image:/{s|^#        image: .*|#        image: perconalab/percona-binlog-server:latest|}" \
 		deploy/backup/restore.yaml
 
 after-release-versions:

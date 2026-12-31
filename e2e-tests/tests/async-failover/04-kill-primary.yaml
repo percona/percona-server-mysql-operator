@@ -179,4 +179,5 @@ commands:
       run_mysql "INSERT myDB.myTable (id) VALUES (100700)" "-h $(get_haproxy_svc "${cluster}")"
       check_gtids_match_primary "${cluster}"
       check_orc_topology "${cluster}"
+      check_replication_ssl "${cluster}"
     timeout: 1200
