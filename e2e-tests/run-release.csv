@@ -1,11 +1,14 @@
 async-big-data
 async-data-at-rest-encryption
 async-failover
+async-failover-timeout
 async-global-metadata
 async-graceful-switchover
 async-ignore-annotations
+async-manual-recovery
 async-no-auto-recovery
 async-pitr-s3
+async-readonly-primary
 async-upgrade
 auto-config
 config

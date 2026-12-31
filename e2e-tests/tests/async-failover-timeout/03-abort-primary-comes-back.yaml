@@ -1,0 +1,65 @@
+apiVersion: kuttl.dev/v1beta1
+kind: TestStep
+commands:
+  - script: |-
+      set -o errexit
+      set -o xtrace
+
+      source ../../functions
+
+      cluster=$(get_cluster_name)
+      primary=${cluster}-mysql-0
+
+      # the replicas are not ready once their receivers stop, and an OrderedReady
+      # StatefulSet then recreates the primary only as pod 0
+      if [[ $(get_primary_from_label) != "${primary}" ]]; then
+          echo "the primary is $(get_primary_from_label), expected ${primary}"
+          exit 1
+      fi
+
+      run_mysql "INSERT myDB.myTable (id) VALUES (101400)" "-h $(get_haproxy_svc "${cluster}")"
+      check_gtids_match_primary "${cluster}"
+
+      kubectl -n "${NAMESPACE}" apply -f - <<-QUOTA
+      	apiVersion: v1
+      	kind: ResourceQuota
+      	metadata:
+      	  name: no-new-pods
+      	spec:
+      	  hard:
+      	    pods: "0"
+      	QUOTA
+      kubectl -n "${NAMESPACE}" wait --for=jsonpath='{.status.hard.pods}'=0 resourcequota/no-new-pods --timeout=60s
+
+      kubectl -n "${NAMESPACE}" delete pod "${primary}" --force --grace-period=0
+
+      retry=0
+      until [[ $(get_cluster_condition_reason "${cluster}" PrimaryWritable) == "FailoverAborted" ]]; do
+          if [[ ${retry} -ge 120 ]]; then
+              echo "PrimaryWritable never became False/FailoverAborted"
+              kubectl -n "${NAMESPACE}" get ps "${cluster}" -o jsonpath='{.status.conditions}'
+              exit 1
+          fi
+          sleep 5
+          retry=$((retry + 1))
+      done
+
+      # the hook stopped the candidate's receiver mid-retry, the other replica's
+      # stops once its retries run out. a receiver that is still retrying would
+      # reconnect by itself, and orchestrator would need no help
+      for pod in $(get_mysql_pods); do
+          retry=0
+          until [[ $(run_mysql "SELECT COUNT(*) FROM performance_schema.replication_connection_status WHERE SERVICE_STATE='OFF' AND LAST_ERROR_MESSAGE LIKE '%This was attempt%'" "-h ${pod}.${cluster}-mysql") == "1" ]]; do
+              if [[ ${retry} -ge 60 ]]; then
+                  echo "the receiver on ${pod} never gave up on ${primary}"
+                  exit 1
+              fi
+              sleep 5
+              retry=$((retry + 1))
+          done
+      done
+
+      # nothing touches the replicas from here on
+      kubectl -n "${NAMESPACE}" delete resourcequota no-new-pods
+      kubectl -n "${NAMESPACE}" annotate sts "${cluster}-mysql" "percona.com/e2e-nudge=$(date +%s)" --overwrite
+    timeout: 1200

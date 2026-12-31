@@ -132,3 +132,29 @@ func TestGetInstance(t *testing.T) {
 		assert.Nil(t, instance)
 	})
 }
+
+func TestDiscoverMySQLNotReady(t *testing.T) {
+	tests := map[string]struct {
+		message string
+		want    error
+	}{
+		"mysql is shutting down": {
+			message: "Error 1053 (08S01): Server shutdown in progress",
+			want:    ErrServerShutdown,
+		},
+		"mysql is not listening yet": {
+			message: "dial tcp 10.50.81.49:3306: connect: connection refused",
+			want:    ErrConnectionRefused,
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			answer := orcAnswer(`{"Code":"ERROR","Message":"` + tt.message + `"}`)
+
+			err := Discover(t.Context(), answer, &corev1.Pod{}, "cluster1-mysql-0.cluster1-mysql.ns", 3306)
+
+			require.ErrorIs(t, err, tt.want)
+		})
+	}
+}

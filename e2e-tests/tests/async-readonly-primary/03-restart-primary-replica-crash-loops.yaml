@@ -1,0 +1,33 @@
+apiVersion: kuttl.dev/v1beta1
+kind: TestStep
+commands:
+  - script: |-
+      set -o errexit
+      set -o xtrace
+
+      source ../../functions
+
+      cluster=$(get_cluster_name)
+      primary=${cluster}-mysql-0
+      replica=${cluster}-mysql-1
+
+      # mysqld refuses to start with an invalid server_uuid. the pod keeps its
+      # IP, so the restarted primary finds a peer it cannot reach
+      kubectl -n "${NAMESPACE}" exec "${replica}" -c mysql -- bash -c '
+          cp /var/lib/mysql/auto.cnf /var/lib/mysql/auto.cnf.good
+          printf "[auto]\nserver-uuid=broken\n" >/var/lib/mysql/auto.cnf'
+      kubectl -n "${NAMESPACE}" exec "${replica}" -c mysql -- pkill -TERM -x mysqld || true
+
+      retry=0
+      until [[ $(kubectl -n "${NAMESPACE}" get pod "${replica}" \
+          -o jsonpath='{.status.containerStatuses[?(@.name=="mysql")].restartCount}') -ge 2 ]]; do
+          if [[ ${retry} -ge 60 ]]; then
+              echo "${replica} never started to crash-loop"
+              exit 1
+          fi
+          sleep 2
+          retry=$((retry + 1))
+      done
+
+      kubectl -n "${NAMESPACE}" delete pod "${primary}"
+    timeout: 240

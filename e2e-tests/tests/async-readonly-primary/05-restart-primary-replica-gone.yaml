@@ -1,0 +1,35 @@
+apiVersion: kuttl.dev/v1beta1
+kind: TestStep
+commands:
+  - script: |-
+      set -o errexit
+      set -o xtrace
+
+      source ../../functions
+
+      cluster=$(get_cluster_name)
+
+      # refuses new pods, as if no node could run them
+      kubectl -n "${NAMESPACE}" apply -f - <<-QUOTA
+      	apiVersion: v1
+      	kind: ResourceQuota
+      	metadata:
+      	  name: no-replica
+      	spec:
+      	  hard:
+      	    pods: "0"
+      	QUOTA
+      kubectl -n "${NAMESPACE}" wait --for=jsonpath='{.status.hard.pods}'=0 resourcequota/no-replica --timeout=60s
+
+      kubectl -n "${NAMESPACE}" delete pod "${cluster}-mysql-1"
+      kubectl -n "${NAMESPACE}" delete pod "${cluster}-mysql-0"
+
+      # room for one more pod: the StatefulSet creates pod 0 first
+      pods=$(($(kubectl -n "${NAMESPACE}" get pods --no-headers | wc -l) + 1))
+      kubectl -n "${NAMESPACE}" patch resourcequota no-replica --type merge -p "{\"spec\":{\"hard\":{\"pods\":\"${pods}\"}}}"
+      kubectl -n "${NAMESPACE}" wait --for=jsonpath='{.status.hard.pods}'="${pods}" resourcequota/no-replica --timeout=60s
+
+      # the StatefulSet controller backs off after refused creations, an update
+      # wakes it up
+      kubectl -n "${NAMESPACE}" annotate sts "${cluster}-mysql" "percona.com/e2e-nudge=$(date +%s)" --overwrite
+    timeout: 240

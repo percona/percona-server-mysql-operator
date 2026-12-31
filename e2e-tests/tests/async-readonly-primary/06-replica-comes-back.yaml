@@ -1,0 +1,24 @@
+apiVersion: kuttl.dev/v1beta1
+kind: TestStep
+commands:
+  - script: |-
+      set -o errexit
+      set -o xtrace
+
+      source ../../functions
+
+      cluster=$(get_cluster_name)
+
+      kubectl -n "${NAMESPACE}" delete resourcequota no-replica
+      kubectl -n "${NAMESPACE}" annotate sts "${cluster}-mysql" "percona.com/e2e-nudge=$(date +%s)" --overwrite
+
+      wait_cluster_consistency_async "${cluster}" 2 3
+      check_gtids_match_primary "${cluster}"
+      check_orc_topology "${cluster}"
+
+      rows=$(run_mysql "SELECT GROUP_CONCAT(id ORDER BY id) FROM myDB.myTable" "-h ${cluster}-mysql-1.${cluster}-mysql")
+      if [[ ${rows} != "100500,100501,100502,100503,100504" ]]; then
+          echo "the replica has rows ${rows}, expected 100500 to 100504"
+          exit 1
+      fi
+    timeout: 600

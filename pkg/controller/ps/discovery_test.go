@@ -20,12 +20,20 @@ type fakeDiscoverClientCmd struct {
 	commands []string
 	err      error
 	stdout   string
+	// stdoutByHost overrides stdout for commands that contain the key
+	stdoutByHost map[string]string
 }
 
 func (f *fakeDiscoverClientCmd) Exec(_ context.Context, _ *corev1.Pod, _ string, cmd []string, _ io.Reader, stdout, _ io.Writer, _ bool) error {
-	f.commands = append(f.commands, strings.Join(cmd, " "))
+	c := strings.Join(cmd, " ")
+	f.commands = append(f.commands, c)
 	if stdout != nil {
 		out := f.stdout
+		for host, o := range f.stdoutByHost {
+			if strings.Contains(c, host) {
+				out = o
+			}
+		}
 		if out == "" {
 			out = `{"Code":"OK","Message":"Instance discovered"}`
 		}
@@ -109,5 +117,79 @@ func TestDiscoverMissingInstances(t *testing.T) {
 		r.discoverMissingInstances(t.Context(), cr, &corev1.Pod{}, instances, pods)
 
 		assert.Len(t, cliCmd.commands, 1, "the attempt still has to be made")
+	})
+}
+
+func TestDiscoverAnyInstance(t *testing.T) {
+	cr := &apiv1.PerconaServerMySQL{}
+	cr.Name = "cluster1"
+	cr.Namespace = "ns"
+
+	noSuchHost := `{"Code":"ERROR","Message":"dial tcp: lookup cluster1-mysql-0.cluster1-mysql.ns on 10.0.0.10:53: no such host"}`
+
+	t.Run("discovers the first pod by its own address", func(t *testing.T) {
+		cliCmd := &fakeDiscoverClientCmd{}
+		r := &PerconaServerMySQLReconciler{ClientCmd: cliCmd}
+
+		err := r.discoverAnyInstance(t.Context(), cr, &corev1.Pod{}, []corev1.Pod{
+			bootstrappedPod("cluster1-mysql-0"),
+			bootstrappedPod("cluster1-mysql-1"),
+		})
+
+		require.NoError(t, err)
+		require.Len(t, cliCmd.commands, 1)
+		assert.Contains(t, cliCmd.commands[0], "api/discover/cluster1-mysql-0.cluster1-mysql.ns/3306")
+	})
+
+	t.Run("an unreachable pod does not stop the others", func(t *testing.T) {
+		cliCmd := &fakeDiscoverClientCmd{stdoutByHost: map[string]string{"cluster1-mysql-0": noSuchHost}}
+		r := &PerconaServerMySQLReconciler{ClientCmd: cliCmd}
+
+		err := r.discoverAnyInstance(t.Context(), cr, &corev1.Pod{}, []corev1.Pod{
+			bootstrappedPod("cluster1-mysql-0"),
+			bootstrappedPod("cluster1-mysql-1"),
+		})
+
+		require.NoError(t, err)
+		require.Len(t, cliCmd.commands, 2)
+		assert.Contains(t, cliCmd.commands[1], "api/discover/cluster1-mysql-1.cluster1-mysql.ns/3306")
+	})
+
+	t.Run("a pod that has not bootstrapped is not tried", func(t *testing.T) {
+		pending := corev1.Pod{Name: "cluster1-mysql-0"}
+		cliCmd := &fakeDiscoverClientCmd{}
+		r := &PerconaServerMySQLReconciler{ClientCmd: cliCmd}
+
+		err := r.discoverAnyInstance(t.Context(), cr, &corev1.Pod{}, []corev1.Pod{
+			pending,
+			bootstrappedPod("cluster1-mysql-1"),
+		})
+
+		require.NoError(t, err)
+		require.Len(t, cliCmd.commands, 1)
+		assert.Contains(t, cliCmd.commands[0], "api/discover/cluster1-mysql-1.cluster1-mysql.ns/3306")
+	})
+
+	t.Run("no bootstrapped pod", func(t *testing.T) {
+		cliCmd := &fakeDiscoverClientCmd{}
+		r := &PerconaServerMySQLReconciler{ClientCmd: cliCmd}
+
+		err := r.discoverAnyInstance(t.Context(), cr, &corev1.Pod{}, []corev1.Pod{{}})
+
+		require.ErrorIs(t, err, errNoBootstrappedMySQL)
+		assert.Empty(t, cliCmd.commands)
+	})
+
+	t.Run("every pod fails", func(t *testing.T) {
+		cliCmd := &fakeDiscoverClientCmd{stdout: noSuchHost}
+		r := &PerconaServerMySQLReconciler{ClientCmd: cliCmd}
+
+		err := r.discoverAnyInstance(t.Context(), cr, &corev1.Pod{}, []corev1.Pod{
+			bootstrappedPod("cluster1-mysql-0"),
+			bootstrappedPod("cluster1-mysql-1"),
+		})
+
+		require.ErrorIs(t, err, orchestrator.ErrNoSuchHost)
+		assert.Len(t, cliCmd.commands, 2)
 	})
 }

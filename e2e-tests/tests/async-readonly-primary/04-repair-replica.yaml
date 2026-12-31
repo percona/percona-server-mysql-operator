@@ -1,0 +1,21 @@
+apiVersion: kuttl.dev/v1beta1
+kind: TestStep
+commands:
+  - script: |-
+      set -o errexit
+      set -o xtrace
+
+      source ../../functions
+
+      cluster=$(get_cluster_name)
+      replica=${cluster}-mysql-1
+
+      kubectl -n "${NAMESPACE}" exec "${replica}" -c xtrabackup -- \
+          mv /var/lib/mysql/auto.cnf.good /var/lib/mysql/auto.cnf
+      # a new pod doesn't wait for the crash loop's back-off
+      kubectl -n "${NAMESPACE}" delete pod "${replica}"
+
+      wait_cluster_consistency_async "${cluster}" 2 3
+      check_gtids_match_primary "${cluster}"
+      check_orc_topology "${cluster}"
+    timeout: 600
