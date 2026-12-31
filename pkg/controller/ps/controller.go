@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -1773,54 +1774,46 @@ func (r *PerconaServerMySQLReconciler) reconcileServices(ctx context.Context, cr
 }
 
 func (r *PerconaServerMySQLReconciler) reconcileReplication(ctx context.Context, cr *apiv1.PerconaServerMySQL) error {
-	log := logf.FromContext(ctx).WithName("reconcileReplication")
-
 	if err := r.reconcileGroupReplication(ctx, cr); err != nil {
 		return errors.Wrap(err, "reconcile group replication")
 	}
+
+	return r.reconcileAsyncReplication(ctx, cr)
+}
+
+// errsOrcNotReady are the discover errors that mean mysql or orchestrator is
+// still starting, so we wait for the next reconcile instead of failing it.
+var errsOrcNotReady = []error{
+	orchestrator.ErrUnauthorized,
+	orchestrator.ErrEmptyResponse,
+	orchestrator.ErrBadConn,
+	orchestrator.ErrNoSuchHost,
+	orchestrator.ErrTimeout,
+	orchestrator.ErrContainerNotFound,
+}
+
+func (r *PerconaServerMySQLReconciler) reconcileAsyncReplication(ctx context.Context, cr *apiv1.PerconaServerMySQL) error {
+	log := logf.FromContext(ctx).WithName("reconcileAsyncReplication")
 
 	if !cr.OrchestratorEnabled() || cr.Spec.Orchestrator.Size <= 0 {
 		return nil
 	}
 
-	sts := &appsv1.StatefulSet{}
-	// no need to set init image since we're just getting obj from API
-	if err := r.Get(ctx, client.ObjectKeyFromObject(orchestrator.StatefulSet(cr, "", "", "")), sts); err != nil {
-		return client.IgnoreNotFound(err)
-	}
-
-	if sts.Status.ReadyReplicas == 0 {
-		log.Info("orchestrator is not ready. skip", "ready", sts.Status.ReadyReplicas)
-		return nil
-	}
-
 	pod, err := getReadyOrcPod(ctx, r.Client, cr)
 	if err != nil {
-		return nil
+		if errors.Is(err, mysql.ErrNoReadyPods) {
+			log.V(1).Info("No ready orchestrator pod")
+			return nil
+		}
+		return errors.Wrap(err, "get ready orchestrator pod")
 	}
 
 	if err := orchestrator.Discover(ctx, r.ClientCmd, pod, mysql.ServiceName(cr), mysql.DefaultPort); err != nil {
-		switch {
-		case errors.Is(err, orchestrator.ErrUnauthorized):
-			log.Info("mysql is not ready, unauthorized orchestrator discover response. skip")
-			return nil
-		case errors.Is(err, orchestrator.ErrEmptyResponse):
-			log.Info("mysql is not ready, empty orchestrator discover response. skip")
-			return nil
-		case errors.Is(err, orchestrator.ErrBadConn):
-			log.Info("mysql is not ready, bad connection. skip")
-			return nil
-		case errors.Is(err, orchestrator.ErrNoSuchHost):
-			log.Info("mysql is not ready, host not found. skip")
-			return nil
-		case errors.Is(err, orchestrator.ErrTimeout):
-			log.Info("mysql is not ready, connection timeout. skip")
-			return nil
-		case errors.Is(err, orchestrator.ErrContainerNotFound):
-			log.Info("orchestrator is not ready, container not found. skip")
+		if slices.ContainsFunc(errsOrcNotReady, func(target error) bool { return errors.Is(err, target) }) {
+			log.V(1).Info("Orchestrator discover not ready", "reason", err.Error())
 			return nil
 		}
-		return errors.Wrap(err, "failed to discover cluster")
+		return errors.Wrap(err, "discover cluster")
 	}
 
 	cluster, err := orchestrator.ResolveCluster(ctx, r.ClientCmd, pod, cr.ClusterHint())
@@ -1837,15 +1830,8 @@ func (r *PerconaServerMySQLReconciler) reconcileReplication(ctx context.Context,
 		return errors.Wrap(err, "get cluster primary")
 	}
 	if primary.Alias == "" {
-		log.Info("Mysql is not ready, orchestrator cluster primary alias is empty. skip")
+		log.V(1).Info("Orchestrator cluster primary alias is empty, mysql is not ready")
 		return nil
-	}
-
-	if primaryNeedsWriteable(cr, primary) {
-		log.Info("Making primary writable", "primary", primary.Key.Hostname)
-		if err := orchestrator.SetWriteable(ctx, r.ClientCmd, pod, primary.Key.Hostname, int(primary.Key.Port)); err != nil {
-			return errors.Wrapf(err, "set %s writeable", primary.Key.Hostname)
-		}
 	}
 
 	clusterInstances, err := orchestrator.Cluster(ctx, r.ClientCmd, pod, cluster)
@@ -1858,6 +1844,21 @@ func (r *PerconaServerMySQLReconciler) reconcileReplication(ctx context.Context,
 		return errors.Wrap(err, "get mysql pods")
 	}
 
+	writable := false
+	switch {
+	case primaryNeedsWriteable(cr, primary):
+		log.Info("Making primary writable", "primary", primary.Key.Hostname)
+		writable = true
+	case cr.MySQLSpec().Size > 1 && frozenByFailedTakeover(primary.Key, clusterInstances, mysqlPods):
+		log.Info("Making primary writable, no replica replicates from it", "primary", primary.Key.Hostname)
+		writable = true
+	}
+	if writable {
+		if err := orchestrator.SetWriteable(ctx, r.ClientCmd, pod, primary.Key.Hostname, int(primary.Key.Port)); err != nil {
+			return errors.Wrapf(err, "set %s writeable", primary.Key.Hostname)
+		}
+	}
+
 	// orchestrator's post hook labels the primary after each recovery, but a
 	// single pod has none, and a label that failed once is never retried
 	if stillPrimary(primary, clusterInstances) {
@@ -1868,24 +1869,24 @@ func (r *PerconaServerMySQLReconciler) reconcileReplication(ctx context.Context,
 
 	r.discoverMissingInstances(ctx, cr, pod, clusterInstances, mysqlPods)
 
-	// In the case of a cluster downscale, we need to forget replicas that are not part of the cluster
-	if len(clusterInstances) > int(cr.MySQLSpec().Size) {
-		log.Info("Detected possible downscale, checking for replicas to forget")
-
-		podSet := make(map[string]struct{}, len(mysqlPods))
-		for _, p := range mysqlPods {
-			podSet[p.Name] = struct{}{}
+	// a scale-down leaves the removed pods in orchestrator; a restarting pod is
+	// missing for a moment too, so we forget only when orchestrator knows more
+	// instances than the spec asks for
+	if len(clusterInstances) <= int(cr.MySQLSpec().Size) {
+		return nil
+	}
+	podSet := make(map[string]struct{}, len(mysqlPods))
+	for _, p := range mysqlPods {
+		podSet[p.Name] = struct{}{}
+	}
+	for _, instance := range clusterInstances {
+		if _, ok := podSet[instance.Alias]; ok {
+			continue
 		}
-		for _, instance := range clusterInstances {
-			if _, ok := podSet[instance.Alias]; ok {
-				continue
-			}
 
-			log.Info("Forgeting replica", "replica", instance.Alias)
-			err := orchestrator.ForgetInstance(ctx, r.ClientCmd, pod, instance.Alias, int(instance.Key.Port))
-			if err != nil {
-				return errors.Wrapf(err, "forget replica %s", instance.Alias)
-			}
+		log.Info("Forgetting removed instance", "instance", instance.Alias)
+		if err := orchestrator.ForgetInstance(ctx, r.ClientCmd, pod, instance.Alias, int(instance.Key.Port)); err != nil {
+			return errors.Wrapf(err, "forget instance %s", instance.Alias)
 		}
 	}
 

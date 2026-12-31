@@ -17,6 +17,7 @@ import (
 	apiv1 "github.com/percona/percona-server-mysql-operator/api/v1"
 	"github.com/percona/percona-server-mysql-operator/pkg/k8s"
 	"github.com/percona/percona-server-mysql-operator/pkg/mysql"
+	"github.com/percona/percona-server-mysql-operator/pkg/mysql/gtid"
 	"github.com/percona/percona-server-mysql-operator/pkg/naming"
 	"github.com/percona/percona-server-mysql-operator/pkg/orchestrator"
 )
@@ -148,6 +149,74 @@ func inTakeover(primary *orchestrator.Instance) bool {
 
 	return primary.DowntimeReason == orchestrator.DowntimeReasonSwitchover ||
 		primary.DowntimeReason == orchestrator.DowntimeReasonForcePromote
+}
+
+// frozenByFailedTakeover reports whether a failed takeover left the primary
+// read-only with nothing to make it writable again.
+//
+// Example: a takeover mysql-2 -> mysql-0 sets mysql-2 read-only and waits for
+// mysql-0 to catch up. mysql-0 stops on a duplicate key error, the wait times
+// out, and mysql-2 stays read-only. Orchestrator fixes a read-only primary only
+// while one of its replicas replicates, and an operator restarted during the
+// takeover never learns it failed, so we decide from the current state.
+//
+// We hold back while the primary is downtimed for a takeover, a forced
+// promotion or an aborted failover, while any instance is writable,
+// unreachable, or has a transaction the primary lacks, and while a started pod
+// is missing from orchestrator, because we can't check what it holds. A
+// takeover started outside the operator sets no downtime, so we can act before
+// it gives up.
+func frozenByFailedTakeover(primaryKey orchestrator.InstanceKey, instances []*orchestrator.Instance, pods []corev1.Pod) bool {
+	known := make(map[string]struct{}, len(instances))
+	var primary *orchestrator.Instance
+	for _, inst := range instances {
+		known[inst.Alias] = struct{}{}
+		if inst.Key == primaryKey {
+			primary = inst
+			continue
+		}
+		if !inst.ReadOnly || !inst.IsLastCheckValid {
+			return false
+		}
+	}
+
+	if primary == nil || !primary.ReadOnly || !primary.IsLastCheckValid || primary.MasterKey.Hostname != "" {
+		return false
+	}
+	for _, p := range pods {
+		if _, ok := known[p.Name]; !ok && bootstrapped(p) {
+			return false
+		}
+	}
+	if inTakeover(primary) || (primary.IsDowntimed && primary.DowntimeReason == orchestrator.DowntimeReasonLostInRecovery) {
+		return false
+	}
+
+	replicas := orchestrator.ReplicasOf(instances, primary.Key.Hostname)
+	if len(replicas) == 0 {
+		return false
+	}
+	for _, replica := range replicas {
+		if replica.ReplicationIOThreadRunning && replica.ReplicationSQLThreadRunning {
+			return false
+		}
+	}
+
+	primarySet, err := gtid.Parse(primary.ExecutedGtidSet)
+	if err != nil {
+		return false
+	}
+	for _, inst := range instances {
+		if inst == primary {
+			continue
+		}
+		set, err := gtid.Parse(inst.ExecutedGtidSet)
+		if err != nil || !set.IsSubsetOf(primarySet) {
+			return false
+		}
+	}
+
+	return true
 }
 
 // stillPrimary reports whether instances, read after primary, still have it as

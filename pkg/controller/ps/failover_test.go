@@ -21,6 +21,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	apiv1 "github.com/percona/percona-server-mysql-operator/api/v1"
+	"github.com/percona/percona-server-mysql-operator/pkg/mysql"
 	"github.com/percona/percona-server-mysql-operator/pkg/naming"
 	"github.com/percona/percona-server-mysql-operator/pkg/orchestrator"
 )
@@ -106,6 +107,172 @@ func TestPrimaryNeedsWriteable(t *testing.T) {
 			cr.Spec.MySQL.Size = tt.size
 
 			assert.Equal(t, tt.expected, primaryNeedsWriteable(cr, &tt.primary))
+		})
+	}
+}
+
+func TestFrozenByFailedTakeover(t *testing.T) {
+	const (
+		uuidOld  = "108a6e23-0500-11f2-8d07-069a9f19a2c8"
+		uuidPrim = "ed4f18b1-0502-11f2-af59-4aeead8ab43d"
+		uuidRep  = "d21ef99d-0502-11f2-8284-fa2a94407135"
+	)
+	key := func(host string) orchestrator.InstanceKey {
+		return orchestrator.InstanceKey{Hostname: host, Port: 3306}
+	}
+
+	// the state a takeover from mysql-2 to mysql-0 left behind once mysql-0
+	// stopped on a duplicate key: mysql-1 was moved below mysql-0 before the wait
+	frozen := func() []*orchestrator.Instance {
+		return []*orchestrator.Instance{
+			{
+				Key: key("mysql-2"), Alias: "mysql-2", ReadOnly: true, IsLastCheckValid: true,
+				ServerUUID: uuidPrim, ExecutedGtidSet: uuidOld + ":1-7511," + uuidPrim + ":1-372",
+			},
+			{
+				Key: key("mysql-0"), Alias: "mysql-0", ReadOnly: true, IsLastCheckValid: true,
+				MasterKey: key("mysql-2"), ReplicationIOThreadRunning: true,
+				ServerUUID: uuidOld, ExecutedGtidSet: uuidOld + ":1-7511," + uuidPrim + ":1-368",
+			},
+			{
+				Key: key("mysql-1"), Alias: "mysql-1", ReadOnly: true, IsLastCheckValid: true,
+				MasterKey: key("mysql-0"), ReplicationIOThreadRunning: true, ReplicationSQLThreadRunning: true,
+				ServerUUID: uuidRep, ExecutedGtidSet: uuidOld + ":1-7511," + uuidPrim + ":1-368",
+			},
+		}
+	}
+	downtimed := func(reason string) func(i []*orchestrator.Instance) {
+		return func(i []*orchestrator.Instance) {
+			i[0].IsDowntimed = true
+			i[0].DowntimeReason = reason
+		}
+	}
+
+	pod := func(name string, started bool) corev1.Pod {
+		return corev1.Pod{
+			Name: name,
+			Status: corev1.PodStatus{
+				ContainerStatuses: []corev1.ContainerStatus{{Name: mysql.AppName, Started: new(started)}},
+			},
+		}
+	}
+
+	tests := map[string]struct {
+		primary  string
+		mutate   func(i []*orchestrator.Instance)
+		extraPod *corev1.Pod
+		expected bool
+	}{
+		"candidate stopped on an applier error": {
+			primary:  "mysql-2",
+			expected: true,
+		},
+		"candidate with both threads stopped": {
+			primary:  "mysql-2",
+			mutate:   func(i []*orchestrator.Instance) { i[1].ReplicationIOThreadRunning = false },
+			expected: true,
+		},
+		"downtime of another kind, such as a backup's": {
+			primary:  "mysql-2",
+			mutate:   downtimed("ps-backup-backup1"),
+			expected: true,
+		},
+		"replica replicating, left to orchestrator": {
+			primary: "mysql-2",
+			mutate:  func(i []*orchestrator.Instance) { i[1].ReplicationSQLThreadRunning = true },
+		},
+		"one of two direct replicas replicating": {
+			primary: "mysql-2",
+			mutate:  func(i []*orchestrator.Instance) { i[2].MasterKey = key("mysql-2") },
+		},
+		"primary writable": {
+			primary: "mysql-2",
+			mutate:  func(i []*orchestrator.Instance) { i[0].ReadOnly = false },
+		},
+		"primary unreachable": {
+			primary: "mysql-2",
+			mutate:  func(i []*orchestrator.Instance) { i[0].IsLastCheckValid = false },
+		},
+		"primary replicates from another instance": {
+			primary: "mysql-2",
+			mutate:  func(i []*orchestrator.Instance) { i[0].MasterKey = key("mysql-0") },
+		},
+		"takeover still running": {
+			primary: "mysql-2",
+			mutate:  downtimed(orchestrator.DowntimeReasonSwitchover),
+		},
+		"forced promotion running": {
+			primary: "mysql-2",
+			mutate:  downtimed(orchestrator.DowntimeReasonForcePromote),
+		},
+		"failover aborted on this primary": {
+			primary: "mysql-2",
+			mutate:  downtimed(orchestrator.DowntimeReasonLostInRecovery),
+		},
+		"candidate promoted and writable": {
+			primary: "mysql-2",
+			mutate:  func(i []*orchestrator.Instance) { i[1].ReadOnly = false },
+		},
+		"writable instance outside the replication tree": {
+			primary: "mysql-2",
+			mutate:  func(i []*orchestrator.Instance) { i[2].MasterKey = orchestrator.InstanceKey{}; i[2].ReadOnly = false },
+		},
+		"replica unreachable": {
+			primary: "mysql-2",
+			mutate:  func(i []*orchestrator.Instance) { i[2].IsLastCheckValid = false },
+		},
+		"replica has a transaction the primary lacks": {
+			primary: "mysql-2",
+			mutate: func(i []*orchestrator.Instance) {
+				i[2].ExecutedGtidSet = uuidOld + ":1-7511," + uuidPrim + ":1-368," + uuidRep + ":1"
+			},
+		},
+		"replica ahead of the primary": {
+			primary: "mysql-2",
+			mutate:  func(i []*orchestrator.Instance) { i[1].ExecutedGtidSet = uuidOld + ":1-7511," + uuidPrim + ":1-373" },
+		},
+		"unparsable primary GTID set": {
+			primary: "mysql-2",
+			mutate:  func(i []*orchestrator.Instance) { i[0].ExecutedGtidSet = "not-a-gtid-set" },
+		},
+		"unparsable replica GTID set": {
+			primary: "mysql-2",
+			mutate:  func(i []*orchestrator.Instance) { i[2].ExecutedGtidSet = "not-a-gtid-set" },
+		},
+		"primary without replicas": {
+			primary: "mysql-2",
+			mutate: func(i []*orchestrator.Instance) {
+				i[1].MasterKey = orchestrator.InstanceKey{}
+				i[2].MasterKey = orchestrator.InstanceKey{}
+			},
+		},
+		"primary unknown to orchestrator": {
+			primary: "mysql-5",
+		},
+		"started pod orchestrator has not discovered": {
+			primary:  "mysql-2",
+			extraPod: new(pod("mysql-3", true)),
+		},
+		"pod orchestrator has not discovered that has not started": {
+			primary:  "mysql-2",
+			extraPod: new(pod("mysql-3", false)),
+			expected: true,
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			instances := frozen()
+			if tt.mutate != nil {
+				tt.mutate(instances)
+			}
+
+			pods := []corev1.Pod{pod("mysql-0", true), pod("mysql-1", true), pod("mysql-2", true)}
+			if tt.extraPod != nil {
+				pods = append(pods, *tt.extraPod)
+			}
+
+			assert.Equal(t, tt.expected, frozenByFailedTakeover(key(tt.primary), instances, pods))
 		})
 	}
 }
