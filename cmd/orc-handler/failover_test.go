@@ -13,7 +13,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	restclient "k8s.io/client-go/rest"
@@ -446,8 +445,8 @@ func (w *workerExec) Exec(_ context.Context, _ *corev1.Pod, _ string, command []
 	w.calls = append(w.calls, command)
 
 	if w.old && slices.Contains(command, "-source-uuid") {
-		fmt.Fprintln(stderr, "flag provided but not defined: -source-uuid")
-		fmt.Fprintln(stderr, "Usage of /opt/percona/failover:")
+		_, _ = fmt.Fprintln(stderr, "flag provided but not defined: -source-uuid")
+		_, _ = fmt.Fprintln(stderr, "Usage of /opt/percona/failover:")
 		return errors.New("command terminated with exit code 2")
 	}
 
@@ -470,7 +469,7 @@ func TestFetchStranded(t *testing.T) {
 
 		scheme := runtime.NewScheme()
 		require.NoError(t, clientgoscheme.AddToScheme(scheme))
-		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "cluster1-mysql-2", Namespace: "ps-7382"}}
+		pod := &corev1.Pod{Name: "cluster1-mysql-2", Namespace: "ps-7382"}
 
 		return &cluster{
 			cr:     &apiv1.PerconaServerMySQL{Name: "cluster1", Namespace: "ps-7382"},
