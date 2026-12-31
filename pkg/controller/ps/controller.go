@@ -1853,6 +1853,13 @@ func (r *PerconaServerMySQLReconciler) reconcileReplication(ctx context.Context,
 		return errors.Wrap(err, "get cluster instances")
 	}
 
+	if cr.MySQLSpec().Size > 1 && frozenByFailedTakeover(primary.Key, clusterInstances) {
+		log.Info("Making primary writable, no replica replicates from it", "primary", primary.Key.Hostname)
+		if err := orchestrator.SetWriteable(ctx, r.ClientCmd, pod, primary.Key.Hostname, int(primary.Key.Port)); err != nil {
+			return errors.Wrapf(err, "set %s writeable", primary.Key.Hostname)
+		}
+	}
+
 	mysqlPods, err := k8s.PodsByLabels(ctx, r.Client, mysql.MatchLabels(cr), cr.Namespace)
 	if err != nil {
 		return errors.Wrap(err, "get mysql pods")
