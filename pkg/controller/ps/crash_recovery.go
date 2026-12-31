@@ -4,12 +4,9 @@ import (
 	"bytes"
 	"context"
 	"strings"
-	"time"
 
 	"github.com/pkg/errors"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/util/wait"
-	"k8s.io/client-go/util/retry"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	apiv1 "github.com/percona/percona-server-mysql-operator/api/v1"
@@ -121,79 +118,11 @@ func (r *PerconaServerMySQLReconciler) finishFullClusterCrashRecovery(
 	log.Info("Cluster was successfully rebooted", "pod", recoveryPod.Name, "host", recoveryHost)
 	r.Recorder.Event(cr, corev1.EventTypeNormal, "FullClusterCrashRecovered", "Cluster recovered from full cluster crash")
 
+	// the reboot also rejoins the other members. Don't restart them: a member
+	// that joins while the primary takes writes can fail to join for good. One
+	// that isn't online is restarted by its liveness probe
 	if err := r.cleanupFullClusterCrashFile(ctx, cr); err != nil {
 		log.Error(err, "failed to remove /var/lib/mysql/full-cluster-crash")
-		return
-	}
-
-	primary, err := r.primaryPodAfterFullClusterCrash(ctx, cr)
-	if err != nil {
-		log.Error(err, "failed to get primary pod")
-		return
-	}
-
-	log.Info("Primary pod detected", "pod", primary.Name)
-	r.deleteSecondaryPods(ctx, cr, primary.Name)
-}
-
-func (r *PerconaServerMySQLReconciler) primaryPodAfterFullClusterCrash(ctx context.Context, cr *apiv1.PerconaServerMySQL) (*corev1.Pod, error) {
-	var primary *corev1.Pod
-
-	// Backoff Configuration:
-	// Steps: 10, Duration: 10s, Factor: 1.50, Jitter: 0.00, Cap: none
-
-	// Step    Duration
-	// ----    --------
-	// 1       10s
-	// 2       15s
-	// 3       22.5s
-	// 4       33.75s
-	// 5       50.625s
-	// 6       1m15.9375s
-	// 7       1m53.90625s
-	// 8       2m50.859375s
-	// 9       4m16.2890625s
-	// 10      6m24.43359375s
-	err := retry.OnError(wait.Backoff{
-		Duration: 10 * time.Second,
-		Factor:   1.5,
-		Steps:    10,
-	}, func(err error) bool { return true }, func() error {
-		var err error
-
-		primary, err = r.getPrimaryPod(ctx, cr)
-		if err != nil {
-			logf.FromContext(ctx).WithName("Crash recovery").V(1).Error(err, "failed to get primary pod")
-			return err
-		}
-
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	return primary, nil
-}
-
-func (r *PerconaServerMySQLReconciler) deleteSecondaryPods(ctx context.Context, cr *apiv1.PerconaServerMySQL, primaryPodName string) {
-	log := logf.FromContext(ctx).WithName("Crash recovery")
-
-	pods, err := k8s.PodsByLabels(ctx, r.Client, mysql.MatchLabels(cr), cr.Namespace)
-	if err != nil {
-		log.Error(err, "failed to get mysql pods")
-		return
-	}
-
-	for _, pod := range pods {
-		if pod.Name == primaryPodName {
-			continue
-		}
-
-		log.Info("Deleting secondary pod", "pod", pod.Name)
-		if err := r.Delete(ctx, &pod); err != nil {
-			log.Error(err, "failed to delete pod", "pod", pod.Name)
-		}
 	}
 }
 
