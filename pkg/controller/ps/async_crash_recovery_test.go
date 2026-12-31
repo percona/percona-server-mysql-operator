@@ -135,6 +135,7 @@ func newSplitFixture(t *testing.T) *splitFixture {
 		p := readyPod(mysql.PodName(cr, i), cr.Namespace)
 		p.Labels = mysql.MatchLabels(cr)
 		p.Labels[controllerRevisionHash] = "rev"
+		p.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: mysql.AppName, Started: new(true)}}
 		p.UID = types.UID(p.Name)
 		p.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(sts, appsv1.SchemeGroupVersion.WithKind("StatefulSet"))}
 		pods = append(pods, &p)

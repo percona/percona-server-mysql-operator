@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -1799,8 +1800,16 @@ func (r *PerconaServerMySQLReconciler) reconcileReplication(ctx context.Context,
 		return nil
 	}
 
-	if err := orchestrator.Discover(ctx, r.ClientCmd, pod, mysql.ServiceName(cr), mysql.DefaultPort); err != nil {
+	mysqlPods, err := k8s.PodsByLabels(ctx, r.Client, mysql.MatchLabels(cr), cr.Namespace)
+	if err != nil {
+		return errors.Wrap(err, "get mysql pods")
+	}
+
+	if err := r.discoverCluster(ctx, cr, pod, mysqlPods); err != nil {
 		switch {
+		case errors.Is(err, errNoBootstrappedPod):
+			log.Info("mysql is not ready, no bootstrapped pod to discover. skip")
+			return nil
 		case errors.Is(err, orchestrator.ErrUnauthorized):
 			log.Info("mysql is not ready, unauthorized orchestrator discover response. skip")
 			return nil
@@ -1853,11 +1862,6 @@ func (r *PerconaServerMySQLReconciler) reconcileReplication(ctx context.Context,
 		return errors.Wrap(err, "get cluster instances")
 	}
 
-	mysqlPods, err := k8s.PodsByLabels(ctx, r.Client, mysql.MatchLabels(cr), cr.Namespace)
-	if err != nil {
-		return errors.Wrap(err, "get mysql pods")
-	}
-
 	// orchestrator's post hook labels the primary after each recovery, but a
 	// single pod has none, and a label that failed once is never retried
 	if stillPrimary(primary, clusterInstances) {
@@ -1890,6 +1894,48 @@ func (r *PerconaServerMySQLReconciler) reconcileReplication(ctx context.Context,
 	}
 
 	return nil
+}
+
+var errNoBootstrappedPod = errors.New("no bootstrapped mysql pod")
+
+// discoverCluster asks orchestrator to discover the cluster through the first
+// bootstrapped pod that answers. We discover through each pod's own name
+// because orchestrator resolves the service name to the report_host of the
+// pod that answered first, and keeps that mapping in its hostname resolve
+// cache. Once that pod is scaled away, every discover of the service name
+// fails, and the replicas left behind are never forgotten:
+//
+//	discover cluster1-mysql            -> cache cluster1-mysql => cluster1-mysql-2.cluster1-mysql.ns
+//	scale 3 -> 1
+//	discover cluster1-mysql            -> lookup cluster1-mysql-2.cluster1-mysql.ns: no such host
+//
+// A pod name always resolves to itself, so it cannot go stale this way. In a
+// healthy cluster the first pod answers, which keeps it to one exec per
+// reconcile. When no pod answers we return the last pod's error, so the
+// caller can tell a cluster that is not ready yet from a real failure.
+func (r *PerconaServerMySQLReconciler) discoverCluster(
+	ctx context.Context,
+	cr *apiv1.PerconaServerMySQL,
+	orcPod *corev1.Pod,
+	pods []corev1.Pod,
+) error {
+	sorted := slices.SortedFunc(slices.Values(pods), func(a, b corev1.Pod) int {
+		return strings.Compare(a.Name, b.Name)
+	})
+
+	err := errNoBootstrappedPod
+	for _, p := range sorted {
+		if !bootstrapped(p) {
+			continue
+		}
+
+		err = orchestrator.Discover(ctx, r.ClientCmd, orcPod, mysql.PodFQDN(cr, &p), mysql.DefaultPort)
+		if err == nil {
+			return nil
+		}
+	}
+
+	return err
 }
 
 // discoverMissingInstances registers the pods orchestrator does not know about.

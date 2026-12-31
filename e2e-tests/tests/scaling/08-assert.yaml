@@ -27,6 +27,17 @@ commands:
           fi
       done
 
+      check_orc_topology "${cluster}"
+
+      for pod in $(kubectl -n "${NAMESPACE}" get pods -l "app.kubernetes.io/component=orchestrator,app.kubernetes.io/instance=${cluster}" -o jsonpath='{.items[*].metadata.name}'); do
+          resolved=$(kubectl -n "${NAMESPACE}" exec "${pod}" -c orchestrator -- curl -s -u readonly:readonly localhost:3000/api/hostname-resolve-cache \
+              | jq -r --arg svc "${cluster}-mysql" '.Details[$svc].Object // empty')
+          if [[ -n ${resolved} ]]; then
+              echo "${pod} resolves ${cluster}-mysql to ${resolved}, the service name must not be discovered"
+              exit 1
+          fi
+      done
+
       stop_writable_sampler
 ---
 kind: StatefulSet
