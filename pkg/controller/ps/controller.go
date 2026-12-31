@@ -1839,12 +1839,17 @@ func (r *PerconaServerMySQLReconciler) reconcileAsyncReplication(ctx context.Con
 		return errors.Wrap(err, "get cluster instances")
 	}
 
+	mysqlPods, err := k8s.PodsByLabels(ctx, r.Client, mysql.MatchLabels(cr), cr.Namespace)
+	if err != nil {
+		return errors.Wrap(err, "get mysql pods")
+	}
+
 	writable := false
 	switch {
 	case primaryNeedsWriteable(cr, primary):
 		log.Info("Making primary writable", "primary", primary.Key.Hostname)
 		writable = true
-	case cr.MySQLSpec().Size > 1 && frozenByFailedTakeover(primary.Key, clusterInstances):
+	case cr.MySQLSpec().Size > 1 && frozenByFailedTakeover(primary.Key, clusterInstances, mysqlPods):
 		log.Info("Making primary writable, no replica replicates from it", "primary", primary.Key.Hostname)
 		writable = true
 	}
@@ -1852,11 +1857,6 @@ func (r *PerconaServerMySQLReconciler) reconcileAsyncReplication(ctx context.Con
 		if err := orchestrator.SetWriteable(ctx, r.ClientCmd, pod, primary.Key.Hostname, int(primary.Key.Port)); err != nil {
 			return errors.Wrapf(err, "set %s writeable", primary.Key.Hostname)
 		}
-	}
-
-	mysqlPods, err := k8s.PodsByLabels(ctx, r.Client, mysql.MatchLabels(cr), cr.Namespace)
-	if err != nil {
-		return errors.Wrap(err, "get mysql pods")
 	}
 
 	// orchestrator's post hook labels the primary after each recovery, but a

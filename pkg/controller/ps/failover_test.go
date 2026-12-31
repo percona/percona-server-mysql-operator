@@ -21,6 +21,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	apiv1 "github.com/percona/percona-server-mysql-operator/api/v1"
+	"github.com/percona/percona-server-mysql-operator/pkg/mysql"
 	"github.com/percona/percona-server-mysql-operator/pkg/naming"
 	"github.com/percona/percona-server-mysql-operator/pkg/orchestrator"
 )
@@ -147,9 +148,19 @@ func TestFrozenByFailedTakeover(t *testing.T) {
 		}
 	}
 
+	pod := func(name string, started bool) corev1.Pod {
+		return corev1.Pod{
+			Name: name,
+			Status: corev1.PodStatus{
+				ContainerStatuses: []corev1.ContainerStatus{{Name: mysql.AppName, Started: new(started)}},
+			},
+		}
+	}
+
 	tests := map[string]struct {
 		primary  string
 		mutate   func(i []*orchestrator.Instance)
+		extraPod *corev1.Pod
 		expected bool
 	}{
 		"candidate stopped on an applier error": {
@@ -238,6 +249,15 @@ func TestFrozenByFailedTakeover(t *testing.T) {
 		"primary unknown to orchestrator": {
 			primary: "mysql-5",
 		},
+		"started pod orchestrator has not discovered": {
+			primary:  "mysql-2",
+			extraPod: new(pod("mysql-3", true)),
+		},
+		"pod orchestrator has not discovered that has not started": {
+			primary:  "mysql-2",
+			extraPod: new(pod("mysql-3", false)),
+			expected: true,
+		},
 	}
 
 	for name, tt := range tests {
@@ -247,7 +267,12 @@ func TestFrozenByFailedTakeover(t *testing.T) {
 				tt.mutate(instances)
 			}
 
-			assert.Equal(t, tt.expected, frozenByFailedTakeover(key(tt.primary), instances))
+			pods := []corev1.Pod{pod("mysql-0", true), pod("mysql-1", true), pod("mysql-2", true)}
+			if tt.extraPod != nil {
+				pods = append(pods, *tt.extraPod)
+			}
+
+			assert.Equal(t, tt.expected, frozenByFailedTakeover(key(tt.primary), instances, pods))
 		})
 	}
 }

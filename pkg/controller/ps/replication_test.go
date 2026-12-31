@@ -118,6 +118,7 @@ func TestReconcileReplicationFrozenPrimary(t *testing.T) {
 	tests := map[string]struct {
 		candidateSQLRunning bool
 		downtimeReason      string
+		undiscoveredPod     bool
 		wantWritable        bool
 	}{
 		"primary left read-only by a failed takeover is made writable": {
@@ -128,6 +129,9 @@ func TestReconcileReplicationFrozenPrimary(t *testing.T) {
 		},
 		"primary in an unresolved switchover stays read-only": {
 			downtimeReason: orchestrator.DowntimeReasonSwitchover,
+		},
+		"started pod orchestrator has not discovered keeps the primary read-only": {
+			undiscoveredPod: true,
 		},
 	}
 
@@ -186,7 +190,11 @@ func TestReconcileReplicationFrozenPrimary(t *testing.T) {
 			}}
 
 			objs := []client.Object{cr, orcSts, orcPod}
-			for i := range 3 {
+			podCount := 3
+			if tc.undiscoveredPod {
+				podCount = 4
+			}
+			for i := range podCount {
 				objs = append(objs, &corev1.Pod{
 					Name:      mysql.PodName(cr, i),
 					Namespace: cr.Namespace,
